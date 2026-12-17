@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -196,6 +196,170 @@ fn preview_extracts_jpeg_data_url_from_http_media_playlist() {
     assert_eq!(server.join().unwrap(), 2);
     let preview = preview.expect("preview should be generated for the fixture");
     assert!(preview.starts_with("data:image/jpeg;base64,/9j/"));
+}
+
+#[test]
+fn preview_extracts_jpeg_data_url_from_fmp4_playlist() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let (base_url, server) = serve_routes(
+        HashMap::from([
+            (
+                "/media.m3u8",
+                ("application/vnd.apple.mpegurl", FMP4_PLAYLIST.as_bytes()),
+            ),
+            ("/init.mp4", ("video/mp4", FMP4_INIT)),
+            ("/segment0.m4s", ("video/iso.segment", FMP4_SEGMENT)),
+        ]),
+        3,
+    );
+    let preview = HlsAdapter
+        .preview(&format!("{base_url}/media.m3u8"), &direct_context())
+        .unwrap();
+    assert_eq!(server.join().unwrap(), 3);
+    assert!(preview.unwrap().starts_with("data:image/jpeg;base64,/9j/"));
+}
+
+#[test]
+fn download_retries_a_failed_segment_request() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut segment_attempts = 0;
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let length = stream.read(&mut request).unwrap();
+            let path = String::from_utf8_lossy(&request[..length]);
+            if path.contains("/media.m3u8") {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    MEDIA_PLAYLIST.len(),
+                    MEDIA_PLAYLIST
+                )
+                .unwrap();
+            } else {
+                segment_attempts += 1;
+                let (status, body) = if segment_attempts == 1 {
+                    ("503 Service Unavailable", b"retry".as_slice())
+                } else {
+                    ("200 OK", VIDEO_SEGMENT)
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(body).unwrap();
+            }
+        }
+        segment_attempts
+    });
+    let output_dir = output_dir();
+    let result = HlsAdapter
+        .download_to(
+            &download_request(format!("http://{address}/media.m3u8"), output_dir.clone()),
+            &direct_context(),
+            &AtomicBool::new(false),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+    assert_eq!(server.join().unwrap(), 2);
+    assert_eq!(result.downloaded_bytes, VIDEO_SEGMENT.len() as u64);
+    let _ = std::fs::remove_dir_all(output_dir);
+}
+
+#[test]
+fn invalid_proxy_configuration_fails_before_network_access() {
+    let context = OperationContext {
+        routing: RoutingConfig {
+            route: NetworkRoute::Proxy,
+            proxy_url: Some("not a proxy URL".into()),
+        },
+        concurrency: 2,
+    };
+    let result = HlsAdapter.download_to(
+        &download_request("http://127.0.0.1:1/media.m3u8".into(), output_dir()),
+        &context,
+        &AtomicBool::new(false),
+        Arc::new(|_, _| {}),
+    );
+    assert!(
+        matches!(result, Err(intclip_hls::HlsError::Network(message)) if message.contains("Invalid proxy configuration"))
+    );
+}
+
+#[test]
+fn segment_workers_respect_configured_concurrency() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let server_active = Arc::clone(&active);
+    let server_peak = Arc::clone(&peak);
+    let server = std::thread::spawn(move || {
+        let playlist =
+            "#EXTM3U\n#EXTINF:1,\n1.ts\n#EXTINF:1,\n2.ts\n#EXTINF:1,\n3.ts\n#EXT-X-ENDLIST\n";
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let length = stream.read(&mut request).unwrap();
+            let path = String::from_utf8_lossy(&request[..length]);
+            if path.contains("/media.m3u8") {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    playlist.len(),
+                    playlist
+                )
+                .unwrap();
+            } else {
+                let active = Arc::clone(&server_active);
+                let peak = Arc::clone(&server_peak);
+                workers.push(std::thread::spawn(move || {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        VIDEO_SEGMENT.len()
+                    )
+                    .unwrap();
+                    stream.write_all(VIDEO_SEGMENT).unwrap();
+                    active.fetch_sub(1, Ordering::SeqCst);
+                }));
+            }
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    });
+    let output_dir = output_dir();
+    let mut context = direct_context();
+    context.concurrency = 2;
+    let result = HlsAdapter
+        .download_to(
+            &download_request(format!("http://{address}/media.m3u8"), output_dir.clone()),
+            &context,
+            &AtomicBool::new(false),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
+    assert_eq!(result.downloaded_bytes, VIDEO_SEGMENT.len() as u64 * 3);
+    let _ = std::fs::remove_dir_all(output_dir);
 }
 
 #[test]
