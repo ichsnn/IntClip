@@ -1,0 +1,149 @@
+# IntClip Rust Engine and Desktop Migration Plan
+
+This plan covers replacing the Node.js engine with Rust and adding a desktop application. IntClip is intended to support multiple media sources; HLS is the first working adapter. The migration prioritizes compatibility, safe data migration, and Windows distribution.
+
+## Goals
+
+- Replace the Node.js engine with Rust without changing the extension contract all at once.
+- Split the engine into a generic core and adapters for each media source.
+- Use the same core from the Chrome extension and desktop application.
+- Provide installer and portable packages with clear configuration and download locations.
+- Preserve jobs, history, files, quality selection, fail-closed proxy behavior, and FFmpeg integration.
+- Do not claim support for a new source format until its adapter passes end-to-end verification.
+
+## Target architecture
+
+```mermaid
+flowchart LR
+  Ext[Chrome Extension] -->|local API compatibility| Host[Rust engine host]
+  Desk[IntClip Desktop shell] -->|commands/events| Core[Rust core]
+  Host --> Core
+  Core --> Sources[Source adapters]
+  Sources --> HLS[HLS adapter]
+  Sources -. future .-> Other[Other media adapters]
+  Core --> Jobs[Job service and repository]
+  Core --> Net[HTTP, proxy and retry services]
+  Core --> Media[FFmpeg and output assembly]
+  Jobs --> Data[(Versioned app data)]
+  Media --> Files[(User-selected downloads folder)]
+```
+
+**Suggested separation:**
+
+1. **`intclip-core`** — job model and lifecycle, configuration, repository, network routing, and source adapter traits.
+2. **`intclip-engine`** — local host exposing an API compatible with the extension and calling the core.
+3. **`intclip-desktop`** — desktop shell, recommended for a Tauri proof of concept. It calls the same core and provides the UI and notifications.
+4. **Source adapters** — format-specific parsing and download behavior, starting with HLS. New adapters should not change the generic popup or job contract.
+
+The core must be usable without the desktop shell. The extension and desktop app must not implement separate download engines.
+
+## Migration phases
+
+### Phase 0 — Establish baseline behavior
+
+- Create reproducible fixtures for HLS MPEG-TS, fMP4 with `EXT-X-MAP`, master playlists with separate audio, quality variants, proxy errors, cancellation, and engine restart.
+- Record the current API contract, job shape, output locations, metadata format, and permission and proxy behavior.
+- Set Windows as the first release target. Add other operating systems after the engine and packaging are stable.
+- Decide the FFmpeg release policy: require users to install it or bundle a binary whose licensing and distribution have been reviewed.
+
+**Exit criteria:** Node.js behavior and support limits are documented, including scenarios that cannot resume after a restart.
+
+### Phase 1 — Stabilize the API and data contracts
+
+- Save example requests and responses for `/health`, `/jobs`, `/jobs/:id`, `/qualities`, `/thumbnail`, `/download`, cancellation, deletion, and output files.
+- Add explicit schema versions to job metadata and configuration. The migrator must be idempotent so it can run again without damaging data.
+- Define a generic job with `sourceType`, `status`, `phase`, `progress`, `fileName`, timestamps, speed, elapsed time, error, and output. Fields such as segment counts should be optional.
+- Separate the application data path from the repository directory. Define migration from `downloads/.jobs/` and existing files.
+- Keep the extension API stable while changing runtimes so the UI can be tested against Node and Rust using the same contract.
+
+**Exit criteria:** contract changes are recorded and the migrator can read older metadata versions.
+
+### Phase 2 — Move HLS into the Rust core
+
+- Create a Cargo workspace with core, engine host, and HLS adapter crates.
+- Define adapter operations such as `inspect`, `preview`, and `download`. Each operation receives routing and configuration through an explicit context.
+- Move master and media playlist parsing, quality selection, audio renditions, initialization segments, retry, parallel workers, cancellation, and status recovery incrementally.
+- Preserve safe rejection behavior: reject DRM/encryption and unsupported byte ranges; never silently fall back to a direct route when a proxy was selected.
+- Use the same fixtures to compare Node and Rust results. Do not remove the Node engine until the required parity is demonstrated.
+
+**Exit criteria:** fixtures produce playable files, audio and video are synchronized, selected quality is consistent, and errors have the correct status.
+
+### Phase 3 — Run Rust behind a compatible engine API
+
+- Implement a Rust loopback host on a fixed port or a dynamic port announced through a handshake.
+- Preserve routes and JSON formats so the existing extension can use Rust without major changes.
+- Add runtime identity and version to `/health` so logs and bug reports show which engine is active.
+- Ensure only one engine manages application data and jobs at a time. Use a process or instance lock to prevent two runtimes from writing the same job files.
+- Provide an explicit Node or Rust runtime choice for development. Do not run both against the same port or output directory.
+- Restrict the local API to loopback. Plan session tokens or Chrome Native Messaging to authorize the extension; CORS alone is not authentication.
+
+**Exit criteria:** the existing extension can inspect, preview, download, cancel, view history, and save files through the Rust engine.
+
+### Phase 4 — Migrate data and switch the extension runtime
+
+- On the first Rust engine start, scan old JSON metadata, validate it, and migrate terminal jobs and their file references.
+- Mark old active jobs as interrupted. Do not claim partial segments can resume unless the checkpoint format is safe.
+- Do not move or delete existing MP4 files during migration. Keep their names and locations unless the user explicitly chooses a new folder.
+- Import worker and route settings. Do not write proxy secrets to metadata; treat `HLS_PROXY_URL` as temporary compatibility configuration.
+- Test rollback: if Rust fails to start, users can select the Node engine without losing output or migrated history.
+
+**Exit criteria:** the full extension smoke test passes on Rust, restart recovery works, and rollback does not delete data.
+
+### Phase 5 — Build desktop mode
+
+- Build a Tauri proof of concept using the shared frontend and the same Rust core. The desktop UI should use a command/event bridge rather than duplicating download logic in JavaScript.
+- Expose source inspection, quality options, job start/cancel, job snapshots, history, settings, and file availability through Tauri commands and events.
+- Manage the engine through the desktop app lifecycle. If a window closes while a download is running, keep the process active in the tray or offer a clear choice; do not silently stop the job.
+- The desktop MVP can accept URLs manually and manage downloads. Automatic detection on external browser pages requires extension/native messaging or an embedded browser/webview; do not promise detection parity until one approach is selected and verified.
+- Keep the Chrome extension as an optional client. Manual URL entry in desktop mode must not require the extension.
+
+### Phase 6 — Windows installer and portable package
+
+- Start with two artifacts: a per-user installer (MSI or NSIS setup) and a portable ZIP.
+- Store installer configuration and database in the user's application data directory and allow an output folder choice. Do not write mutable data to `Program Files`.
+- Store portable data in a `data/` directory beside the application only when that directory is writable. Otherwise show a clear message or request a data location; do not silently write to an unwritable directory.
+- Keep portable path configuration separate from installer configuration. Test paths with spaces, read-only permissions, and moving the portable folder.
+- Check WebView2 availability and show clear installation guidance. Tauri documents MSI/NSIS installers, WebView2 installation modes, and relative path configuration for portable builds: [Windows installer](https://v2.tauri.app/distribute/windows-installer/), [configuration](https://v2.tauri.app/reference/config/).
+- Distribute FFmpeg according to the Phase 0 decision. Include license notices and provide an understandable error if FFmpeg is missing.
+
+**Exit criteria:** fresh install, upgrade, uninstall, portable use without admin rights, data directories, FFmpeg, and WebView2 are verified on a clean Windows machine.
+
+### Phase 7 — Release and retire Node.js
+
+- Release the Rust engine as opt-in or beta first, then make it the default after data and behavior are stable.
+- Keep Node.js available for a defined rollback period. Announce the end of the Node runtime only after the telemetry/bug report and test matrix are sufficient.
+- Remove Node dependencies and scripts only after data migration, extension API compatibility, desktop, and rollback no longer need the old runtime.
+- Set up CI for parser/adapter tests, engine builds, installer builds, portable ZIP creation, checksums, and release notes.
+
+## Recommended data locations
+
+| Mode | Configuration and job database | Output location |
+| --- | --- | --- |
+| Development | Local data directory excluded from Git | Local `downloads/` or user-selected folder |
+| Installed desktop | Windows user application data directory | User-selected folder |
+| Portable | `data/` beside the application when writable; otherwise a user-selected location | User-selected folder or configured portable subfolder |
+| Chrome extension + Rust engine | Shared engine-owned data used by desktop mode | User-selected folder |
+
+Job history references output paths; it does not own the output files. Removing history must not delete downloaded files. Back up metadata before schema migrations.
+
+## Main risks and mitigations
+
+| Risk | Mitigation |
+| --- | --- |
+| Parsing differences between Node and Rust | Shared playlist fixtures and result comparisons before retiring Node |
+| Audio, codec, or fMP4 muxing failures | Fixtures that verify audio/video streams and playback |
+| Two engines writing the same state | Instance lock and one data root per user |
+| Installer deleting or moving user files | Non-destructive migration; output files are not removed by uninstall or clearing history |
+| Portable folder is not writable | Read-only tests and an explicit fallback data directory choice |
+| Local API called by another site | Loopback only, Origin/Host validation, session token or Native Messaging |
+| WebView2/FFmpeg unavailable | Detect at startup and provide clear setup guidance; bundle only after review |
+| Desktop detection assumed to match the extension | Document the manual-URL MVP; design browser integration as a separate phase |
+
+## Migration completion criteria
+
+- The existing extension uses the Rust engine through a compatible API contract.
+- The desktop app manages jobs through the Rust core with a clear lifecycle when its window closes.
+- Node runtime data and output remain available after upgrade and rollback.
+- Installer and portable builds have documented data/configuration behavior and do not require admin rights for per-user/portable use.
+- The HLS test matrix passes, and future source adapters can be added without putting protocol logic in the popup.
+- README, `DEVELOPMENT_GUIDE.md`, and `ARCHITECTURE.md` describe the implementation that is actually released.

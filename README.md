@@ -2,7 +2,7 @@
 
 IntClip is a Chrome Extension with a local Node.js media engine. It is designed to support multiple media source types. The current implementation detects and downloads authorized, unencrypted HLS streams using MPEG-TS or fMP4 segments, including a separate default audio rendition. HTTP/HTTPS and SOCKS5 proxies and system VPN routes are supported.
 
-For the project structure, development workflow, and guidance for adding future media sources, see [the development guide](docs/DEVELOPMENT_GUIDE.md) and [architecture overview](docs/ARCHITECTURE.md).
+For the project structure, development workflow, and guidance for adding future media sources, see [the development guide](docs/DEVELOPMENT_GUIDE.md), [architecture overview](docs/ARCHITECTURE.md), and [Rust/desktop migration plan](docs/RUST_DESKTOP_MIGRATION_PLAN.md).
 
 ## Persistent job tracking
 The engine exposes `GET /jobs`, `GET /jobs/:id`, `POST /qualities` to list master-playlist renditions, `POST /thumbnail` to extract a preview frame from a short HLS segment, `POST /download`, `POST /jobs/:id/cancel`, `DELETE /jobs/:id` for removing completed or failed history entries, and `GET /jobs/:id/file` in addition to `/health` and `/ip-check`. Completed jobs move to the popup's History page, where individual entries or all history metadata can be cleared. Removing history leaves completed MP4 files intact in `downloads/`. Job metadata is saved in `downloads/.jobs/`; active jobs are marked interrupted if the engine restarts because segment work cannot safely resume. Proxy credentials are not written to job metadata. The extension stores tracked job IDs in `chrome.storage.local`, while its MV3 service worker refreshes job snapshots with an alarm. Closing the popup does not stop the Node.js download.

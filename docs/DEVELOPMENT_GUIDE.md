@@ -1,6 +1,6 @@
 # IntClip Development Guide
 
-This guide is for people and coding agents continuing work on IntClip. Read it with the [architecture overview](ARCHITECTURE.md), active task, and README before changing code.
+This guide is for people and coding agents continuing work on IntClip. Read it with the [architecture overview](ARCHITECTURE.md), [Rust and desktop migration plan](RUST_DESKTOP_MIGRATION_PLAN.md), active task, and README before changing code.
 
 ## Product direction
 
