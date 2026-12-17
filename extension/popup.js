@@ -36,6 +36,9 @@ function refreshStreams(manual = false) {
   if (currentTabId == null) return Promise.resolve();
   const list = $("streamList");
   const refreshButton = $("refreshStreams");
+  if (!manual && list.contains(document.activeElement) && document.activeElement.matches(".quality-select")) {
+    return Promise.resolve();
+  }
   if (streamRefreshPromise) {
     if (!manual) return streamRefreshPromise;
     refreshButton.disabled = true;
@@ -205,7 +208,7 @@ async function checkEngine() {
     $("connection").classList.add("online");
     $("footerStatus").textContent = "Ready to download";
   } catch {
-    $("connection").textContent = "● Engine offline — start npm start";
+    $("connection").textContent = "● Engine offline — start the selected engine";
     $("connection").classList.remove("online");
     $("footerStatus").textContent = "Engine unavailable";
   }
@@ -422,5 +425,5 @@ $("refreshStreams").addEventListener("click", () => {
   refreshStreams(true);
 });
 
-loadSettings(); checkEngine(); getCurrentTab().then(() => { refreshStreams(); setInterval(refreshStreams, 1800); });
+loadSettings(); checkEngine(); setInterval(checkEngine, 5000); getCurrentTab().then(() => { refreshStreams(); setInterval(refreshStreams, 1800); });
 refreshJobs(); setInterval(refreshJobs, 1500);
