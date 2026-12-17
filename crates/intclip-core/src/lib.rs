@@ -149,9 +149,13 @@ pub struct Job {
     pub phase: String,
     pub progress: u8,
     pub file_name: String,
+    #[serde(rename = "createdAt")]
     pub created_at_ms: u64,
+    #[serde(rename = "updatedAt")]
     pub updated_at_ms: u64,
+    #[serde(rename = "startedAt")]
     pub started_at_ms: Option<u64>,
+    #[serde(rename = "finishedAt")]
     pub finished_at_ms: Option<u64>,
     pub speed_bytes_per_sec: Option<u64>,
     pub elapsed_ms: Option<u64>,
@@ -290,8 +294,11 @@ mod tests {
         assert_eq!(value["sourceType"], "hls");
         assert_eq!(value["status"], "queued");
         assert_eq!(value["fileName"], "clip.mp4");
-        assert!(value.get("createdAtMs").is_some());
-        assert!(value.get("updatedAtMs").is_some());
+        assert!(value.get("createdAt").is_some());
+        assert!(value.get("updatedAt").is_some());
+        assert_eq!(value["startedAt"], serde_json::Value::Null);
+        assert_eq!(value["finishedAt"], serde_json::Value::Null);
+        assert!(value.get("createdAtMs").is_none());
         assert!(value.get("created_at_ms").is_none());
         assert_eq!(value["output"], serde_json::Value::Null);
     }

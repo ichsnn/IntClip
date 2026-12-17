@@ -810,8 +810,12 @@ fn parse_playlist(playlist: &str) -> Result<Inspection, HlsError> {
                 });
             let (width, height) = attrs
                 .get("RESOLUTION")
-                .and_then(|value| value.split_once('x'))
-                .map(|(w, h)| (w.parse().ok(), h.parse().ok()))
+                .and_then(|value| {
+                    value
+                        .to_ascii_lowercase()
+                        .split_once('x')
+                        .map(|(w, h)| (w.parse().ok(), h.parse().ok()))
+                })
                 .unwrap_or((None, None));
             let label = match (height, bandwidth) {
                 (Some(height), Some(bandwidth)) => {
@@ -965,7 +969,7 @@ mod tests {
 
     #[test]
     fn zero_bandwidth_falls_back_to_average_bandwidth_like_node() {
-        let input = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=0,AVERAGE-BANDWIDTH=950000,RESOLUTION=640x360\nlow.m3u8\n";
+        let input = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=0,AVERAGE-BANDWIDTH=950000,RESOLUTION=640X360\nlow.m3u8\n";
         let Inspection::Master { qualities, .. } = HlsAdapter.inspect(input, &context()).unwrap()
         else {
             panic!("expected master playlist");
