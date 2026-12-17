@@ -39,6 +39,21 @@ The core must be usable without the desktop shell. The extension and desktop app
 
 ## Migration phases
 
+### Definition of Done tracking
+
+Use these checklists as the release gate for each phase. Check an item only when its evidence is committed or linked from the phase notes. Later phases stay open until their own criteria are verified.
+
+- [ ] Phase 0 — baseline behavior documented; HLS fixtures and FFmpeg policy recorded.
+- [ ] Phase 1 — API examples and schemas recorded; versioned/idempotent metadata migration implemented; generic job and data locations defined; old metadata can be read.
+- [ ] Phase 2 — Cargo workspace and HLS adapter parity criteria satisfied.
+- [ ] Phase 3 — Rust host API compatibility, identity, and single-instance ownership verified.
+- [ ] Phase 4 — legacy data migration and rollback verified without moving/deleting output files.
+- [ ] Phase 5 — desktop MVP manages jobs through the shared Rust core with explicit close behavior.
+- [ ] Phase 6 — Windows installer and portable package verified on a clean machine.
+- [ ] Phase 7 — release, rollback period, CI, and Node retirement criteria satisfied.
+
+Phase evidence and the detailed Phase 1 contract are in [`RUST_API_CONTRACT_V1.md`](RUST_API_CONTRACT_V1.md).
+
 ### Phase 0 — Establish baseline behavior
 
 - Create reproducible fixtures for HLS MPEG-TS, fMP4 with `EXT-X-MAP`, master playlists with separate audio, quality variants, proxy errors, cancellation, and engine restart.

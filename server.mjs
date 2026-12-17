@@ -5,6 +5,7 @@ import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { JOB_SCHEMA_VERSION, migrateJobMetadata } from "./job-metadata.mjs";
 import got from "got";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import { SocksProxyAgent } from "socks-proxy-agent";
@@ -22,11 +23,13 @@ fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
 fs.mkdirSync(JOB_DIR, { recursive: true });
 
 function publicJob(job) {
-  const { sourceUrl, ...safe } = job;
+  const { sourceUrl, schemaVersion, ...safe } = job;
   return { ...safe, fileAvailable: safe.status === "completed" && fs.existsSync(path.join(DOWNLOAD_DIR, `${safe.id}-${safe.fileName}`)) };
 }
 function persistJob(job) {
   job.updatedAt = Date.now();
+  job.schemaVersion = JOB_SCHEMA_VERSION;
+  job.sourceType ||= "hls";
   const target = path.join(JOB_DIR, `${job.id}.json`);
   const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
   const previous = persistQueues.get(job.id) || Promise.resolve();
@@ -57,7 +60,21 @@ function persistJob(job) {
 for (const entry of fs.readdirSync(JOB_DIR, { withFileTypes: true })) {
   if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
   try {
-    const job = JSON.parse(fs.readFileSync(path.join(JOB_DIR, entry.name), "utf8"));
+    const metadataPath = path.join(JOB_DIR, entry.name);
+    const original = JSON.parse(fs.readFileSync(metadataPath, "utf8"));
+    const job = migrateJobMetadata(original);
+    if (job.schemaVersion !== original.schemaVersion || job.sourceType !== original.sourceType || job.output !== original.output) {
+      const backupPath = `${metadataPath}.v0.bak`;
+      if (!fs.existsSync(backupPath)) fs.copyFileSync(metadataPath, backupPath, fs.constants.COPYFILE_EXCL);
+      const temporaryPath = `${metadataPath}.${process.pid}.migration.tmp`;
+      fs.writeFileSync(temporaryPath, JSON.stringify(job), { mode: 0o600 });
+      try {
+        fs.renameSync(temporaryPath, metadataPath);
+      } catch (error) {
+        fs.rmSync(temporaryPath, { force: true });
+        throw error;
+      }
+    }
     if (["queued", "running", "downloading_playlist", "downloading_segments", "merging", "remuxing"].includes(job.status)) {
       job.status = "error"; job.phase = "error";
       job.error = "Engine restarted; this download could not be resumed.";
@@ -354,7 +371,7 @@ async function startJob(data) {
   const id = randomUUID();
   const route = routeFor(Boolean(data.useProxy));
   const job = {
-    id, status: "queued", phase: "queued", progress: 0,
+    id, schemaVersion: JOB_SCHEMA_VERSION, sourceType: "hls", status: "queued", phase: "queued", progress: 0,
     downloadedBytes: 0, totalSegments: 0, completedSegments: 0,
     speedBytesPerSec: 0, error: null, route: route.route,
     egressIp: null, fileName: `${safeName(data.outputName)}.mp4`,
@@ -438,6 +455,7 @@ async function startJob(data) {
       job.progress = 100;
       job.fileUrl = `/files/${id}`;
       job.fileSize = (await fs.promises.stat(outputPath)).size;
+      job.output = { path: outputPath, sizeBytes: job.fileSize };
     } catch (error) {
       job.status = "error";
       job.error = error.message || String(error);
