@@ -2,6 +2,8 @@
 const playingFramesByTab = new Map();
 const isTabPlaying = tabId => (playingFramesByTab.get(tabId)?.size || 0) > 0;
 const streamsByTab = new Map();
+const sessionHeadersByTab = new Map();
+let useBrowserSession = false;
 const MAX_STREAMS_PER_TAB = 30;
 const JOB_IDS_KEY = "trackedJobIds";
 const JOBS_KEY = "downloadJobs";
@@ -24,6 +26,7 @@ const sessionRemove = key => {
   volatileStorage.delete(key);
   return Promise.resolve();
 };
+localGet(["useBrowserSession"]).then(saved => { useBrowserSession = saved.useBrowserSession === true; }).catch(() => {});
 
 async function syncJobs() {
   try {
@@ -48,6 +51,12 @@ chrome.runtime.onStartup.addListener(() => {
 });
 chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === JOB_ALARM) syncJobs(); });
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "SET_BROWSER_SESSION") {
+    useBrowserSession = message.enabled === true;
+    if (!useBrowserSession) sessionHeadersByTab.clear();
+    sendResponse({ ok: true });
+    return;
+  }
   if (message?.type === "TRACK_JOB" && typeof message.id === "string") {
     (async () => {
       const stored = await localGet([JOB_IDS_KEY]);
@@ -112,7 +121,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
         } catch { /* Some pages do not expose video metadata; cards may use the engine sample or a placeholder. */ }
       }
-      sendResponse({ playing: isTabPlaying(message.tabId), streams });
+      const capturedHeaders = message.useBrowserSession === true
+        ? Object.fromEntries(sessionHeadersByTab.get(message.tabId) || [])
+        : {};
+      sendResponse({
+        playing: isTabPlaying(message.tabId),
+        streams: streams.map(item => ({ ...item, browserHeadersByOrigin: capturedHeaders }))
+      });
     })();
     return true;
   } else if (message?.type === "CLEAR_STREAMS" && Number.isInteger(message.tabId)) {
@@ -135,6 +150,26 @@ chrome.webRequest.onBeforeRequest.addListener(details => {
   }
 }, { urls: ["<all_urls>"], types: ["xmlhttprequest", "media", "other"] });
 
+chrome.webRequest.onBeforeSendHeaders.addListener(details => {
+  if (!useBrowserSession || details.tabId < 0) return;
+  if (!isTabPlaying(details.tabId)) return;
+  const playingFrames = playingFramesByTab.get(details.tabId);
+  if (!playingFrames?.has(details.frameId)) return;
+  if (details.type !== "xmlhttprequest" && details.type !== "media") return;
+  let origin;
+  try { origin = new URL(details.url).origin; } catch { return; }
+  const allowed = new Set(["cookie", "authorization", "referer", "origin", "user-agent"]);
+  const headers = Object.fromEntries((details.requestHeaders || [])
+    .filter(header => allowed.has(header.name.toLowerCase()) && typeof header.value === "string")
+    .map(header => [header.name.toLowerCase(), header.value]));
+  if (!Object.keys(headers).length) return;
+  let byOrigin = sessionHeadersByTab.get(details.tabId);
+  if (!byOrigin) sessionHeadersByTab.set(details.tabId, byOrigin = new Map());
+  byOrigin.delete(origin);
+  byOrigin.set(origin, headers);
+  while (byOrigin.size > 10) byOrigin.delete(byOrigin.keys().next().value);
+}, { urls: ["<all_urls>"], types: ["xmlhttprequest", "media", "other"] }, ["requestHeaders", "extraHeaders"]);
+
 chrome.webRequest.onCompleted.addListener(details => {
   if (details.tabId < 0) return;
   const headers = details.responseHeaders || [];
@@ -147,12 +182,14 @@ chrome.webRequest.onCompleted.addListener(details => {
 chrome.tabs.onRemoved.addListener(tabId => {
   playingFramesByTab.delete(tabId);
   streamsByTab.delete(tabId);
+  sessionHeadersByTab.delete(tabId);
   sessionRemove(`hlsStreams:${tabId}`);
 });
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading") {
     playingFramesByTab.delete(tabId);
     streamsByTab.delete(tabId);
+    sessionHeadersByTab.delete(tabId);
     sessionRemove(`hlsStreams:${tabId}`);
   }
 });

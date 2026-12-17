@@ -4,7 +4,7 @@ let currentTabId = null;
 const launching = new Set();
 let toastTimer = null;
 let streamRefreshPromise = null;
-const DEFAULTS = { workerCount: 8, networkRoute: "proxy" };
+const DEFAULTS = { workerCount: 8, networkRoute: "proxy", useBrowserSession: false };
 const FALLBACK_KEY = "hlsDownloaderState";
 const qualityCache = new Map();
 const qualityRequests = new Map();
@@ -68,7 +68,8 @@ function refreshStreams(manual = false) {
   }
   const request = (async () => {
     try {
-      const data = await chrome.runtime.sendMessage({ type: "GET_STREAMS", tabId: currentTabId });
+      const settings = await localGet(DEFAULTS);
+      const data = await chrome.runtime.sendMessage({ type: "GET_STREAMS", tabId: currentTabId, useBrowserSession: settings.useBrowserSession === true });
       if (manual) await new Promise(resolve => setTimeout(resolve, 350));
       list.replaceChildren();
       const streams = data?.streams || [];
@@ -104,9 +105,9 @@ function refreshStreams(manual = false) {
         if (!qualityState) {
           qualityState = { loading: true, qualities: [], selected: null };
           qualityCache.set(item.url, qualityState);
-          loadQualityOptions(item.url);
+          loadQualityOptions(item);
         }
-        if (streamIndex < 3 && !thumbnailCache.has(item.url) && !thumbnailRequests.has(item.url)) loadPlaylistThumbnail(item.url);
+        if (streamIndex < 3 && !thumbnailCache.has(item.url) && !thumbnailRequests.has(item.url)) loadPlaylistThumbnail(item);
         const select = document.createElement("select"); select.className = "quality-select";
         const choices = qualityState.loading ? [{ id: "", label: "Loading qualities…" }]
           : qualityState.qualities.length ? qualityState.qualities : [{ id: "", label: "Auto · engine default" }];
@@ -143,13 +144,14 @@ function refreshStreams(manual = false) {
   return streamRefreshPromise;
 }
 
-function loadQualityOptions(url) {
+function loadQualityOptions(item) {
+  const url = typeof item === "string" ? item : item.url;
   if (qualityRequests.has(url)) return qualityRequests.get(url);
   const request = (async () => {
     const settings = await localGet(DEFAULTS);
     const response = await fetch(`${API}/qualities`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, useProxy: settings.networkRoute === "proxy" })
+      body: JSON.stringify({ url, useProxy: settings.networkRoute === "proxy", browserHeadersByOrigin: settings.useBrowserSession ? item.browserHeadersByOrigin : undefined })
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Could not read playlist qualities.");
@@ -167,12 +169,13 @@ function loadQualityOptions(url) {
   return request;
 }
 
-function loadPlaylistThumbnail(url) {
+function loadPlaylistThumbnail(item) {
+  const url = typeof item === "string" ? item : item.url;
   const request = (async () => {
     const settings = await localGet(DEFAULTS);
     const response = await fetch(`${API}/thumbnail`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, useProxy: settings.networkRoute === "proxy" })
+      body: JSON.stringify({ url, useProxy: settings.networkRoute === "proxy", browserHeadersByOrigin: settings.useBrowserSession ? item.browserHeadersByOrigin : undefined })
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Preview unavailable");
@@ -191,11 +194,21 @@ async function loadSettings() {
   const saved = await localGet(DEFAULTS);
   $("workers").value = String(saved.workerCount);
   $("route").value = saved.networkRoute;
+  $("useBrowserSession").checked = saved.useBrowserSession === true;
+  chrome.runtime.sendMessage({ type: "SET_BROWSER_SESSION", enabled: $("useBrowserSession").checked }).catch(() => {});
 }
 $("workers").addEventListener("change", () => localSet({ workerCount: Number($("workers").value) }));
 $("route").addEventListener("change", async () => {
   await localSet({ networkRoute: $("route").value });
   qualityCache.clear(); qualityRequests.clear();
+  refreshStreams();
+});
+$("useBrowserSession").addEventListener("change", async () => {
+  const enabled = $("useBrowserSession").checked;
+  await localSet({ useBrowserSession: enabled });
+  chrome.runtime.sendMessage({ type: "SET_BROWSER_SESSION", enabled }).catch(() => {});
+  qualityCache.clear(); qualityRequests.clear();
+  if (enabled) $("footerStatus").textContent = "Play or refresh the stream to capture session headers";
   refreshStreams();
 });
 
@@ -237,7 +250,8 @@ async function startDownload(item, button) {
         concurrency: Number(settings.workerCount) || 8,
         outputName: item.title || "HLS video",
         qualityId: qualityCache.get(item.url)?.selected ?? qualityCache.get(item.url)?.selectedId,
-        useProxy: settings.networkRoute === "proxy"
+        useProxy: settings.networkRoute === "proxy",
+        browserHeadersByOrigin: settings.useBrowserSession ? item.browserHeadersByOrigin : undefined
       })
     });
     const result = await response.json();

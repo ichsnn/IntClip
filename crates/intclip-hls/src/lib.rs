@@ -1,7 +1,8 @@
 use intclip_core::{CoreError, OperationContext, SourceAdapter};
 use reqwest::blocking::Client;
+use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, copy};
 use std::path::{Path, PathBuf};
@@ -168,6 +169,23 @@ impl HlsAdapter {
         cancelled: &AtomicBool,
         progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
     ) -> Result<DownloadResult, HlsError> {
+        self.download_to_with_browser_headers(
+            request,
+            context,
+            cancelled,
+            &HashMap::new(),
+            progress,
+        )
+    }
+
+    pub fn download_to_with_browser_headers(
+        &self,
+        request: &DownloadRequest,
+        context: &OperationContext,
+        cancelled: &AtomicBool,
+        browser_headers: &HashMap<String, HeaderMap>,
+        progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+    ) -> Result<DownloadResult, HlsError> {
         context.validate().map_err(HlsError::Core)?;
         if cancelled.load(Ordering::Relaxed) {
             return Err(HlsError::Cancelled);
@@ -176,7 +194,7 @@ impl HlsAdapter {
         let parsed_url = validate_source_url(&request.playlist_url)?;
         let client = make_client(context)?;
         let async_client = make_async_client(context)?;
-        let master_text = fetch_text(&client, &request.playlist_url)?;
+        let master_text = fetch_text(&client, &request.playlist_url, browser_headers)?;
         let master = parse_playlist(&master_text)?;
         let master_url = parsed_url;
 
@@ -221,7 +239,7 @@ impl HlsAdapter {
         let mut video_text = if video_playlist_url == request.playlist_url {
             master_text
         } else {
-            fetch_text(&client, &video_playlist_url)?
+            fetch_text(&client, &video_playlist_url, browser_headers)?
         };
         if let Inspection::Master {
             qualities,
@@ -248,14 +266,14 @@ impl HlsAdapter {
             video_playlist_url = resolve_url(&video_url, &nested_quality.uri)?;
             video_url = reqwest::Url::parse(&video_playlist_url)
                 .map_err(|error| HlsError::Network(error.to_string()))?;
-            video_text = fetch_text(&client, &video_playlist_url)?;
+            video_text = fetch_text(&client, &video_playlist_url, browser_headers)?;
         }
         let Inspection::Media(video_playlist) = parse_playlist(&video_text)? else {
             return Err(HlsError::InvalidPlaylist);
         };
         let video = (video_playlist, video_url);
         let audio = if let Some(audio_url) = audio_playlist_url {
-            let text = fetch_text(&client, &audio_url)?;
+            let text = fetch_text(&client, &audio_url, browser_headers)?;
             let url = reqwest::Url::parse(&audio_url)
                 .map_err(|error| HlsError::Network(error.to_string()))?;
             match parse_playlist(&text)? {
@@ -283,6 +301,7 @@ impl HlsAdapter {
             video,
             audio,
             &work_dir,
+            browser_headers,
         );
         let _ = fs::remove_dir_all(&work_dir);
         result
@@ -300,6 +319,7 @@ impl HlsAdapter {
         video: (MediaPlaylist, reqwest::Url),
         audio: Option<(MediaPlaylist, reqwest::Url)>,
         work_dir: &Path,
+        browser_headers: &HashMap<String, HeaderMap>,
     ) -> Result<DownloadResult, HlsError> {
         let mut tracks = Vec::new();
         let mut tasks = Vec::new();
@@ -362,6 +382,7 @@ impl HlsAdapter {
                 let completed_for_transfer = Arc::clone(&completed);
                 let progress = Arc::clone(&progress);
                 let runtime = Arc::clone(&runtime);
+                let browser_headers = browser_headers.clone();
                 scope.spawn(move || {
                     loop {
                         if cancelled.load(Ordering::Relaxed) || failure.lock().unwrap().is_some() {
@@ -386,6 +407,7 @@ impl HlsAdapter {
                             &client,
                             &task.url,
                             &task.path,
+                            headers_for_url(&task.url, &browser_headers),
                             cancelled,
                             Arc::clone(&transferred_bytes),
                             transfer_callback,
@@ -545,9 +567,25 @@ fn make_proxy(proxy_url: &str) -> Result<reqwest::Proxy, HlsError> {
         .map_err(|_| HlsError::Network("Invalid proxy configuration.".into()))
 }
 
-fn fetch_text(client: &Client, url: &str) -> Result<String, HlsError> {
+fn headers_for_url(url: &str, headers: &HashMap<String, HeaderMap>) -> HeaderMap {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| {
+            headers
+                .get(parsed.origin().ascii_serialization().as_str())
+                .cloned()
+        })
+        .unwrap_or_default()
+}
+
+fn fetch_text(
+    client: &Client,
+    url: &str,
+    browser_headers: &HashMap<String, HeaderMap>,
+) -> Result<String, HlsError> {
     let response = client
         .get(url)
+        .headers(headers_for_url(url, browser_headers))
         .send()
         .map_err(|error| HlsError::Network(normalize_network_error(error)))?
         .error_for_status()
@@ -606,6 +644,7 @@ async fn download_with_retry(
     client: &reqwest::Client,
     url: &str,
     path: &Path,
+    headers: HeaderMap,
     cancelled: &AtomicBool,
     transferred_bytes: Arc<AtomicU64>,
     transfer_progress: Arc<dyn Fn(u64) + Send + Sync>,
@@ -616,7 +655,7 @@ async fn download_with_retry(
             return Err("download cancelled".into());
         }
         let result = async {
-            let send = client.get(url).send();
+            let send = client.get(url).headers(headers.clone()).send();
             tokio::pin!(send);
             let response = tokio::select! {
                 _ = wait_for_cancel(cancelled) => return Err("download cancelled".to_owned()),
@@ -753,7 +792,7 @@ impl SourceAdapter for HlsAdapter {
         context.validate().map_err(HlsError::Core)?;
         let client = make_client(context)?;
         let master_url = validate_source_url(playlist)?;
-        let text = fetch_text(&client, playlist)?;
+        let text = fetch_text(&client, playlist, &HashMap::new())?;
         let mut media_text = text;
         let mut media_url = master_url;
         for _ in 0..2 {
@@ -764,7 +803,7 @@ impl SourceAdapter for HlsAdapter {
             let url = resolve_url(&media_url, &quality.uri)?;
             media_url =
                 reqwest::Url::parse(&url).map_err(|error| HlsError::Network(error.to_string()))?;
-            media_text = fetch_text(&client, &url)?;
+            media_text = fetch_text(&client, &url, &HashMap::new())?;
         }
         let Inspection::Media(media) = parse_playlist(&media_text)? else {
             return Err(HlsError::InvalidPlaylist);

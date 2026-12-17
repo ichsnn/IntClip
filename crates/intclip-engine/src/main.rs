@@ -1,6 +1,7 @@
 use intclip_core::{CoreError, NetworkRoute, OperationContext, RoutingConfig, SourceAdapter};
 use intclip_hls::{DownloadRequest, HlsAdapter};
 use reqwest::blocking::Client;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -280,6 +281,44 @@ fn context(use_proxy: bool, concurrency: usize) -> Result<OperationContext, Stri
     })?;
     Ok(context)
 }
+
+fn browser_headers(p: &Value) -> HashMap<String, HeaderMap> {
+    let allowed = ["cookie", "authorization", "referer", "origin", "user-agent"];
+    let mut result = HashMap::new();
+    let Some(origins) = p["browserHeadersByOrigin"].as_object() else {
+        return result;
+    };
+    for (origin, raw_headers) in origins.iter().take(10) {
+        let Ok(url) = reqwest::Url::parse(origin) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https")
+            || url.origin().ascii_serialization() != *origin
+        {
+            continue;
+        }
+        let Some(raw_headers) = raw_headers.as_object() else {
+            continue;
+        };
+        let mut headers = HeaderMap::new();
+        for (name, value) in raw_headers {
+            if !allowed.contains(&name.to_ascii_lowercase().as_str()) {
+                continue;
+            }
+            let (Ok(name), Some(value)) = (HeaderName::from_bytes(name.as_bytes()), value.as_str())
+            else {
+                continue;
+            };
+            if let Ok(value) = HeaderValue::from_str(value) {
+                headers.insert(name, value);
+            }
+        }
+        if !headers.is_empty() {
+            result.insert(origin.clone(), headers);
+        }
+    }
+    result
+}
 fn request_client(use_proxy: bool, timeout: u64) -> Result<Client, String> {
     let mut b = Client::builder()
         .timeout(Duration::from_secs(timeout))
@@ -293,11 +332,25 @@ fn request_client(use_proxy: bool, timeout: u64) -> Result<Client, String> {
     b.build()
         .map_err(|_| "Invalid proxy configuration.".to_owned())
 }
-fn fetch_playlist(url: &str, use_proxy: bool) -> Result<(String, String), String> {
+fn fetch_playlist(
+    url: &str,
+    use_proxy: bool,
+    browser_headers: &HashMap<String, HeaderMap>,
+) -> Result<(String, String), String> {
     validate_url(url)?;
     let client = request_client(use_proxy, 30)?;
     let res = client
         .get(url)
+        .headers(
+            reqwest::Url::parse(url)
+                .ok()
+                .and_then(|parsed| {
+                    browser_headers
+                        .get(parsed.origin().ascii_serialization().as_str())
+                        .cloned()
+                })
+                .unwrap_or_default(),
+        )
         .header("user-agent", "HLS-Parallel-Downloader/1.1")
         .send()
         .map_err(|e| network_error(&e))?;
@@ -338,7 +391,11 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
         );
     };
     let result: Result<Vec<Value>, String> = (|| {
-        let (text, _) = fetch_playlist(url, p["useProxy"].as_bool().unwrap_or(false))?;
+        let (text, _) = fetch_playlist(
+            url,
+            p["useProxy"].as_bool().unwrap_or(false),
+            &browser_headers(p),
+        )?;
         let ctx = context(p["useProxy"].as_bool().unwrap_or(false), 8)?;
         match HlsAdapter.inspect(&text,&ctx).map_err(|e|e.message())? { intclip_hls::Inspection::Master{qualities,..}=>Ok(qualities.into_iter().map(|q|json!({"id":q.id,"label":q.label,"bandwidth":q.bandwidth.unwrap_or(0),"width":q.width.unwrap_or(0),"height":q.height.unwrap_or(0)})).collect::<Vec<_>>()), intclip_hls::Inspection::Media(_)=>Ok(vec![json!({"id":"source","label":"Source playlist quality","bandwidth":0,"width":0,"height":0})])}
     })();
@@ -407,6 +464,7 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
 fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
     let started = std::time::Instant::now();
     let proxy = p["useProxy"].as_bool().unwrap_or(false);
+    let browser_headers = browser_headers(&p);
     let result = (|| -> Result<intclip_hls::DownloadResult, String> {
         let ctx = context(proxy, p["concurrency"].as_u64().unwrap_or(8) as usize)?;
         let client = request_client(proxy, 15)?;
@@ -449,10 +507,11 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
             ffmpeg_path: None,
         };
         HlsAdapter
-            .download_to_with_bytes(
+            .download_to_with_browser_headers(
                 &req,
                 &ctx,
                 &cancel,
+                &browser_headers,
                 Arc::new({
                     let app = Arc::clone(&app);
                     let id = id.clone();

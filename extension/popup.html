@@ -34,6 +34,8 @@
     <select id="workers"><option>4</option><option selected>8</option><option>12</option><option>16</option><option>24</option><option>32</option></select>
     <label for="route">Network connection</label>
     <select id="route"><option value="direct">Direct connection</option><option value="proxy">Use engine proxy (fail closed)</option></select>
+    <label class="session-option"><input id="useBrowserSession" type="checkbox"> Use browser session for protected streams</label>
+    <p class="settings-note">When enabled, IntClip temporarily captures media request headers from the playing video frame and forwards them only to matching origins. Values stay in memory and are not saved or logged. Turn it on before playback or restart playback to capture them.</p>
     <div class="ipbox"><div><span class="muted">Engine egress IP</span><strong id="ip">Not checked</strong></div><button id="checkIp" class="small">Check IP</button></div>
     <p class="settings-note">Proxy credentials stay in the Node.js engine environment. Proxy mode requires HLS_PROXY_URL to be configured.</p>
   </section>
