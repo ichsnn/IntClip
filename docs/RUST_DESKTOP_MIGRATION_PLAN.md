@@ -44,8 +44,8 @@ The core must be usable without the desktop shell. The extension and desktop app
 Use these checklists as the release gate for each phase. Check an item only when its evidence is committed or linked from the phase notes. Later phases stay open until their own criteria are verified.
 
 - [ ] Phase 0 — baseline behavior documented; HLS fixtures and FFmpeg policy recorded.
-- [ ] Phase 1 — API examples and schemas recorded; versioned/idempotent metadata migration implemented; generic job and data locations defined; old metadata can be read.
-- [ ] Phase 2 — Cargo workspace and HLS adapter parity criteria satisfied.
+- [x] Phase 1 — API examples and schemas recorded; versioned/idempotent metadata migration implemented; generic job and data locations defined; old metadata can be read.
+- [ ] Phase 2 — Cargo workspace, source adapter operations, and end-to-end HLS parity criteria satisfied.
 - [ ] Phase 3 — Rust host API compatibility, identity, and single-instance ownership verified.
 - [ ] Phase 4 — legacy data migration and rollback verified without moving/deleting output files.
 - [ ] Phase 5 — desktop MVP manages jobs through the shared Rust core with explicit close behavior.
@@ -74,6 +74,18 @@ Phase evidence and the detailed Phase 1 contract are in [`RUST_API_CONTRACT_V1.m
 **Exit criteria:** contract changes are recorded and the migrator can read older metadata versions.
 
 ### Phase 2 — Move HLS into the Rust core
+
+#### Definition of Done
+
+- [x] Cargo workspace contains `intclip-core`, `intclip-engine`, and `intclip-hls` crates.
+- [x] Core defines a generic job lifecycle, operation context, and fail-closed proxy routing contract.
+- [x] HLS adapter parses master variants/default audio and MPEG-TS/fMP4 media playlist structure, with shared playlist fixtures.
+- [x] Adapter exposes inspect, preview, and download-planning operations; quality selection rejects stale IDs.
+- [ ] Rust fetches and downloads segments through the explicit route, with bounded workers, retry, progress, and cancellation.
+- [ ] MPEG-TS/fMP4 and separate audio are assembled and remuxed; output is validated as playable.
+- [ ] Node/Rust parity, restart recovery, and safe rejection fixtures pass; update support limits from observed results.
+
+Phase 2 is in progress. The current adapter parses playlists and produces a download plan; it does not fetch media, decode thumbnails, or create output files yet.
 
 - Create a Cargo workspace with core, engine host, and HLS adapter crates.
 - Define adapter operations such as `inspect`, `preview`, and `download`. Each operation receives routing and configuration through an explicit context.

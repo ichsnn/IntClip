@@ -1,0 +1,13 @@
+[package]
+name = "intclip-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+intclip-core = { path = "../intclip-core" }
+intclip-hls = { path = "../intclip-hls" }
+
+[[bin]]
+name = "intclip-engine"
+path = "src/main.rs"

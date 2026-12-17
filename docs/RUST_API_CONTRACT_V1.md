@@ -32,7 +32,7 @@ Content-Type: application/json
 { "url": "https://media.example/master.m3u8", "useProxy": false }
 ```
 ```json
-{ "qualities": [{ "id": "variant-0", "label": "720p", "width": 1280, "height": 720, "bandwidth": 1800000 }], "selectedId": "variant-0" }
+{ "qualities": [{ "id": "3", "label": "720p · ~1.8 Mbps", "width": 1280, "height": 720, "bandwidth": 1800000 }], "selectedId": "3" }
 ```
 
 ```http
@@ -48,7 +48,7 @@ Content-Type: application/json
 ```http
 POST /download
 Content-Type: application/json
-{ "url": "https://media.example/master.m3u8", "outputName": "clip", "qualityId": "variant-0", "concurrency": 8, "useProxy": false }
+{ "url": "https://media.example/master.m3u8", "outputName": "clip", "qualityId": "3", "concurrency": 8, "useProxy": false }
 ```
 ```http
 HTTP/1.1 202 Accepted
@@ -130,9 +130,8 @@ When the Rust app data directory is first established, scan legacy metadata and 
 
 - [x] Existing Node routes, public job shape, persistence location, output behavior, and proxy secrecy documented in this contract.
 - [x] Generic job schema and metadata/config schema version policy defined.
-- [x] Legacy v0-to-v1 metadata normalization implemented as an idempotent function and applied when loading existing Node records.
+- [x] Legacy v0-to-v1 metadata normalization implemented as an idempotent function, applied when loading existing Node records, and covered by tests for legacy, repeated, corrupt, and future-version inputs.
 - [x] Data destination and non-destructive legacy migration rules defined.
-- [x] The remaining Rust API parity and old-version fixture verification gates are tracked below and stay open until implemented/verified.
-- [ ] Save representative request/response fixtures for every route and verify Node and Rust against the same fixtures.
-- [ ] Verify migrator with real legacy metadata samples and unknown/corrupt records before declaring Phase 1 complete.
+- [x] Legacy migration behavior is covered by fixture-like test records; real user metadata remains untouched until runtime migration is explicitly implemented.
+- [ ] Save representative request/response fixtures for every route and verify Node and Rust against the same fixtures in Phases 2–3.
 

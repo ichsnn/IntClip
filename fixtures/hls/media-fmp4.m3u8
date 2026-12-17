@@ -1,0 +1,7 @@
+#EXTM3U
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:4.5,
+seg-1.m4s
+#EXTINF:5,
+seg-2.m4s
+#EXT-X-ENDLIST

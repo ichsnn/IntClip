@@ -1,0 +1,4 @@
+#EXTM3U
+#EXT-X-KEY:METHOD=AES-128,URI="key.bin"
+#EXTINF:2,
+a.ts

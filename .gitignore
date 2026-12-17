@@ -1,6 +1,10 @@
 # Node dependencies
 node_modules/
 
+# Rust build artifacts
+/target/
+**/target/
+
 # Downloaded media and local job metadata
 downloads/
 

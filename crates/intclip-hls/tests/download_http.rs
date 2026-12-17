@@ -1,0 +1,256 @@
+use intclip_core::{NetworkRoute, OperationContext, RoutingConfig};
+use intclip_hls::{DownloadRequest, HlsAdapter};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MEDIA_PLAYLIST: &str = "#EXTM3U\n#EXTINF:1,\nsegment.ts\n#EXT-X-ENDLIST\n";
+const VIDEO_PLAYLIST: &str = "#EXTM3U\n#EXTINF:1,\nvideo.ts\n#EXT-X-ENDLIST\n";
+const AUDIO_PLAYLIST: &str = "#EXTM3U\n#EXTINF:1,\naudio.ts\n#EXT-X-ENDLIST\n";
+const MASTER_PLAYLIST: &str = include_str!("../../../fixtures/hls/master-audio.m3u8");
+const VIDEO_SEGMENT: &[u8] = include_bytes!("../../../fixtures/hls/segment.ts");
+const AUDIO_SEGMENT: &[u8] = include_bytes!("../../../fixtures/hls/audio-segment.ts");
+const FMP4_PLAYLIST: &str = include_str!("../../../fixtures/hls/fmp4/media.m3u8");
+const FMP4_INIT: &[u8] = include_bytes!("../../../fixtures/hls/fmp4/init.mp4");
+const FMP4_SEGMENT: &[u8] = include_bytes!("../../../fixtures/hls/fmp4/segment0.m4s");
+
+fn serve_routes(
+    routes: HashMap<&'static str, (&'static str, &'static [u8])>,
+    expected_requests: usize,
+) -> (String, JoinHandle<usize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut served = 0;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while served < expected_requests && std::time::Instant::now() < deadline {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            };
+            let mut request = [0u8; 2048];
+            let length = stream.read(&mut request).unwrap();
+            let line = String::from_utf8_lossy(&request[..length]);
+            let path = line.split_whitespace().nth(1).unwrap_or("/");
+            let (status, content_type, body) = routes
+                .get(path)
+                .map(|(kind, body)| ("200 OK", *kind, *body))
+                .unwrap_or(("404 Not Found", "text/plain", b"not found".as_slice()));
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+            served += 1;
+        }
+        served
+    });
+    (format!("http://{address}"), server)
+}
+
+fn direct_context() -> OperationContext {
+    OperationContext {
+        routing: RoutingConfig {
+            route: NetworkRoute::Direct,
+            proxy_url: None,
+        },
+        concurrency: 2,
+    }
+}
+
+fn output_dir() -> std::path::PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("intclip-test-{nonce}"))
+}
+
+fn download_request(playlist_url: String, output_dir: std::path::PathBuf) -> DownloadRequest {
+    DownloadRequest {
+        playlist_url,
+        output_dir,
+        file_name: "smoke.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+    }
+}
+
+fn assert_playable_mp4(path: &std::path::Path, expect_audio: bool) {
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        probe.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let probe_stdout = String::from_utf8_lossy(&probe.stdout).into_owned();
+    let stream_rows: Vec<_> = probe_stdout
+        .lines()
+        .filter_map(|line| {
+            let (kind, duration) = line.split_once(',')?;
+            Some((kind, duration.parse::<f64>().ok()?))
+        })
+        .collect();
+    assert!(stream_rows.iter().any(|(kind, _)| *kind == "video"));
+    if expect_audio {
+        assert!(stream_rows.iter().any(|(kind, _)| *kind == "audio"));
+        let video_duration = stream_rows
+            .iter()
+            .find(|(kind, _)| *kind == "video")
+            .unwrap()
+            .1;
+        let audio_duration = stream_rows
+            .iter()
+            .find(|(kind, _)| *kind == "audio")
+            .unwrap()
+            .1;
+        assert!((video_duration - audio_duration).abs() < 0.25);
+    }
+}
+
+fn ffmpeg_available() -> bool {
+    if Command::new("ffmpeg").arg("-version").output().is_err()
+        || Command::new("ffprobe").arg("-version").output().is_err()
+    {
+        eprintln!("skipping end-to-end HLS test: FFmpeg and FFprobe are required");
+        false
+    } else {
+        true
+    }
+}
+
+#[test]
+fn downloads_http_hls_segment_and_remuxes_a_playable_mp4() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let (base_url, server) = serve_routes(
+        HashMap::from([
+            (
+                "/media.m3u8",
+                ("application/vnd.apple.mpegurl", MEDIA_PLAYLIST.as_bytes()),
+            ),
+            ("/segment.ts", ("video/mp2t", VIDEO_SEGMENT)),
+        ]),
+        2,
+    );
+    let output_dir = output_dir();
+    let request = download_request(format!("{base_url}/media.m3u8"), output_dir.clone());
+    let progress = Arc::new(Mutex::new((0, 0)));
+    let callback = {
+        let progress = Arc::clone(&progress);
+        Arc::new(move |done, total| *progress.lock().unwrap() = (done, total))
+    };
+    let result = HlsAdapter.download_to(
+        &request,
+        &direct_context(),
+        &AtomicBool::new(false),
+        callback,
+    );
+    let result = result.unwrap();
+    assert_eq!(server.join().unwrap(), 2);
+    assert!(result.size_bytes > 0);
+    assert_eq!(result.downloaded_bytes, VIDEO_SEGMENT.len() as u64);
+    assert_eq!(*progress.lock().unwrap(), (1, 1));
+    assert_playable_mp4(&result.path, false);
+    let _ = std::fs::remove_dir_all(output_dir);
+}
+
+#[test]
+fn selected_variant_remuxes_its_default_audio_in_sync() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let (base_url, server) = serve_routes(
+        HashMap::from([
+            (
+                "/master.m3u8",
+                ("application/vnd.apple.mpegurl", MASTER_PLAYLIST.as_bytes()),
+            ),
+            (
+                "/720.m3u8",
+                ("application/vnd.apple.mpegurl", VIDEO_PLAYLIST.as_bytes()),
+            ),
+            (
+                "/audio.m3u8",
+                ("application/vnd.apple.mpegurl", AUDIO_PLAYLIST.as_bytes()),
+            ),
+            ("/video.ts", ("video/mp2t", VIDEO_SEGMENT)),
+            ("/audio.ts", ("video/mp2t", AUDIO_SEGMENT)),
+        ]),
+        5,
+    );
+    let output_dir = output_dir();
+    let request = download_request(format!("{base_url}/master.m3u8"), output_dir.clone());
+    let result = HlsAdapter.download_to(
+        &request,
+        &direct_context(),
+        &AtomicBool::new(false),
+        Arc::new(|_, _| {}),
+    );
+    let result = result.unwrap();
+    assert_eq!(server.join().unwrap(), 5);
+    assert_eq!(
+        result.selected_quality_label.as_deref(),
+        Some("720p · ~1.8 Mbps")
+    );
+    assert_eq!(
+        result.downloaded_bytes,
+        (VIDEO_SEGMENT.len() + AUDIO_SEGMENT.len()) as u64
+    );
+    assert_playable_mp4(&result.path, true);
+    let _ = std::fs::remove_dir_all(output_dir);
+}
+
+#[test]
+fn downloads_fmp4_init_and_fragment_and_remuxes_playable_mp4() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let (base_url, server) = serve_routes(
+        HashMap::from([
+            (
+                "/media.m3u8",
+                ("application/vnd.apple.mpegurl", FMP4_PLAYLIST.as_bytes()),
+            ),
+            ("/init.mp4", ("video/mp4", FMP4_INIT)),
+            ("/segment0.m4s", ("video/iso.segment", FMP4_SEGMENT)),
+        ]),
+        3,
+    );
+    let output_dir = output_dir();
+    let request = download_request(format!("{base_url}/media.m3u8"), output_dir.clone());
+    let result = HlsAdapter.download_to(
+        &request,
+        &direct_context(),
+        &AtomicBool::new(false),
+        Arc::new(|_, _| {}),
+    );
+    let result = result.unwrap();
+    assert_eq!(server.join().unwrap(), 3);
+    assert_eq!(
+        result.downloaded_bytes,
+        (FMP4_INIT.len() + FMP4_SEGMENT.len()) as u64
+    );
+    assert_playable_mp4(&result.path, false);
+    let _ = std::fs::remove_dir_all(output_dir);
+}
