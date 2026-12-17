@@ -309,11 +309,55 @@ fn download_retries_a_failed_segment_request() {
 }
 
 #[test]
+fn empty_segments_are_retried_and_then_reported_as_an_error() {
+    let (base_url, server) = serve_routes(
+        HashMap::from([
+            (
+                "/media.m3u8",
+                ("application/vnd.apple.mpegurl", MEDIA_PLAYLIST.as_bytes()),
+            ),
+            ("/segment.ts", ("video/mp2t", b"".as_slice())),
+        ]),
+        4,
+    );
+    let request = download_request(format!("{base_url}/media.m3u8"), output_dir());
+    let result = HlsAdapter.download_to(
+        &request,
+        &direct_context(),
+        &AtomicBool::new(false),
+        Arc::new(|_, _| {}),
+    );
+    assert_eq!(server.join().unwrap(), 4);
+    assert!(
+        matches!(result, Err(intclip_hls::HlsError::Network(message)) if message.contains("Segmen kosong."))
+    );
+}
+
+#[test]
+fn http_status_errors_are_normalized_without_returning_source_urls() {
+    let (base_url, server) = serve_routes(HashMap::new(), 1);
+    let request = download_request(format!("{base_url}/missing.m3u8"), output_dir());
+    let result = HlsAdapter.download_to(
+        &request,
+        &direct_context(),
+        &AtomicBool::new(false),
+        Arc::new(|_, _| {}),
+    );
+    assert_eq!(server.join().unwrap(), 1);
+    assert_eq!(
+        result,
+        Err(intclip_hls::HlsError::Network(
+            "HTTP request failed (status 404).".into()
+        ))
+    );
+}
+
+#[test]
 fn invalid_proxy_configuration_fails_before_network_access() {
     let context = OperationContext {
         routing: RoutingConfig {
             route: NetworkRoute::Proxy,
-            proxy_url: Some("not a proxy URL".into()),
+            proxy_url: Some("http://".into()),
         },
         concurrency: 2,
     };
@@ -323,8 +367,11 @@ fn invalid_proxy_configuration_fails_before_network_access() {
         &AtomicBool::new(false),
         Arc::new(|_, _| {}),
     );
-    assert!(
-        matches!(result, Err(intclip_hls::HlsError::Network(message)) if message.contains("Invalid proxy configuration"))
+    assert_eq!(
+        result,
+        Err(intclip_hls::HlsError::Network(
+            "Proxy URL tidak valid.".into()
+        ))
     );
 }
 

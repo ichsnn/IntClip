@@ -87,12 +87,16 @@ for (const entry of fs.readdirSync(JOB_DIR, { withFileTypes: true })) {
 
 function makeAgent(proxyUrl) {
   if (!proxyUrl) return undefined;
-  const parsed = new URL(proxyUrl);
+  let parsed;
+  try { parsed = new URL(proxyUrl); }
+  catch { throw new Error("Proxy URL tidak valid."); }
   if (["http:", "https:"].includes(parsed.protocol)) {
-    return new HttpsProxyAgent(proxyUrl);
+    try { return new HttpsProxyAgent(proxyUrl); }
+    catch { throw new Error("Invalid proxy configuration."); }
   }
   if (["socks5:", "socks5h:"].includes(parsed.protocol)) {
-    return new SocksProxyAgent(proxyUrl);
+    try { return new SocksProxyAgent(proxyUrl); }
+    catch { throw new Error("Invalid proxy configuration."); }
   }
   throw new Error("Skema proxy harus http, https, socks5, atau socks5h.");
 }
@@ -104,15 +108,21 @@ function routeFor(useProxy) {
 }
 
 async function requestBuffer(url, agent, timeout = 60000) {
-  const response = await got(url, {
-    agent: agent ? { http: agent, https: agent } : undefined,
-    responseType: "buffer",
-    timeout: { request: timeout },
-    retry: { limit: 0 },
-    followRedirect: true,
-    headers: { "user-agent": "HLS-Parallel-Downloader/1.1" }
-  });
-  return { body: response.body, finalUrl: response.url };
+  try {
+    const response = await got(url, {
+      agent: agent ? { http: agent, https: agent } : undefined,
+      responseType: "buffer",
+      timeout: { request: timeout },
+      retry: { limit: 0 },
+      followRedirect: true,
+      headers: { "user-agent": "HLS-Parallel-Downloader/1.1" }
+    });
+    return { body: response.body, finalUrl: response.url };
+  } catch (error) {
+    if (error.response?.statusCode) throw new Error(`HTTP request failed (status ${error.response.statusCode}).`);
+    if (error.code === "ETIMEDOUT" || error.name === "TimeoutError") throw new Error("Request timed out.");
+    throw new Error("Network request failed.");
+  }
 }
 
 async function requestText(url, agent) {
@@ -158,7 +168,18 @@ function parseAttributeList(raw) {
   return attributes;
 }
 
+function validateM3u8Header(text) {
+  const first = text.split(/\r?\n/).map(line => line.trim()).find(Boolean);
+  if (first !== "#EXTM3U") throw new Error("Playlist M3U8 tidak valid.");
+}
+
 function parseVariants(text, finalUrl) {
+  validateM3u8Header(text);
+  if (/#EXT-X-KEY:(?!.*METHOD=NONE)/i.test(text) || /#EXT-X-SESSION-KEY:/i.test(text)) {
+    throw new Error("HLS terenkripsi tidak didukung.");
+  }
+  if (/#EXT-X-BYTERANGE/i.test(text)) throw new Error("Playlist byte-range belum didukung.");
+  if (/#EXT-X-PART:/i.test(text)) throw new Error("Playlist low-latency HLS belum didukung.");
   const lines = text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
   const audioGroups = new Map();
   for (const line of lines) {
@@ -179,7 +200,8 @@ function parseVariants(text, finalUrl) {
       const averageBw = Number(attributes["AVERAGE-BANDWIDTH"] || 0);
       const resolution = String(attributes.RESOLUTION || "").match(/^(\d+)x(\d+)$/i);
       const next = lines.slice(i + 1).find(line => !line.startsWith("#"));
-      if (next) variants.push({
+      if (!next) throw new Error("URI variant tidak ditemukan.");
+      variants.push({
         id: String(i),
         bandwidth: bw || averageBw,
         width: resolution ? Number(resolution[1]) : 0,
@@ -205,16 +227,21 @@ async function inspectQualities(inputUrl, agent) {
   const { text, finalUrl } = await requestText(inputUrl, agent);
   if (!text.includes("#EXTM3U")) throw new Error("Playlist M3U8 tidak valid.");
   const variants = parseVariants(text, finalUrl);
-  if (!variants.length) return [{ id: "source", label: "Source playlist quality", bandwidth: 0, width: 0, height: 0 }];
+  if (!variants.length) {
+    parseMediaPlaylist(text, finalUrl, "video");
+    return [{ id: "source", label: "Source playlist quality", bandwidth: 0, width: 0, height: 0 }];
+  }
   return variants.map(({ id, bandwidth, width, height }) => ({
     id, label: qualityLabel({ bandwidth, width, height }), bandwidth, width, height
   }));
 }
 
 function parseMediaPlaylist(text, finalUrl, name) {
-  if (!text.includes("#EXTM3U")) throw new Error("Playlist M3U8 tidak valid.");
+  validateM3u8Header(text);
   if (/#EXT-X-KEY:(?!.*METHOD=NONE)/i.test(text)) throw new Error("HLS terenkripsi tidak didukung.");
+  if (/#EXT-X-SESSION-KEY:/i.test(text)) throw new Error("HLS terenkripsi tidak didukung.");
   if (/#EXT-X-BYTERANGE/i.test(text)) throw new Error("Playlist byte-range belum didukung.");
+  if (/#EXT-X-PART:/i.test(text)) throw new Error("Playlist low-latency HLS belum didukung.");
   const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   const mapTags = lines.filter(line => line.startsWith("#EXT-X-MAP:"));
   if (mapTags.length > 1) throw new Error("Playlist yang mengganti init segment di tengah stream belum didukung.");
@@ -222,7 +249,7 @@ function parseMediaPlaylist(text, finalUrl, name) {
   if (mapAttributes?.BYTERANGE) throw new Error("Init segment byte-range belum didukung.");
   if (mapTags.length && !mapAttributes?.URI) throw new Error("URI init segment tidak ditemukan.");
   const segments = lines.filter(line => !line.startsWith("#")).map(line => new URL(line, finalUrl).href);
-  if (!segments.length) throw new Error(`Segmen ${name} tidak ditemukan.`);
+  if (!segments.length) throw new Error("Segmen media tidak ditemukan.");
   return {
     name,
     segments,
@@ -256,7 +283,7 @@ async function resolvePlaylist(inputUrl, agent, requestedQualityId) {
     throw new Error("This playlist has no selectable quality variants. Refresh the stream and choose source quality.");
   }
 
-  if (!text.includes("#EXTM3U")) throw new Error("Playlist M3U8 tidak valid.");
+  validateM3u8Header(text);
   const tracks = [parseMediaPlaylist(text, finalUrl, "video")];
   if (audioUrl) {
     const audioPlaylist = await requestText(audioUrl, agent);
@@ -330,15 +357,13 @@ function extractPreviewFrame(inputPath, seekSeconds = 1) {
 
 async function createPlaylistThumbnail(inputUrl, agent) {
   let { text, finalUrl } = await requestText(inputUrl, agent);
-  if (!text.includes("#EXTM3U")) throw new Error("Playlist M3U8 tidak valid.");
+  validateM3u8Header(text);
   let variants = parseVariants(text, finalUrl);
   if (variants.length) {
     ({ text, finalUrl } = await requestText(variants[0].url, agent));
     variants = parseVariants(text, finalUrl);
     if (variants.length) ({ text, finalUrl } = await requestText(variants[0].url, agent));
   }
-  if (/#EXT-X-KEY:(?!.*METHOD=NONE)/i.test(text)) throw new Error("Thumbnail tidak tersedia untuk HLS terenkripsi.");
-  if (/#EXT-X-BYTERANGE/i.test(text)) throw new Error("Thumbnail otomatis belum didukung untuk playlist byte-range.");
   const lines = text.split(/\r?\n/).map(line => line.trim());
   const mapTag = lines.find(line => line.startsWith("#EXT-X-MAP:"));
   const mapUri = mapTag?.match(/\bURI="([^"]+)"/i)?.[1];
@@ -352,7 +377,7 @@ async function createPlaylistThumbnail(inputUrl, agent) {
     const next = lines.slice(i + 1).find(line => line && !line.startsWith("#"));
     if (next) { segmentUrl = new URL(next, finalUrl).href; break; }
   }
-  if (!segmentUrl) throw new Error("Segmen video untuk thumbnail tidak ditemukan.");
+  if (!segmentUrl) throw new Error("Segmen media tidak ditemukan.");
   const { body: segment } = await requestBuffer(segmentUrl, agent);
   const init = initUrl ? (await requestBuffer(initUrl, agent)).body : null;
   const workDir = path.join(os.tmpdir(), `hls-thumb-${randomUUID()}`);

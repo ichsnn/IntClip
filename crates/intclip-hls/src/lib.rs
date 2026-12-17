@@ -98,18 +98,45 @@ pub enum Inspection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HlsError {
     InvalidPlaylist,
+    InvalidSourceUrl,
     UnsupportedEncryption,
     UnsupportedByteRange,
+    UnsupportedLowLatencyParts,
     MissingVariantUri,
     MissingSegmentUri,
     MissingInitUri,
     MultipleInitSegments,
     UnknownQuality(String),
+    NoSelectableQuality,
     Network(String),
     Io(String),
     Ffmpeg(String),
     Cancelled,
     Core(CoreError),
+}
+
+impl HlsError {
+    /// Stable user-facing error text shared with the Node engine contract.
+    pub fn message(&self) -> String {
+        match self {
+            Self::InvalidPlaylist => "Playlist M3U8 tidak valid.".into(),
+            Self::InvalidSourceUrl => "URL sumber harus HTTP/HTTPS tanpa kredensial tertanam.".into(),
+            Self::UnsupportedEncryption => "HLS terenkripsi tidak didukung.".into(),
+            Self::UnsupportedByteRange => "Playlist byte-range belum didukung.".into(),
+            Self::UnsupportedLowLatencyParts => "Playlist low-latency HLS belum didukung.".into(),
+            Self::MissingVariantUri => "URI variant tidak ditemukan.".into(),
+            Self::MissingSegmentUri => "Segmen media tidak ditemukan.".into(),
+            Self::MissingInitUri => "URI init segment tidak ditemukan.".into(),
+            Self::MultipleInitSegments => "Playlist yang mengganti init segment di tengah stream belum didukung.".into(),
+            Self::UnknownQuality(_) => "Selected quality is no longer available. Refresh the stream and choose again.".into(),
+            Self::NoSelectableQuality => "This playlist has no selectable quality variants. Refresh the stream and choose source quality.".into(),
+            Self::Network(message) | Self::Io(message) | Self::Ffmpeg(message) => message.clone(),
+            Self::Cancelled => "Download cancelled.".into(),
+            Self::Core(CoreError::ProxyUnavailable) => "Proxy mode dipilih, tetapi HLS_PROXY_URL belum dikonfigurasi.".into(),
+            Self::Core(CoreError::InvalidConcurrency(value)) => format!("Invalid concurrency: {value}."),
+            Self::Core(CoreError::InvalidTransition { .. }) => "Invalid job status transition.".into(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -130,11 +157,7 @@ impl HlsAdapter {
             return Err(HlsError::Cancelled);
         }
 
-        let parsed_url = reqwest::Url::parse(&request.playlist_url)
-            .map_err(|error| HlsError::Network(error.to_string()))?;
-        if !matches!(parsed_url.scheme(), "http" | "https") {
-            return Err(HlsError::InvalidPlaylist);
-        }
+        let parsed_url = validate_source_url(&request.playlist_url)?;
         let client = make_client(context)?;
         let async_client = make_async_client(context)?;
         let master_text = fetch_text(&client, &request.playlist_url)?;
@@ -165,7 +188,16 @@ impl HlsAdapter {
                     .transpose()?;
                 (Some(quality), video, audio)
             }
-            Inspection::Media(_) => (None, request.playlist_url.clone(), None),
+            Inspection::Media(_) => {
+                if request
+                    .selected_quality_id
+                    .as_deref()
+                    .is_some_and(|id| id != "source")
+                {
+                    return Err(HlsError::NoSelectableQuality);
+                }
+                (None, request.playlist_url.clone(), None)
+            }
         };
 
         let mut video_url = reqwest::Url::parse(&video_playlist_url)
@@ -367,7 +399,7 @@ impl HlsAdapter {
         let ffmpeg = std::env::var_os("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".into());
         let ffmpeg = request.ffmpeg_path.as_deref().unwrap_or(Path::new(&ffmpeg));
         let mut command = Command::new(ffmpeg);
-        command.arg("-y");
+        command.args(["-hide_banner", "-loglevel", "error", "-y"]);
         for (_, path) in &joined {
             command.arg("-i").arg(path);
         }
@@ -382,18 +414,13 @@ impl HlsAdapter {
             .arg(&temporary_output);
         let result = command
             .output()
-            .map_err(|error| HlsError::Ffmpeg(format!("Could not start FFmpeg: {error}")))?;
+            .map_err(|error| HlsError::Ffmpeg(ffmpeg_start_message(error)))?;
         if !result.status.success() {
-            return Err(HlsError::Ffmpeg(
-                String::from_utf8_lossy(&result.stderr)
-                    .chars()
-                    .rev()
-                    .take(500)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect(),
-            ));
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            return Err(HlsError::Ffmpeg(format!(
+                "FFmpeg gagal: {}",
+                tail_chars(&stderr, 1200)
+            )));
         }
         if cancelled.load(Ordering::Relaxed) {
             return Err(HlsError::Cancelled);
@@ -421,12 +448,7 @@ fn make_client(context: &OperationContext) -> Result<Client, HlsError> {
             .proxy_url
             .as_deref()
             .ok_or(HlsError::Core(CoreError::ProxyUnavailable))?;
-        let proxy = reqwest::Proxy::all(proxy_url).map_err(|error| {
-            HlsError::Network(format!(
-                "Invalid proxy configuration: {}",
-                error.without_url()
-            ))
-        })?;
+        let proxy = make_proxy(proxy_url)?;
         builder = builder.proxy(proxy);
     }
     builder
@@ -445,12 +467,7 @@ fn make_async_client(context: &OperationContext) -> Result<reqwest::Client, HlsE
             .proxy_url
             .as_deref()
             .ok_or(HlsError::Core(CoreError::ProxyUnavailable))?;
-        let proxy = reqwest::Proxy::all(proxy_url).map_err(|error| {
-            HlsError::Network(format!(
-                "Invalid proxy configuration: {}",
-                error.without_url()
-            ))
-        })?;
+        let proxy = make_proxy(proxy_url)?;
         builder = builder.proxy(proxy);
     }
     builder
@@ -458,28 +475,50 @@ fn make_async_client(context: &OperationContext) -> Result<reqwest::Client, HlsE
         .map_err(|error| HlsError::Network(error.to_string()))
 }
 
+fn make_proxy(proxy_url: &str) -> Result<reqwest::Proxy, HlsError> {
+    let parsed = reqwest::Url::parse(proxy_url)
+        .map_err(|_| HlsError::Network("Proxy URL tidak valid.".into()))?;
+    if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
+        return Err(HlsError::Network(
+            "Skema proxy harus http, https, socks5, atau socks5h.".into(),
+        ));
+    }
+    reqwest::Proxy::all(proxy_url)
+        .map_err(|_| HlsError::Network("Invalid proxy configuration.".into()))
+}
+
 fn fetch_text(client: &Client, url: &str) -> Result<String, HlsError> {
     let response = client
         .get(url)
         .send()
-        .map_err(|error| HlsError::Network(error.without_url().to_string()))?
+        .map_err(|error| HlsError::Network(normalize_network_error(error)))?
         .error_for_status()
-        .map_err(|error| HlsError::Network(error.without_url().to_string()))?;
+        .map_err(|error| HlsError::Network(normalize_network_error(error)))?;
     response
         .text()
-        .map_err(|error| HlsError::Network(error.without_url().to_string()))
+        .map_err(|error| HlsError::Network(normalize_network_error(error)))
 }
 
 fn fetch_bytes(client: &Client, url: &str) -> Result<Vec<u8>, HlsError> {
     client
         .get(url)
         .send()
-        .map_err(|error| HlsError::Network(error.without_url().to_string()))?
+        .map_err(|error| HlsError::Network(normalize_network_error(error)))?
         .error_for_status()
-        .map_err(|error| HlsError::Network(error.without_url().to_string()))?
+        .map_err(|error| HlsError::Network(normalize_network_error(error)))?
         .bytes()
         .map(|bytes| bytes.to_vec())
-        .map_err(|error| HlsError::Network(error.without_url().to_string()))
+        .map_err(|error| HlsError::Network(normalize_network_error(error)))
+}
+
+fn normalize_network_error(error: reqwest::Error) -> String {
+    if let Some(status) = error.status() {
+        format!("HTTP request failed (status {}).", status.as_u16())
+    } else if error.is_timeout() {
+        "Request timed out.".into()
+    } else {
+        "Network request failed.".into()
+    }
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -521,9 +560,11 @@ async fn download_with_retry(
             tokio::pin!(send);
             let response = tokio::select! {
                 _ = wait_for_cancel(cancelled) => return Err("download cancelled".to_owned()),
-                result = &mut send => result.map_err(|error| error.without_url().to_string())?,
+                result = &mut send => result.map_err(normalize_network_error)?,
             };
-            let mut response = response.error_for_status().map_err(|error| error.without_url().to_string())?;
+            let mut response = response
+                .error_for_status()
+                .map_err(normalize_network_error)?;
             let mut file = File::create(path).map_err(|error| error.to_string())?;
             let mut downloaded = 0u64;
             loop {
@@ -531,15 +572,19 @@ async fn download_with_retry(
                 tokio::pin!(next_chunk);
                 let chunk = tokio::select! {
                     _ = wait_for_cancel(cancelled) => return Err("download cancelled".to_owned()),
-                    result = &mut next_chunk => result.map_err(|error| error.without_url().to_string())?,
+                    result = &mut next_chunk => result.map_err(normalize_network_error)?,
                 };
                 let Some(chunk) = chunk else { break };
                 use std::io::Write;
                 file.write_all(&chunk).map_err(|error| error.to_string())?;
                 downloaded += chunk.len() as u64;
             }
+            if downloaded == 0 {
+                return Err("Segmen kosong.".to_owned());
+            }
             Ok(downloaded)
-        }.await;
+        }
+        .await;
         match result {
             Ok(bytes) => return Ok(bytes),
             Err(error) => {
@@ -554,7 +599,7 @@ async fn download_with_retry(
             }
         }
     }
-    Err(last_error)
+    Err(format!("Segmen gagal setelah 3 percobaan: {last_error}"))
 }
 
 async fn wait_for_cancel(cancelled: &AtomicBool) {
@@ -571,6 +616,17 @@ fn resolve_url(base: &reqwest::Url, reference: &str) -> Result<String, HlsError>
         return Err(HlsError::InvalidPlaylist);
     }
     Ok(url.to_string())
+}
+
+fn validate_source_url(source: &str) -> Result<reqwest::Url, HlsError> {
+    let url = reqwest::Url::parse(source).map_err(|_| HlsError::InvalidSourceUrl)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(HlsError::InvalidSourceUrl);
+    }
+    Ok(url)
 }
 
 fn safe_file_name(file_name: &str) -> String {
@@ -597,6 +653,19 @@ fn io_error(error: io::Error) -> HlsError {
     HlsError::Io(error.to_string())
 }
 
+fn ffmpeg_start_message(error: io::Error) -> String {
+    if error.kind() == io::ErrorKind::NotFound {
+        "FFmpeg tidak ditemukan di PATH.".into()
+    } else {
+        error.to_string()
+    }
+}
+
+fn tail_chars(text: &str, limit: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    chars[chars.len().saturating_sub(limit)..].iter().collect()
+}
+
 impl SourceAdapter for HlsAdapter {
     type Inspection = Inspection;
     type Preview = Option<String>;
@@ -619,11 +688,7 @@ impl SourceAdapter for HlsAdapter {
     ) -> Result<Option<String>, HlsError> {
         context.validate().map_err(HlsError::Core)?;
         let client = make_client(context)?;
-        let master_url =
-            reqwest::Url::parse(playlist).map_err(|error| HlsError::Network(error.to_string()))?;
-        if !matches!(master_url.scheme(), "http" | "https") {
-            return Err(HlsError::InvalidPlaylist);
-        }
+        let master_url = validate_source_url(playlist)?;
         let text = fetch_text(&client, playlist)?;
         let mut media_text = text;
         let mut media_url = master_url;
@@ -682,11 +747,22 @@ impl SourceAdapter for HlsAdapter {
                     "pipe:1",
                 ])
                 .output()
-                .map_err(|error| HlsError::Ffmpeg(format!("Could not start FFmpeg: {error}")))?;
+                .map_err(|error| {
+                    HlsError::Ffmpeg(format!(
+                        "Tidak dapat membuat thumbnail video: {}",
+                        ffmpeg_start_message(error)
+                    ))
+                })?;
             if !output.status.success() || output.stdout.is_empty() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let detail = if stderr.is_empty() {
+                    "frame tidak tersedia"
+                } else {
+                    stderr.trim()
+                };
                 return Err(HlsError::Ffmpeg(format!(
-                    "Could not extract preview frame: {}",
-                    String::from_utf8_lossy(&output.stderr)
+                    "Tidak dapat membuat thumbnail video: {}",
+                    tail_chars(detail, 500)
                 )));
             }
             Ok(Some(format!(
@@ -706,11 +782,16 @@ impl SourceAdapter for HlsAdapter {
     ) -> Result<DownloadPlan, HlsError> {
         context.validate().map_err(HlsError::Core)?;
         match parse_playlist(playlist)? {
-            Inspection::Media(media_playlist) => Ok(DownloadPlan {
-                selected_quality: None,
-                default_audio_uri: None,
-                media_playlist: Some(media_playlist),
-            }),
+            Inspection::Media(media_playlist) => {
+                if selected_quality_id.is_some_and(|id| id != "source") {
+                    return Err(HlsError::NoSelectableQuality);
+                }
+                Ok(DownloadPlan {
+                    selected_quality: None,
+                    default_audio_uri: None,
+                    media_playlist: Some(media_playlist),
+                })
+            }
             Inspection::Master {
                 qualities,
                 audio_renditions,
@@ -750,23 +831,29 @@ fn parse_playlist(playlist: &str) -> Result<Inspection, HlsError> {
     if lines.first().copied() != Some("#EXTM3U") {
         return Err(HlsError::InvalidPlaylist);
     }
+    if lines.iter().any(|line| {
+        let upper = line.to_ascii_uppercase();
+        upper.starts_with("#EXT-X-KEY:") && !upper.contains("METHOD=NONE")
+    }) {
+        return Err(HlsError::UnsupportedEncryption);
+    }
     if lines
         .iter()
-        .any(|line| line.starts_with("#EXT-X-KEY:") && !line.contains("METHOD=NONE"))
+        .any(|line| line.to_ascii_uppercase().starts_with("#EXT-X-SESSION-KEY:"))
     {
         return Err(HlsError::UnsupportedEncryption);
     }
     if lines
         .iter()
-        .any(|line| line.starts_with("#EXT-X-SESSION-KEY:"))
-    {
-        return Err(HlsError::UnsupportedEncryption);
-    }
-    if lines
-        .iter()
-        .any(|line| line.starts_with("#EXT-X-BYTERANGE:") || line.starts_with("#EXT-X-PART:"))
+        .any(|line| line.to_ascii_uppercase().starts_with("#EXT-X-BYTERANGE"))
     {
         return Err(HlsError::UnsupportedByteRange);
+    }
+    if lines
+        .iter()
+        .any(|line| line.to_ascii_uppercase().starts_with("#EXT-X-PART:"))
+    {
+        return Err(HlsError::UnsupportedLowLatencyParts);
     }
 
     let mut qualities = Vec::new();
@@ -784,20 +871,21 @@ fn parse_playlist(playlist: &str) -> Result<Inspection, HlsError> {
             if attrs.get("TYPE").is_some_and(|value| value == "AUDIO") {
                 audio_renditions.push(AudioRendition {
                     group_id: attrs.get("GROUP-ID").cloned(),
-                    uri: attrs.get("URI").cloned(),
+                    uri: attrs.get("URI").filter(|uri| !uri.is_empty()).cloned(),
                     is_default: attrs.get("DEFAULT").is_some_and(|value| value == "YES"),
                     autoselect: attrs.get("AUTOSELECT").is_some_and(|value| value == "YES"),
                 });
             }
         } else if line.starts_with("#EXT-X-STREAM-INF:") {
+            if pending_variant.is_some() {
+                return Err(HlsError::MissingVariantUri);
+            }
             pending_variant = Some((
                 line.trim_start_matches("#EXT-X-STREAM-INF:").to_owned(),
                 line_index.to_string(),
             ));
-        } else if let Some((attrs_text, variant_id)) = pending_variant.take() {
-            if line.starts_with('#') {
-                return Err(HlsError::MissingVariantUri);
-            }
+        } else if pending_variant.is_some() && !line.starts_with('#') {
+            let (attrs_text, variant_id) = pending_variant.take().expect("pending variant checked");
             let attrs = parse_attributes(&attrs_text);
             let bandwidth = attrs
                 .get("BANDWIDTH")
@@ -835,6 +923,9 @@ fn parse_playlist(playlist: &str) -> Result<Inspection, HlsError> {
                 codecs: attrs.get("CODECS").cloned(),
                 audio_group_id: attrs.get("AUDIO").cloned(),
             });
+        } else if pending_variant.is_some() {
+            // EXT-X-STREAM-INF applies to the next non-comment URI.
+            continue;
         } else if let Some(value) = line.strip_prefix("#EXTINF:") {
             pending_duration = value
                 .split(',')
@@ -846,7 +937,13 @@ fn parse_playlist(playlist: &str) -> Result<Inspection, HlsError> {
             }
             init_segment_seen = true;
             let attrs = parse_attributes(value);
-            init_segment = Some(attrs.get("URI").cloned().ok_or(HlsError::MissingInitUri)?);
+            init_segment = Some(
+                attrs
+                    .get("URI")
+                    .filter(|uri| !uri.is_empty())
+                    .cloned()
+                    .ok_or(HlsError::MissingInitUri)?,
+            );
             if attrs.contains_key("BYTERANGE") {
                 return Err(HlsError::UnsupportedByteRange);
             }
@@ -927,7 +1024,7 @@ fn parse_attributes(input: &str) -> std::collections::BTreeMap<String, String> {
     for field in fields {
         if let Some((key, value)) = field.split_once('=') {
             attrs.insert(
-                key.trim().to_owned(),
+                key.trim().to_ascii_uppercase(),
                 value.trim().trim_matches('"').to_owned(),
             );
         }
@@ -1009,7 +1106,7 @@ mod tests {
         let low_latency = "#EXTM3U\n#EXT-X-PART:DURATION=0.2,URI=\"part.m4s\"\n";
         assert_eq!(
             HlsAdapter.inspect(low_latency, &context()),
-            Err(HlsError::UnsupportedByteRange)
+            Err(HlsError::UnsupportedLowLatencyParts)
         );
         let session_key =
             "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:2,\na.ts\n";
@@ -1017,11 +1114,25 @@ mod tests {
             HlsAdapter.inspect(session_key, &context()),
             Err(HlsError::UnsupportedEncryption)
         );
+        assert_eq!(
+            HlsAdapter.inspect(
+                "#EXTM3U\n#ext-x-key:method=AES-128\n#EXTINF:2,\na.ts",
+                &context()
+            ),
+            Err(HlsError::UnsupportedEncryption)
+        );
         let map_range =
             "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"100@0\"\n#EXTINF:2,\na.m4s\n";
         assert_eq!(
             HlsAdapter.inspect(map_range, &context()),
             Err(HlsError::UnsupportedByteRange)
+        );
+        assert_eq!(
+            HlsAdapter.inspect(
+                "#EXTM3U\n#EXT-X-MAP:URI=\"\"\n#EXTINF:2,\na.m4s\n",
+                &context()
+            ),
+            Err(HlsError::MissingInitUri)
         );
     }
 
@@ -1083,6 +1194,103 @@ mod tests {
         assert_eq!(
             HlsAdapter.download(master, Some("missing"), &context()),
             Err(HlsError::UnknownQuality("missing".into()))
+        );
+        let empty_audio_uri = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",DEFAULT=YES,URI=\"\"\n#EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO=\"a\"\nvariant.m3u8\n";
+        assert_eq!(
+            HlsAdapter
+                .download(empty_audio_uri, None, &context())
+                .unwrap()
+                .default_audio_uri,
+            None
+        );
+    }
+
+    #[test]
+    fn missing_variant_uri_and_non_source_quality_selection_match_node_errors() {
+        assert_eq!(
+            HlsAdapter.inspect("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n", &context()),
+            Err(HlsError::MissingVariantUri)
+        );
+        let media = "#EXTM3U\n#EXTINF:2,\nsegment.ts\n";
+        assert_eq!(
+            HlsAdapter.download(media, Some("720p"), &context()),
+            Err(HlsError::NoSelectableQuality)
+        );
+        assert!(
+            HlsAdapter
+                .download(media, Some("source"), &context())
+                .is_ok()
+        );
+        let comments_between =
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n# comment\nvariant.m3u8\n";
+        assert!(matches!(
+            HlsAdapter.inspect(comments_between, &context()),
+            Ok(Inspection::Master { .. })
+        ));
+        assert_eq!(
+            HlsAdapter.inspect("# comment\n#EXTM3U\n#EXTINF:2,\na.ts", &context()),
+            Err(HlsError::InvalidPlaylist)
+        );
+    }
+
+    #[test]
+    fn source_url_rejects_credentials_and_non_http_schemes_before_requests() {
+        for url in [
+            "https://user:secret@example.test/media.m3u8",
+            "ftp://example.test/media.m3u8",
+        ] {
+            let request = DownloadRequest {
+                playlist_url: url.into(),
+                output_dir: PathBuf::from("unused"),
+                file_name: "clip".into(),
+                selected_quality_id: None,
+                ffmpeg_path: None,
+            };
+            assert_eq!(
+                HlsAdapter.download_to(
+                    &request,
+                    &context(),
+                    &AtomicBool::new(false),
+                    Arc::new(|_, _| {})
+                ),
+                Err(HlsError::InvalidSourceUrl)
+            );
+        }
+    }
+
+    #[test]
+    fn hls_errors_expose_stable_node_compatible_messages() {
+        assert_eq!(
+            HlsError::InvalidPlaylist.message(),
+            "Playlist M3U8 tidak valid."
+        );
+        assert_eq!(
+            HlsError::UnsupportedEncryption.message(),
+            "HLS terenkripsi tidak didukung."
+        );
+        assert_eq!(
+            HlsError::UnsupportedLowLatencyParts.message(),
+            "Playlist low-latency HLS belum didukung."
+        );
+        assert_eq!(
+            HlsError::MissingSegmentUri.message(),
+            "Segmen media tidak ditemukan."
+        );
+        assert_eq!(
+            HlsError::NoSelectableQuality.message(),
+            "This playlist has no selectable quality variants. Refresh the stream and choose source quality."
+        );
+    }
+
+    #[test]
+    fn proxy_scheme_errors_match_node_validation() {
+        assert_eq!(
+            make_proxy("ftp://proxy.example:8080").err().unwrap(),
+            HlsError::Network("Skema proxy harus http, https, socks5, atau socks5h.".into())
+        );
+        assert_eq!(
+            make_proxy("not a url").err().unwrap(),
+            HlsError::Network("Proxy URL tidak valid.".into())
         );
     }
 }
