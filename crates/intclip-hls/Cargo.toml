@@ -8,3 +8,4 @@ license.workspace = true
 intclip-core = { path = "../intclip-core" }
 reqwest.workspace = true
 serde.workspace = true
+tokio.workspace = true

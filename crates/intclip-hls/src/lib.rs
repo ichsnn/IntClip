@@ -117,7 +117,7 @@ pub struct HlsAdapter;
 
 impl HlsAdapter {
     /// Downloads a validated HLS playlist into an MP4 using the explicit operation route.
-    /// Cancellation stops new work and retries; active HTTP requests finish or time out.
+    /// Cancellation stops queued work and aborts active asynchronous segment requests promptly.
     pub fn download_to(
         &self,
         request: &DownloadRequest,
@@ -136,6 +136,7 @@ impl HlsAdapter {
             return Err(HlsError::InvalidPlaylist);
         }
         let client = make_client(context)?;
+        let async_client = make_async_client(context)?;
         let master_text = fetch_text(&client, &request.playlist_url)?;
         let master = parse_playlist(&master_text)?;
         let master_url = parsed_url;
@@ -198,7 +199,7 @@ impl HlsAdapter {
         fs::create_dir_all(&work_dir).map_err(io_error)?;
         let quality_label = quality.as_ref().map(|item| item.label.clone());
         let result = self.download_tracks(
-            &client,
+            &async_client,
             request,
             context,
             cancelled,
@@ -215,7 +216,7 @@ impl HlsAdapter {
     #[allow(clippy::too_many_arguments)]
     fn download_tracks(
         &self,
-        client: &Client,
+        client: &reqwest::Client,
         request: &DownloadRequest,
         context: &OperationContext,
         cancelled: &AtomicBool,
@@ -265,6 +266,15 @@ impl HlsAdapter {
         let completed = Arc::new(AtomicUsize::new(0));
         let downloaded_bytes = Arc::new(AtomicU64::new(0));
         let worker_count = context.concurrency.min(task_count as usize).max(1);
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(worker_count)
+                .enable_all()
+                .build()
+                .map_err(|error| {
+                    HlsError::Network(format!("Could not start async HTTP runtime: {error}"))
+                })?,
+        );
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
                 let client = client.clone();
@@ -273,6 +283,7 @@ impl HlsAdapter {
                 let completed = Arc::clone(&completed);
                 let downloaded_bytes = Arc::clone(&downloaded_bytes);
                 let progress = Arc::clone(&progress);
+                let runtime = Arc::clone(&runtime);
                 scope.spawn(move || {
                     loop {
                         if cancelled.load(Ordering::Relaxed) || failure.lock().unwrap().is_some() {
@@ -282,7 +293,9 @@ impl HlsAdapter {
                         let Some(task) = task else {
                             break;
                         };
-                        match download_with_retry(&client, &task.url, &task.path, cancelled) {
+                        match runtime.block_on(download_with_retry(
+                            &client, &task.url, &task.path, cancelled,
+                        )) {
                             Ok(bytes) => {
                                 downloaded_bytes.fetch_add(bytes, Ordering::Relaxed);
                                 let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
@@ -394,6 +407,30 @@ fn make_client(context: &OperationContext) -> Result<Client, HlsError> {
         .map_err(|error| HlsError::Network(error.to_string()))
 }
 
+fn make_async_client(context: &OperationContext) -> Result<reqwest::Client, HlsError> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .no_proxy()
+        .user_agent("IntClip Rust Engine/0.1");
+    if context.routing.route == intclip_core::NetworkRoute::Proxy {
+        let proxy_url = context
+            .routing
+            .proxy_url
+            .as_deref()
+            .ok_or(HlsError::Core(CoreError::ProxyUnavailable))?;
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(|error| {
+            HlsError::Network(format!(
+                "Invalid proxy configuration: {}",
+                error.without_url()
+            ))
+        })?;
+        builder = builder.proxy(proxy);
+    }
+    builder
+        .build()
+        .map_err(|error| HlsError::Network(error.to_string()))
+}
+
 fn fetch_text(client: &Client, url: &str) -> Result<String, HlsError> {
     let response = client
         .get(url)
@@ -441,8 +478,8 @@ fn base64_encode(bytes: &[u8]) -> String {
     encoded
 }
 
-fn download_with_retry(
-    client: &Client,
+async fn download_with_retry(
+    client: &reqwest::Client,
     url: &str,
     path: &Path,
     cancelled: &AtomicBool,
@@ -452,21 +489,38 @@ fn download_with_retry(
         if cancelled.load(Ordering::Relaxed) {
             return Err("download cancelled".into());
         }
-        let result = (|| {
-            let mut response = client
-                .get(url)
-                .send()
-                .map_err(|error| error.without_url().to_string())?
-                .error_for_status()
-                .map_err(|error| error.without_url().to_string())?;
+        let result = async {
+            let send = client.get(url).send();
+            tokio::pin!(send);
+            let response = tokio::select! {
+                _ = wait_for_cancel(cancelled) => return Err("download cancelled".to_owned()),
+                result = &mut send => result.map_err(|error| error.without_url().to_string())?,
+            };
+            let mut response = response.error_for_status().map_err(|error| error.without_url().to_string())?;
             let mut file = File::create(path).map_err(|error| error.to_string())?;
-            copy(&mut response, &mut file).map_err(|error| error.to_string())
-        })();
+            let mut downloaded = 0u64;
+            loop {
+                let next_chunk = response.chunk();
+                tokio::pin!(next_chunk);
+                let chunk = tokio::select! {
+                    _ = wait_for_cancel(cancelled) => return Err("download cancelled".to_owned()),
+                    result = &mut next_chunk => result.map_err(|error| error.without_url().to_string())?,
+                };
+                let Some(chunk) = chunk else { break };
+                use std::io::Write;
+                file.write_all(&chunk).map_err(|error| error.to_string())?;
+                downloaded += chunk.len() as u64;
+            }
+            Ok(downloaded)
+        }.await;
         match result {
             Ok(bytes) => return Ok(bytes),
             Err(error) => {
                 last_error = error;
                 let _ = fs::remove_file(path);
+                if cancelled.load(Ordering::Relaxed) || last_error == "download cancelled" {
+                    return Err("download cancelled".into());
+                }
                 if attempt < 2 {
                     std::thread::sleep(Duration::from_millis(150 * (attempt + 1)));
                 }
@@ -474,6 +528,12 @@ fn download_with_retry(
         }
     }
     Err(last_error)
+}
+
+async fn wait_for_cancel(cancelled: &AtomicBool) {
+    while !cancelled.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn resolve_url(base: &reqwest::Url, reference: &str) -> Result<String, HlsError> {

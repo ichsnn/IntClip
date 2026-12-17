@@ -199,6 +199,51 @@ fn preview_extracts_jpeg_data_url_from_http_media_playlist() {
 }
 
 #[test]
+fn cancellation_interrupts_an_idle_segment_request_promptly() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut playlist_stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 2048];
+        let length = playlist_stream.read(&mut request).unwrap();
+        assert!(String::from_utf8_lossy(&request[..length]).contains("/media.m3u8"));
+        write!(
+            playlist_stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            MEDIA_PLAYLIST.len(),
+            MEDIA_PLAYLIST
+        )
+        .unwrap();
+
+        let (mut segment_stream, _) = listener.accept().unwrap();
+        let length = segment_stream.read(&mut request).unwrap();
+        assert!(String::from_utf8_lossy(&request[..length]).contains("/segment.ts"));
+        segment_stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nConnection: close\r\n\r\npartial",
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    });
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_flag = Arc::clone(&cancelled);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let started = std::time::Instant::now();
+    let result = HlsAdapter.download_to(
+        &download_request(format!("http://{address}/media.m3u8"), output_dir()),
+        &direct_context(),
+        &cancelled,
+        Arc::new(|_, _| {}),
+    );
+    assert!(matches!(result, Err(intclip_hls::HlsError::Cancelled)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    drop(server);
+}
+
+#[test]
 fn selected_variant_remuxes_its_default_audio_in_sync() {
     if !ffmpeg_available() {
         return;

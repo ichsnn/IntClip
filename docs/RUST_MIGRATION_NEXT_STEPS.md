@@ -21,8 +21,8 @@ Updated: 2026-12-17
 ## Next actions
 
 1. Preview extraction is implemented in the adapter: it fetches the highest-ranked variant's first media segment (including fMP4 init data), extracts a scaled JPEG with FFmpeg, and returns the Node-compatible data URL. A loopback test verifies the JPEG data URL for MPEG-TS; add equivalent fMP4 coverage.
-2. Improve cancellation semantics. The downloader stops queuing work and checks cancellation between retries, but in-flight blocking HTTP requests can run until their 60-second timeout.
-3. Add focused tests for retry behavior, cancellation during work, invalid/missing proxy configuration, concurrency bounds, unsupported playlist cases, and serialization against the documented job/API shape.
+2. Active segment requests now use async HTTP and race both request startup and streamed response chunks against the cancellation flag; cancellation drops in-flight requests promptly while preserving the 60-second request timeout. A stalled-body loopback test verifies cancellation completes within four seconds.
+3. Add focused tests for retry behavior, invalid/missing proxy configuration, concurrency bounds, unsupported playlist cases, and serialization against the documented job/API shape. Cancellation during work is covered.
 4. Compare Rust playlist parsing, selected quality IDs/labels, audio rendition selection, and error behavior against Node using the same fixtures. Fix any differences and update the contract notes.
 5. Complete Phase 0 baseline notes that are still open: record the FFmpeg distribution policy and document current Node restart/proxy/cancellation behavior against the fixtures.
 6. Formatting, `cargo test --workspace --offline`, and `npm test` pass. Keep rerunning them after implementation changes; loopback HTTP tests require execution with localhost access in this environment.
@@ -31,7 +31,7 @@ Updated: 2026-12-17
 
 ## Verification last completed
 
-- `cargo test --workspace --offline`: all 13 tests passed, including MPEG-TS preview extraction and MPEG-TS, fMP4, and separate-audio loopback tests that verified playable MP4 output. The loopback test command required localhost access because sandboxed localhost access failed.
+- `cargo test --workspace --offline`: all 14 tests passed, including active-request cancellation, MPEG-TS preview extraction, and MPEG-TS, fMP4, and separate-audio loopback tests that verified playable MP4 output. The loopback test command required localhost access because sandboxed localhost access failed.
 - `npm test`: all 4 job metadata migration tests passed.
 - `cargo run -p intclip-engine --offline`: ran the expected Phase 2 scaffold message.
 - `git diff --check`: passed before the latest checkpoint edits.
