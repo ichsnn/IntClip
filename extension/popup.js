@@ -265,7 +265,9 @@ function speedText(bytesPerSecond) {
   const speed = Number(bytesPerSecond) || 0;
   return speed >= 1_000_000
     ? `${(speed / 1_000_000).toFixed(1)} MB/s`
-    : `${(speed / 1_000).toFixed(0)} KB/s`;
+    : speed >= 1_000
+      ? `${(speed / 1_000).toFixed(0)} KB/s`
+      : `${Math.round(speed)} B/s`;
 }
 
 async function cancelJob(jobId) {

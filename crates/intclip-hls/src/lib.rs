@@ -152,6 +152,22 @@ impl HlsAdapter {
         cancelled: &AtomicBool,
         progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     ) -> Result<DownloadResult, HlsError> {
+        self.download_to_with_bytes(
+            request,
+            context,
+            cancelled,
+            Arc::new(move |completed, total, _bytes| progress(completed, total)),
+        )
+    }
+
+    /// Downloads while reporting completed segments and cumulative bytes received so far.
+    pub fn download_to_with_bytes(
+        &self,
+        request: &DownloadRequest,
+        context: &OperationContext,
+        cancelled: &AtomicBool,
+        progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+    ) -> Result<DownloadResult, HlsError> {
         context.validate().map_err(HlsError::Core)?;
         if cancelled.load(Ordering::Relaxed) {
             return Err(HlsError::Cancelled);
@@ -279,7 +295,7 @@ impl HlsAdapter {
         request: &DownloadRequest,
         context: &OperationContext,
         cancelled: &AtomicBool,
-        progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+        progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
         quality_label: Option<String>,
         video: (MediaPlaylist, reqwest::Url),
         audio: Option<(MediaPlaylist, reqwest::Url)>,
@@ -324,6 +340,7 @@ impl HlsAdapter {
         let failure = Arc::new(Mutex::new(None::<String>));
         let completed = Arc::new(AtomicUsize::new(0));
         let downloaded_bytes = Arc::new(AtomicU64::new(0));
+        let transferred_bytes = Arc::new(AtomicU64::new(0));
         let worker_count = context.concurrency.min(task_count as usize).max(1);
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -341,6 +358,8 @@ impl HlsAdapter {
                 let failure = Arc::clone(&failure);
                 let completed = Arc::clone(&completed);
                 let downloaded_bytes = Arc::clone(&downloaded_bytes);
+                let transferred_bytes = Arc::clone(&transferred_bytes);
+                let completed_for_transfer = Arc::clone(&completed);
                 let progress = Arc::clone(&progress);
                 let runtime = Arc::clone(&runtime);
                 scope.spawn(move || {
@@ -352,13 +371,33 @@ impl HlsAdapter {
                         let Some(task) = task else {
                             break;
                         };
+                        let transfer_callback: Arc<dyn Fn(u64) + Send + Sync> = Arc::new({
+                            let progress = Arc::clone(&progress);
+                            let completed = Arc::clone(&completed_for_transfer);
+                            move |bytes| {
+                                progress(
+                                    completed.load(Ordering::Relaxed) as u64,
+                                    task_count,
+                                    bytes,
+                                )
+                            }
+                        });
                         match runtime.block_on(download_with_retry(
-                            &client, &task.url, &task.path, cancelled,
+                            &client,
+                            &task.url,
+                            &task.path,
+                            cancelled,
+                            Arc::clone(&transferred_bytes),
+                            transfer_callback,
                         )) {
                             Ok(bytes) => {
                                 downloaded_bytes.fetch_add(bytes, Ordering::Relaxed);
                                 let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                                progress(done as u64, task_count);
+                                progress(
+                                    done as u64,
+                                    task_count,
+                                    transferred_bytes.load(Ordering::Relaxed),
+                                );
                             }
                             Err(error) => {
                                 *failure.lock().unwrap() = Some(error);
@@ -425,9 +464,12 @@ impl HlsAdapter {
         if cancelled.load(Ordering::Relaxed) {
             return Err(HlsError::Cancelled);
         }
-        fs::rename(&temporary_output, &output_path).map_err(io_error)?;
         let size_bytes = fs::metadata(&output_path).map_err(io_error)?.len();
-        progress(task_count, task_count);
+        progress(
+            task_count,
+            task_count,
+            transferred_bytes.load(Ordering::Relaxed),
+        );
         Ok(DownloadResult {
             path: output_path,
             size_bytes,
@@ -549,6 +591,8 @@ async fn download_with_retry(
     url: &str,
     path: &Path,
     cancelled: &AtomicBool,
+    transferred_bytes: Arc<AtomicU64>,
+    transfer_progress: Arc<dyn Fn(u64) + Send + Sync>,
 ) -> Result<u64, String> {
     let mut last_error = String::new();
     for attempt in 0..3 {
@@ -578,6 +622,10 @@ async fn download_with_retry(
                 use std::io::Write;
                 file.write_all(&chunk).map_err(|error| error.to_string())?;
                 downloaded += chunk.len() as u64;
+                let total_received = transferred_bytes
+                    .fetch_add(chunk.len() as u64, Ordering::Relaxed)
+                    + chunk.len() as u64;
+                transfer_progress(total_received);
             }
             if downloaded == 0 {
                 return Err("Segmen kosong.".to_owned());

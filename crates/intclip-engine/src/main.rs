@@ -435,14 +435,31 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
             ffmpeg_path: None,
         };
         HlsAdapter
-            .download_to(
+            .download_to_with_bytes(
                 &req,
                 &ctx,
                 &cancel,
                 Arc::new({
                     let app = Arc::clone(&app);
                     let id = id.clone();
-                    move |done, total| {
+                    let last_persist = Arc::new(Mutex::new(std::time::Instant::now()));
+                    let last_log = Arc::new(Mutex::new(std::time::Instant::now()));
+                    move |done, total, bytes| {
+                        let now_instant = std::time::Instant::now();
+                        let persist_now = {
+                            let mut last = last_persist.lock().unwrap();
+                            if done == total || now_instant.duration_since(*last) >= Duration::from_secs(1) {
+                                *last = now_instant;
+                                true
+                            } else { false }
+                        };
+                        let log_now = {
+                            let mut last = last_log.lock().unwrap();
+                            if now_instant.duration_since(*last) >= Duration::from_secs(5) {
+                                *last = now_instant;
+                                true
+                            } else { false }
+                        };
                         if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
                             if matches!(
                                 j["status"].as_str(),
@@ -674,6 +691,24 @@ fn now_nanos() -> u128 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos()
+}
+fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+fn format_rate(bytes: u64, elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs_f64().max(0.001);
+    format!("{}/s", format_size((bytes as f64 / seconds) as u64))
 }
 fn response(s: &mut TcpStream, status: u16, value: Value) -> std::io::Result<()> {
     let body = value.to_string();
