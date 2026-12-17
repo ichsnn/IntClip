@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "HLS Parallel Downloader \u2014 Privacy",
+  "name": "IntClip — Media Downloader",
   "version": "2.0.0",
-  "description": "Auto-detects HLS playlist requests on the current tab and downloads them via the local Node.js engine.",
+  "description": "Detects supported media streams on the current tab and downloads them via the local IntClip engine.",
   "permissions": [
     "downloads",
     "webRequest",
@@ -15,7 +15,7 @@
     "<all_urls>"
   ],
   "action": {
-    "default_title": "HLS Downloader",
+    "default_title": "IntClip",
     "default_popup": "popup.html"
   },
   "background": {
