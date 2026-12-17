@@ -6,17 +6,35 @@ const MAX_STREAMS_PER_TAB = 30;
 const JOB_IDS_KEY = "trackedJobIds";
 const JOBS_KEY = "downloadJobs";
 const JOB_ALARM = "syncDownloadJobs";
+const volatileStorage = new Map();
+const localGet = keys => chrome.storage?.local ? chrome.storage.local.get(keys) : Promise.resolve(Object.fromEntries((Array.isArray(keys) ? keys : Object.keys(keys)).filter(key => volatileStorage.has(key)).map(key => [key, volatileStorage.get(key)])));
+const localSet = values => {
+  if (chrome.storage?.local) return chrome.storage.local.set(values);
+  for (const [key, value] of Object.entries(values)) volatileStorage.set(key, value);
+  return Promise.resolve();
+};
+const sessionGet = async key => chrome.storage?.session ? chrome.storage.session.get(key) : { [key]: volatileStorage.get(key) };
+const sessionSet = values => {
+  if (chrome.storage?.session) return chrome.storage.session.set(values);
+  for (const [key, value] of Object.entries(values)) volatileStorage.set(key, value);
+  return Promise.resolve();
+};
+const sessionRemove = key => {
+  if (chrome.storage?.session) return chrome.storage.session.remove(key);
+  volatileStorage.delete(key);
+  return Promise.resolve();
+};
 
 async function syncJobs() {
   try {
     const response = await fetch("http://127.0.0.1:8787/jobs");
     if (!response.ok) return;
     const { jobs = [] } = await response.json();
-    const stored = await chrome.storage.local.get([JOB_IDS_KEY]);
+    const stored = await localGet([JOB_IDS_KEY]);
     const ids = [...new Set([...(stored[JOB_IDS_KEY] || []), ...jobs.map(job => job.id)])].slice(-50);
     const byId = new Map(jobs.map(job => [job.id, job]));
     const tracked = ids.map(id => byId.get(id)).filter(Boolean);
-    await chrome.storage.local.set({ [JOB_IDS_KEY]: ids, [JOBS_KEY]: tracked });
+    await localSet({ [JOB_IDS_KEY]: ids, [JOBS_KEY]: tracked });
   } catch { /* Engine availability is shown by the popup. */ }
 }
 
@@ -32,9 +50,9 @@ chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === JOB_ALARM) syncJ
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "TRACK_JOB" && typeof message.id === "string") {
     (async () => {
-      const stored = await chrome.storage.local.get([JOB_IDS_KEY]);
+      const stored = await localGet([JOB_IDS_KEY]);
       const ids = [...new Set([...(stored[JOB_IDS_KEY] || []), message.id])].slice(-50);
-      await chrome.storage.local.set({ [JOB_IDS_KEY]: ids });
+      await localSet({ [JOB_IDS_KEY]: ids });
       await syncJobs();
       sendResponse({ ok: true });
     })();
@@ -51,8 +69,9 @@ function addStream(tabId, url, source) {
   let list = streamsByTab.get(tabId);
   if (!list) streamsByTab.set(tabId, list = []);
   if (list.some(item => item.url === url)) return;
-  list.unshift({ url, source, foundAt: Date.now() });
+  list.unshift({ url, source, foundAt: Date.now(), thumbnail: null });
   if (list.length > MAX_STREAMS_PER_TAB) list.length = MAX_STREAMS_PER_TAB;
+  sessionSet({ [`hlsStreams:${tabId}`]: list }).catch(() => {});
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -68,9 +87,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (frames && frames.size === 0) playingFramesByTab.delete(tabId);
     sendResponse({ ok: true });
   } else if (message?.type === "GET_STREAMS" && Number.isInteger(message.tabId)) {
-    sendResponse({ playing: isTabPlaying(message.tabId), streams: streamsByTab.get(message.tabId) || [] });
+    (async () => {
+      const key = `hlsStreams:${message.tabId}`;
+      let streams = streamsByTab.get(message.tabId);
+      if (!streams) {
+        const stored = await sessionGet(key);
+        streams = stored[key] || [];
+        streamsByTab.set(message.tabId, streams);
+      }
+      if (streams.length) {
+        try {
+          const tab = await chrome.tabs.get(message.tabId);
+          let pageInfo = {};
+          try { pageInfo = await chrome.tabs.sendMessage(message.tabId, { type: "GET_VIDEO_INFO" }); } catch { /* Restricted tabs have no content script. */ }
+          for (const item of streams) item.title ||= pageInfo.title || tab.title || "HLS video";
+          if (!streams[0].thumbnail) {
+            const thumbnail = pageInfo.poster || await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 55 });
+            for (const item of streams) item.thumbnail = thumbnail;
+            await sessionSet({ [key]: streams });
+          }
+        } catch { /* Some pages cannot be captured; cards still show a placeholder. */ }
+      }
+      sendResponse({ playing: isTabPlaying(message.tabId), streams });
+    })();
+    return true;
   } else if (message?.type === "CLEAR_STREAMS" && Number.isInteger(message.tabId)) {
     streamsByTab.delete(message.tabId);
+    sessionRemove(`hlsStreams:${message.tabId}`);
     sendResponse({ ok: true });
   } else if (message?.type === "SELECT_STREAM" && Number.isInteger(message.tabId)) {
     const item = (streamsByTab.get(message.tabId) || []).find(x => x.url === message.url);
@@ -80,7 +123,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 chrome.webRequest.onBeforeRequest.addListener(details => {
-  if (!isTabPlaying(details.tabId)) return;
+  if (details.tabId < 0) return;
   const url = details.url;
   // Common HLS URL patterns, including playlists with query strings.
   if (/\.m3u8(?:$|[?#])/i.test(url) || /(?:playlist|manifest)[^/?#]*\.m3u8/i.test(url)) {
@@ -89,7 +132,7 @@ chrome.webRequest.onBeforeRequest.addListener(details => {
 }, { urls: ["<all_urls>"], types: ["xmlhttprequest", "media", "other"] });
 
 chrome.webRequest.onCompleted.addListener(details => {
-  if (!isTabPlaying(details.tabId)) return;
+  if (details.tabId < 0) return;
   const headers = details.responseHeaders || [];
   const contentType = headers.find(h => h.name.toLowerCase() === "content-type")?.value || "";
   if (/mpegurl|vnd\.apple\.mpegurl/i.test(contentType)) {
@@ -100,10 +143,12 @@ chrome.webRequest.onCompleted.addListener(details => {
 chrome.tabs.onRemoved.addListener(tabId => {
   playingFramesByTab.delete(tabId);
   streamsByTab.delete(tabId);
+  sessionRemove(`hlsStreams:${tabId}`);
 });
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading") {
     playingFramesByTab.delete(tabId);
     streamsByTab.delete(tabId);
+    sessionRemove(`hlsStreams:${tabId}`);
   }
 });

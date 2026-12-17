@@ -1,55 +1,136 @@
 const API = "http://127.0.0.1:8787";
 const $ = id => document.getElementById(id);
-let pollTimer = null, activeJob = null, currentTabId = null, detectTimer = null;
-const JOB_ID_KEY = "activeJobId";
+let currentTabId = null;
+const launching = new Set();
+const DEFAULTS = { workerCount: 8, networkRoute: "proxy" };
+const FALLBACK_KEY = "hlsDownloaderState";
+const qualityCache = new Map();
+const qualityRequests = new Map();
 
+async function localGet(keysOrDefaults) {
+  if (chrome.storage?.local) return chrome.storage.local.get(keysOrDefaults);
+  const saved = JSON.parse(localStorage.getItem(FALLBACK_KEY) || "{}");
+  if (Array.isArray(keysOrDefaults)) return Object.fromEntries(keysOrDefaults.filter(key => key in saved).map(key => [key, saved[key]]));
+  return Object.fromEntries(Object.entries(keysOrDefaults).map(([key, fallback]) => [key, saved[key] ?? fallback]));
+}
+async function localSet(values) {
+  if (chrome.storage?.local) return chrome.storage.local.set(values);
+  const saved = JSON.parse(localStorage.getItem(FALLBACK_KEY) || "{}");
+  localStorage.setItem(FALLBACK_KEY, JSON.stringify({ ...saved, ...values }));
+}
 
 async function getCurrentTab() {
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
   currentTabId = tabs[0]?.id ?? null;
 }
+
+function hostOf(rawUrl) {
+  try { return new URL(rawUrl).hostname; } catch { return "Detected HLS"; }
+}
+
 async function refreshStreams() {
   if (currentTabId == null) return;
   try {
     const data = await chrome.runtime.sendMessage({ type: "GET_STREAMS", tabId: currentTabId });
-    $("detectState").textContent = data?.playing ? "Video sedang diputar" : "Video tidak diputar";
     const list = $("streamList");
     list.replaceChildren();
     const streams = data?.streams || [];
+    $("detectState").textContent = streams.length ? `${streams.length} found` : "Scanning this tab";
     if (!streams.length) {
-      const p = document.createElement("p");
-      p.className = "empty";
-      p.textContent = data?.playing
-        ? "Video terdeteksi diputar; menunggu request playlist HLS…"
-        : "Putar video di halaman, lalu daftar HLS akan muncul di sini.";
-      list.append(p);
+      const empty = document.createElement("p");
+      empty.className = "empty";
+      empty.textContent = "HLS playlists will show up here when this page requests them. Video playback is not required.";
+      list.append(empty);
       return;
     }
     for (const item of streams) {
-      const row = document.createElement("div"); row.className = "stream-item";
-      const url = document.createElement("div"); url.className = "stream-url"; url.textContent = item.url;
-      const meta = document.createElement("div"); meta.className = "stream-meta";
-      meta.textContent = `${item.source} · ${new Date(item.foundAt).toLocaleTimeString()}`;
-      const select = document.createElement("button"); select.className = "small";
-      select.textContent = "Use this stream";
-      select.addEventListener("click", () => { $("url").value = item.url; $("name").value = "hls-video"; });
-      row.append(url, meta, select); list.append(row);
+      const row = document.createElement("article"); row.className = "stream-card";
+      const thumbnail = document.createElement("div"); thumbnail.className = "thumbnail";
+      if (item.thumbnail) {
+        const img = document.createElement("img"); img.src = item.thumbnail; img.alt = "Video thumbnail";
+        img.onerror = () => { img.remove(); thumbnail.classList.add("no-thumbnail"); };
+        thumbnail.append(img);
+      } else thumbnail.classList.add("no-thumbnail");
+      const detail = document.createElement("div"); detail.className = "card-detail";
+      const title = document.createElement("strong"); title.className = "video-title"; title.textContent = item.title || "HLS video"; title.title = title.textContent;
+      const meta = document.createElement("span"); meta.className = "stream-meta"; meta.textContent = hostOf(item.url);
+      const url = document.createElement("span"); url.className = "stream-url"; url.textContent = item.url; url.title = item.url;
+      let qualityState = qualityCache.get(item.url);
+      if (!qualityState) {
+        qualityState = { loading: true, qualities: [], selected: null };
+        qualityCache.set(item.url, qualityState);
+        loadQualityOptions(item.url);
+      }
+      const select = document.createElement("select"); select.className = "quality-select";
+      const choices = qualityState.loading ? [{ id: "", label: "Loading qualities…" }]
+        : qualityState.qualities.length ? qualityState.qualities : [{ id: "", label: "Auto · engine default" }];
+      for (const quality of choices) {
+        const option = document.createElement("option"); option.value = quality.id == null ? "" : String(quality.id); option.textContent = quality.label;
+        select.append(option);
+      }
+      select.value = qualityState.selected ?? (qualityState.selectedId == null ? (choices[0]?.id ?? "") : String(qualityState.selectedId));
+      select.disabled = qualityState.loading || choices.length < 2;
+      select.addEventListener("change", () => { qualityState.selected = select.value; });
+      detail.append(title, meta, select, url);
+      const action = document.createElement("button"); action.className = "download-button";
+      action.textContent = launching.has(item.url) ? "Starting…" : "↓ Download";
+      action.disabled = launching.has(item.url);
+      action.addEventListener("click", () => startDownload(item, action));
+      row.append(thumbnail, detail, action); list.append(row);
     }
   } catch {
     $("detectState").textContent = "Detection unavailable";
   }
 }
 
+function loadQualityOptions(url) {
+  if (qualityRequests.has(url)) return qualityRequests.get(url);
+  const request = (async () => {
+    const settings = await localGet(DEFAULTS);
+    const response = await fetch(`${API}/qualities`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, useProxy: settings.networkRoute === "proxy" })
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Could not read playlist qualities.");
+    const state = qualityCache.get(url);
+    if (!state) return;
+    state.loading = false; state.qualities = data.qualities || []; state.selectedId = data.selectedId;
+  })().catch(error => {
+    const state = qualityCache.get(url);
+    if (state) { state.loading = false; state.error = error.message; state.qualities = [{ id: "", label: "Auto · engine default" }]; }
+  }).finally(() => {
+    qualityRequests.delete(url);
+    refreshStreams();
+  });
+  qualityRequests.set(url, request);
+  return request;
+}
+
+async function loadSettings() {
+  const saved = await localGet(DEFAULTS);
+  $("workers").value = String(saved.workerCount);
+  $("route").value = saved.networkRoute;
+}
+$("workers").addEventListener("change", () => localSet({ workerCount: Number($("workers").value) }));
+$("route").addEventListener("change", async () => {
+  await localSet({ networkRoute: $("route").value });
+  qualityCache.clear(); qualityRequests.clear();
+  refreshStreams();
+});
+
 async function checkEngine() {
   try {
-    const r = await fetch(`${API}/health`);
-    if (!r.ok) throw new Error();
-    const data = await r.json();
-    $("connection").textContent = `● Engine connected · Proxy ${data.proxyConfigured ? "configured" : "not configured"}`;
-    $("connection").style.color = "#86efac";
+    const response = await fetch(`${API}/health`);
+    if (!response.ok) throw new Error();
+    const data = await response.json();
+    $("connection").textContent = `● Engine connected${data.proxyConfigured ? " · Proxy ready" : " · Proxy not configured"}`;
+    $("connection").classList.add("online");
+    $("footerStatus").textContent = "Ready to download";
   } catch {
-    $("connection").textContent = "● Engine offline — jalankan npm start";
-    $("connection").style.color = "#fca5a5";
+    $("connection").textContent = "● Engine offline — start npm start";
+    $("connection").classList.remove("online");
+    $("footerStatus").textContent = "Engine unavailable";
   }
 }
 
@@ -57,102 +138,132 @@ async function checkIp() {
   $("ip").textContent = "Checking…";
   try {
     const proxy = $("route").value === "proxy" ? "1" : "0";
-    const r = await fetch(`${API}/ip-check?proxy=${proxy}`);
-    const data = await r.json();
-    if (!r.ok) throw new Error(data.error || "IP check failed");
+    const response = await fetch(`${API}/ip-check?proxy=${proxy}`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "IP check failed");
     $("ip").textContent = `${data.egressIp} (${data.route})`;
-  } catch (e) {
-    $("ip").textContent = `Check failed: ${e.message}`;
-  }
+  } catch (error) { $("ip").textContent = `Check failed: ${error.message}`; }
 }
 
-const speedText = n => `${(n / 1024 / 1024).toFixed(2)} MB/s`;
-function showStatus() { $("status").classList.remove("hidden"); }
-
-async function startDownload() {
-  const url = $("url").value.trim();
-  if (!/^https?:\/\//i.test(url)) return alert("Masukkan URL HTTP/HTTPS M3U8 yang valid.");
-  $("start").disabled = true; $("start").textContent = "Starting…";
-  $("message").textContent = ""; $("save").classList.add("hidden"); showStatus();
+async function startDownload(item, button) {
+  if (launching.has(item.url)) return;
+  launching.add(item.url); button.disabled = true; button.textContent = "Starting…";
   try {
-    const r = await fetch(`${API}/download`, {
-      method: "POST", headers: {"Content-Type":"application/json"},
+    const settings = await localGet(DEFAULTS);
+    const response = await fetch(`${API}/download`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        url, concurrency: Number($("workers").value),
-        outputName: $("name").value.trim() || "hls-video",
-        useProxy: $("route").value === "proxy"
+        url: item.url,
+        concurrency: Number(settings.workerCount) || 8,
+        outputName: item.title || "HLS video",
+        qualityId: qualityCache.get(item.url)?.selected ?? qualityCache.get(item.url)?.selectedId,
+        useProxy: settings.networkRoute === "proxy"
       })
     });
-    const data = await r.json();
-    if (!r.ok) throw new Error(data.error || "Tidak dapat memulai download.");
-    activeJob = data.id;
-    await chrome.storage.local.set({ [JOB_ID_KEY]: activeJob });
-    chrome.runtime.sendMessage({ type: "TRACK_JOB", id: activeJob }).catch(() => {});
-    pollTimer = setInterval(pollJob, 1000);
-    await pollJob();
-  } catch (e) {
-    $("message").textContent = e.message;
-    $("start").disabled = false; $("start").textContent = "Start download";
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Could not start download.");
+    const stored = await localGet(["trackedJobIds"]);
+    await localSet({ activeJobId: result.id, trackedJobIds: [...new Set([...(stored.trackedJobIds || []), result.id])] });
+    chrome.runtime.sendMessage({ type: "TRACK_JOB", id: result.id }).catch(() => {});
+    $("footerStatus").textContent = "Download started";
+    await refreshJobs();
+  } catch (error) {
+    $("footerStatus").textContent = error.message;
+  } finally {
+    launching.delete(item.url);
+    button.disabled = false; button.textContent = "↓ Download";
   }
 }
 
-async function pollJob() {
-  if (!activeJob) return;
-  try {
-    const r = await fetch(`${API}/jobs/${activeJob}`);
-    const job = await r.json();
-    if (!r.ok) throw new Error(job.error || "Gagal membaca status.");
-    $("phase").textContent = job.status === "error" ? "Download failed" : job.status === "cancelled" ? "Cancelled" : job.status === "completed" ? "Completed" : job.status;
-    $("percent").textContent = `${Number.isFinite(job.progress) ? job.progress : 0}%`;
-    $("barFill").style.width = `${Number.isFinite(job.progress) ? job.progress : 0}%`;
-    $("segments").textContent = `${job.completedSegments || 0} / ${job.totalSegments || 0} segments`;
-    $("speed").textContent = speedText(job.speedBytesPerSec || 0);
-    $("fileName").textContent = job.fileName || "";
-    const elapsed = job.elapsedMs || (job.startedAt ? Date.now() - job.startedAt : 0);
-    $("elapsed").textContent = `Elapsed ${Math.floor(elapsed / 1000)}s`;
-    $("message").textContent = job.error || (job.status === "completed" ? (job.fileAvailable ? "Output file available." : "Download completed, but the output file is unavailable.") : job.egressIp ? `Route: ${job.route} · Egress IP: ${job.egressIp}` : "");
-    if (job.status === "completed") {
-      clearInterval(pollTimer); $("save").classList.toggle("hidden", !job.fileAvailable);
-      $("save").onclick = () => chrome.downloads.download({
-        url: `${API}/jobs/${job.id}/file`, filename: job.fileName, saveAs: true
-      });
-      $("start").disabled = false; $("start").textContent = "Start another download";
-    } else if (["error", "cancelled"].includes(job.status)) {
-      clearInterval(pollTimer); $("start").disabled = false; $("start").textContent = "Try again";
-    }
-  } catch (e) {
-    $("message").textContent = e.message; clearInterval(pollTimer);
-    $("start").disabled = false; $("start").textContent = "Try again";
-  }
+function elapsedText(job) {
+  const elapsed = job.elapsedMs || (job.startedAt ? Date.now() - job.startedAt : 0);
+  return `${Math.floor(elapsed / 60000)}:${String(Math.floor(elapsed / 1000) % 60).padStart(2, "0")}`;
 }
-async function restoreJob() {
+
+function speedText(bytesPerSecond) {
+  const speed = Number(bytesPerSecond) || 0;
+  return speed >= 1_000_000
+    ? `${(speed / 1_000_000).toFixed(1)} MB/s`
+    : `${(speed / 1_000).toFixed(0)} KB/s`;
+}
+
+async function cancelJob(jobId) {
   try {
-    const stored = await chrome.storage.local.get([JOB_ID_KEY]);
-    activeJob = stored[JOB_ID_KEY] || null;
-    if (!activeJob) {
-      const r = await fetch(`${API}/jobs`);
-      if (!r.ok) return;
-      const { jobs = [] } = await r.json();
-      const latest = jobs[0];
-      if (latest) {
-        activeJob = latest.id;
-        await chrome.storage.local.set({ [JOB_ID_KEY]: activeJob });
-        chrome.runtime.sendMessage({ type: "TRACK_JOB", id: activeJob }).catch(() => {});
+    await fetch(`${API}/jobs/${jobId}/cancel`, { method: "POST" });
+    await refreshJobs();
+  } catch { $("footerStatus").textContent = "Could not cancel download"; }
+}
+
+async function removeJob(jobId) {
+  try {
+    const response = await fetch(`${API}/jobs/${jobId}`, { method: "DELETE" });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Could not remove download record.");
+    const saved = await localGet(["trackedJobIds", "activeJobId"]);
+    await localSet({
+      trackedJobIds: (saved.trackedJobIds || []).filter(id => id !== jobId),
+      activeJobId: saved.activeJobId === jobId ? null : saved.activeJobId
+    });
+    await refreshJobs();
+  } catch (error) { $("footerStatus").textContent = error.message; }
+}
+
+async function refreshJobs() {
+  try {
+    const response = await fetch(`${API}/jobs`);
+    if (!response.ok) throw new Error();
+    const { jobs = [] } = await response.json();
+    const list = $("jobList"); list.replaceChildren();
+    $("jobCount").textContent = String(jobs.length);
+    if (!jobs.length) {
+      const empty = document.createElement("p"); empty.className = "empty"; empty.textContent = "Your downloads will appear here."; list.append(empty); return;
+    }
+    for (const job of jobs) {
+      const row = document.createElement("article"); row.className = "job-card";
+      const detail = document.createElement("div"); detail.className = "job-top";
+      const name = document.createElement("strong"); name.className = "video-title"; name.textContent = job.fileName || "HLS video";
+      const phase = document.createElement("span"); phase.className = "job-phase"; phase.textContent = job.status.replaceAll("_", " ");
+      detail.append(name, phase);
+      const bar = document.createElement("div"); bar.className = "bar";
+      const fill = document.createElement("div"); fill.className = "bar-fill"; fill.style.width = `${Number.isFinite(job.progress) ? job.progress : 0}%`; bar.append(fill);
+      const stats = document.createElement("div"); stats.className = "job-stats";
+      const progress = document.createElement("span"); progress.textContent = `${job.qualityLabel ? `${job.qualityLabel} · ` : ""}${Number.isFinite(job.progress) ? job.progress : 0}% · ${job.completedSegments || 0}/${job.totalSegments || 0} segments`;
+      const speed = document.createElement("span"); speed.textContent = job.status === "completed" ? "Complete" : speedText(job.speedBytesPerSec);
+      const elapsed = document.createElement("span"); elapsed.className = "elapsed-time"; elapsed.textContent = `Elapsed ${elapsedText(job)}`;
+      stats.append(progress, speed, elapsed);
+      row.append(detail, bar, stats);
+      if (job.error) { const error = document.createElement("p"); error.className = "job-error"; error.textContent = job.error; row.append(error); }
+      const actions = document.createElement("div"); actions.className = "job-actions";
+      if (job.status === "completed" && job.fileAvailable) {
+        const save = document.createElement("button"); save.className = "download-button"; save.textContent = "Save MP4";
+        save.addEventListener("click", () => chrome.downloads.download({ url: `${API}/jobs/${job.id}/file`, filename: job.fileName, saveAs: true })); actions.append(save);
+      } else if (["queued", "downloading_playlist", "downloading_segments", "merging", "remuxing", "running"].includes(job.status)) {
+        const cancel = document.createElement("button"); cancel.className = "cancel-button"; cancel.textContent = "Cancel";
+        cancel.addEventListener("click", () => cancelJob(job.id)); actions.append(cancel);
       }
+      if (["completed", "error", "cancelled"].includes(job.status)) {
+        const remove = document.createElement("button"); remove.className = "remove-button"; remove.textContent = "Remove";
+        remove.title = "Remove this item from download history";
+        remove.addEventListener("click", () => removeJob(job.id)); actions.append(remove);
+      }
+      if (actions.childElementCount) row.append(actions);
+      list.append(row);
     }
-    if (activeJob) {
-      showStatus();
-      $("start").disabled = true;
-      $("start").textContent = "Download in progress";
-      pollTimer = setInterval(pollJob, 1000);
-      await pollJob();
-    }
-  } catch { /* checkEngine reports engine availability separately */ }
+  } catch {
+    $("jobList").innerHTML = '<p class="empty">Engine unavailable. Job status will return when it reconnects.</p>';
+  }
 }
-$("start").addEventListener("click", startDownload);
-$("checkIp").addEventListener("click", checkIp);
-checkEngine();
-restoreJob();
 
+$("openSettings").addEventListener("click", () => {
+  $("homeView").classList.add("hidden"); $("settingsView").classList.remove("hidden");
+  $("subtitle").textContent = "Workers, network, and IP check"; $("openSettings").classList.add("hidden");
+});
+$("backHome").addEventListener("click", () => {
+  $("settingsView").classList.add("hidden"); $("homeView").classList.remove("hidden");
+  $("subtitle").textContent = "Detected streams on this tab"; $("openSettings").classList.remove("hidden");
+});
+$("checkIp").addEventListener("click", checkIp);
 $("refreshStreams").addEventListener("click", refreshStreams);
-getCurrentTab().then(() => { refreshStreams(); detectTimer = setInterval(refreshStreams, 1500); });
+
+loadSettings(); checkEngine(); getCurrentTab().then(() => { refreshStreams(); setInterval(refreshStreams, 1800); });
+refreshJobs(); setInterval(refreshJobs, 1500);

@@ -3,7 +3,7 @@
 Chrome Extension + local Node.js engine. Supports authorized, unencrypted MPEG-TS HLS downloads through a user-configured HTTP/HTTPS or SOCKS5 proxy. It can also use a system VPN.
 
 ## Persistent job tracking
-The engine exposes `GET /jobs`, `GET /jobs/:id`, `POST /download`, `POST /jobs/:id/cancel`, and `GET /jobs/:id/file` in addition to `/health` and `/ip-check`. Job metadata is saved in `downloads/.jobs/`; completed jobs remain available in the history, and active jobs are marked interrupted if the engine restarts because segment work cannot safely resume. Proxy credentials are not written to job metadata. The extension stores tracked job IDs in `chrome.storage.local`, while its MV3 service worker refreshes job snapshots with an alarm. Closing the popup does not stop the Node.js download.
+The engine exposes `GET /jobs`, `GET /jobs/:id`, `POST /qualities` to list master-playlist renditions, `POST /download`, `POST /jobs/:id/cancel`, `DELETE /jobs/:id` for removing completed or failed history entries, and `GET /jobs/:id/file` in addition to `/health` and `/ip-check`. Removing a history entry leaves its completed MP4 file intact. Job metadata is saved in `downloads/.jobs/`; active jobs are marked interrupted if the engine restarts because segment work cannot safely resume. Proxy credentials are not written to job metadata. The extension stores tracked job IDs in `chrome.storage.local`, while its MV3 service worker refreshes job snapshots with an alarm. Closing the popup does not stop the Node.js download.
 
 Progress is reported by the engine with explicit states (`queued`, `downloading_playlist`, `downloading_segments`, `merging`, `remuxing`, `completed`, `error`, and `cancelled`). The popup restores the last tracked job and provides its filename, phase, percentage, segment counts, speed, elapsed time, error, and completed-file action.
 
@@ -58,11 +58,11 @@ A VPN is system-level. Connect it using your VPN provider's app and enable its k
 - Parallel workers are configurable (1–32). More workers do not necessarily improve speed and the source may enforce its own limits.
 
 
-## Automatic HLS detection while video is playing
-The extension now observes network requests only while an HTML5 video element in the current tab reports playback. Open the extension popup while the video is playing; detected `.m3u8` URLs appear under **Auto-detected streams**. Choose **Use this stream** to fill the download URL, then start the download.
+## Automatic HLS detection
+The extension observes playlist requests in the current tab without waiting for an HTML5 video to start playing. Detected `.m3u8` URLs appear as stream cards with a page thumbnail and a quality selector populated from the master playlist; use **Download** on a card to start the selected rendition. The output file name is based on the detected video/page title. Worker count, network route, and egress IP check are in the popup settings view.
 
 ### Detection permissions and limitations
 - The extension requests broad site access (`<all_urls>`) plus `webRequest` so it can observe playlist requests on pages you choose to visit. Chrome will show this permission during installation.
-- Detection starts on the `playing` event and pauses tracking when video playback pauses/ends. Some sites may issue their playlist request before the playback event, hide the playlist behind a custom transport, or use non-HLS streaming; those streams may not be detected.
+- Playlist request detection does not depend on video playback, but some sites hide the playlist behind a custom transport or use non-HLS streaming; those streams may not be detected.
 - Detection identifies playlist URLs; it does not bypass DRM, encryption, login requirements, paywalls, or other access controls. Use only streams you are authorized to download.
 - Keep the extension enabled on the target tab and open its popup to view the detected list.

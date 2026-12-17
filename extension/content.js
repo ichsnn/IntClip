@@ -8,6 +8,14 @@
   };
   const playing = new WeakSet();
 
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message?.type !== "GET_VIDEO_INFO") return;
+    const video = [...document.querySelectorAll("video")].find(v => v.currentSrc || v.src) || document.querySelector("video");
+    const title = video?.getAttribute("title") || video?.getAttribute("aria-label") || document.querySelector('meta[property="og:title"]')?.content || document.title;
+    const poster = video?.poster || document.querySelector('meta[property="og:image"]')?.content || null;
+    sendResponse({ title, poster });
+  });
+
   function attach(video) {
     if (video.__hlsDetectAttached) return;
     video.__hlsDetectAttached = true;

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "HLS Parallel Downloader \u2014 Privacy",
   "version": "2.0.0",
-  "description": "Auto-detects authorized HLS streams while a video is playing; downloads via local Node.js engine.",
+  "description": "Auto-detects HLS playlist requests on the current tab and downloads them via the local Node.js engine.",
   "permissions": [
     "downloads",
     "webRequest",
@@ -20,6 +20,9 @@
   },
   "background": {
     "service_worker": "background.js"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; img-src 'self' data: https: http:"
   },
   "content_scripts": [
     {

@@ -28,11 +28,28 @@ function publicJob(job) {
 function persistJob(job) {
   job.updatedAt = Date.now();
   const target = path.join(JOB_DIR, `${job.id}.json`);
-  const temporary = `${target}.tmp`;
+  const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
   const previous = persistQueues.get(job.id) || Promise.resolve();
   const next = previous.catch(() => {}).then(async () => {
-    await fs.promises.writeFile(temporary, JSON.stringify(job), { mode: 0o600 });
-    await fs.promises.rename(temporary, target);
+    const snapshot = JSON.stringify(job);
+    await fs.promises.writeFile(temporary, snapshot, { mode: 0o600 });
+    try {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await fs.promises.rename(temporary, target);
+          break;
+        } catch (error) {
+          if (!["EPERM", "EACCES", "EEXIST"].includes(error.code) || attempt >= 3) throw error;
+          await new Promise(resolve => setTimeout(resolve, 40 * (attempt + 1)));
+        }
+      }
+    } catch (error) {
+      if (!["EPERM", "EACCES", "EEXIST"].includes(error.code)) throw error;
+      // Windows may reject replacing an existing file via rename while it is briefly held open.
+      // The direct write keeps progress updates flowing after the retry window.
+      await fs.promises.writeFile(target, snapshot, { mode: 0o600 });
+      await fs.promises.unlink(temporary).catch(() => {});
+    }
   });
   persistQueues.set(job.id, next);
   return next;
@@ -117,20 +134,67 @@ function validateUrl(value) {
   return url;
 }
 
-async function resolvePlaylist(inputUrl, agent) {
-  let { text, finalUrl } = await requestText(inputUrl, agent);
+function parseVariants(text, finalUrl) {
   const lines = text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
   const variants = [];
   for (let i = 0; i < lines.length; i++) {
     if (lines[i].startsWith("#EXT-X-STREAM-INF:")) {
-      const bw = lines[i].match(/(?:^|,)BANDWIDTH=(\d+)/i);
+      const attributes = lines[i].slice(lines[i].indexOf(":") + 1);
+      const bw = attributes.match(/(?:^|,)\s*BANDWIDTH=(\d+)/i);
+      const averageBw = attributes.match(/(?:^|,)\s*AVERAGE-BANDWIDTH=(\d+)/i);
+      const resolution = attributes.match(/(?:^|,)\s*RESOLUTION=(\d+)x(\d+)/i);
       const next = lines.slice(i + 1).find(line => !line.startsWith("#"));
-      if (next) variants.push({ bandwidth: bw ? Number(bw[1]) : 0, url: new URL(next, finalUrl).href });
+      if (next) variants.push({
+        id: String(i),
+        bandwidth: Number(bw?.[1] || averageBw?.[1] || 0),
+        width: resolution ? Number(resolution[1]) : 0,
+        height: resolution ? Number(resolution[2]) : 0,
+        pixels: resolution ? Number(resolution[1]) * Number(resolution[2]) : 0,
+        url: new URL(next, finalUrl).href
+      });
     }
   }
+  return variants.sort((a, b) => b.bandwidth - a.bandwidth || b.pixels - a.pixels);
+}
+
+function qualityLabel(variant) {
+  if (variant.height) {
+    const rate = variant.bandwidth ? ` · ~${(variant.bandwidth / 1_000_000).toFixed(1)} Mbps` : "";
+    return `${variant.height}p${rate}`;
+  }
+  return variant.bandwidth ? `${(variant.bandwidth / 1_000_000).toFixed(1)} Mbps` : "Source quality";
+}
+
+async function inspectQualities(inputUrl, agent) {
+  const { text, finalUrl } = await requestText(inputUrl, agent);
+  if (!text.includes("#EXTM3U")) throw new Error("Playlist M3U8 tidak valid.");
+  const variants = parseVariants(text, finalUrl);
+  if (!variants.length) return [{ id: "source", label: "Source playlist quality", bandwidth: 0, width: 0, height: 0 }];
+  return variants.map(({ id, bandwidth, width, height }) => ({
+    id, label: qualityLabel({ bandwidth, width, height }), bandwidth, width, height
+  }));
+}
+
+async function resolvePlaylist(inputUrl, agent, requestedQualityId) {
+  let { text, finalUrl } = await requestText(inputUrl, agent);
+  let variants = parseVariants(text, finalUrl);
+  let selectedQuality = { id: "source", label: "Source playlist quality", bandwidth: 0, width: 0, height: 0 };
   if (variants.length) {
-    variants.sort((a, b) => b.bandwidth - a.bandwidth);
-    ({ text, finalUrl } = await requestText(variants[0].url, agent));
+    const selected = requestedQualityId == null
+      ? variants[0]
+      : variants.find(variant => variant.id === String(requestedQualityId));
+    if (!selected) throw new Error("Selected quality is no longer available. Refresh the stream and choose again.");
+    selectedQuality = { id: selected.id, label: qualityLabel(selected), bandwidth: selected.bandwidth, width: selected.width, height: selected.height };
+    ({ text, finalUrl } = await requestText(selected.url, agent));
+    // Some providers nest another master playlist behind the first variant.
+    variants = parseVariants(text, finalUrl);
+    if (variants.length) {
+      const nested = variants[0];
+      ({ text, finalUrl } = await requestText(nested.url, agent));
+      if (!selectedQuality.height && nested.height) selectedQuality = { id: selectedQuality.id, label: qualityLabel(nested), bandwidth: nested.bandwidth, width: nested.width, height: nested.height };
+    }
+  } else if (requestedQualityId != null && String(requestedQualityId) !== "source") {
+    throw new Error("This playlist has no selectable quality variants. Refresh the stream and choose source quality.");
   }
 
   if (!text.includes("#EXTM3U")) throw new Error("Playlist M3U8 tidak valid.");
@@ -142,7 +206,7 @@ async function resolvePlaylist(inputUrl, agent) {
     .filter(s => s && !s.startsWith("#"))
     .map(s => new URL(s, finalUrl).href);
   if (!segments.length) throw new Error("Tidak menemukan segmen media.");
-  return segments;
+  return { segments, selectedQuality };
 }
 
 async function downloadOne(url, destination, agent, retries = 3) {
@@ -211,7 +275,8 @@ async function startJob(data) {
       job.status = "downloading_playlist";
       job.phase = "downloading_playlist";
       await persistJob(job);
-      const segments = await resolvePlaylist(data.url, route.agent);
+      const { segments, selectedQuality } = await resolvePlaylist(data.url, route.agent, data.qualityId);
+      job.qualityLabel = selectedQuality.label;
       job.totalSegments = segments.length;
       job.status = "downloading_segments";
       job.phase = "downloading_segments";
@@ -297,6 +362,18 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { route: route.route, egressIp: await checkEgressIp(route.agent) });
     } catch (e) { return sendJson(res, 502, { error: e.message }); }
   }
+  if (req.method === "POST" && pathname === "/qualities") {
+    try {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (body.length > 100_000) return sendJson(res, 413, { error: "Request terlalu besar." });
+      const data = JSON.parse(body || "{}");
+      validateUrl(data.url);
+      const route = routeFor(Boolean(data.useProxy));
+      const qualities = await inspectQualities(data.url, route.agent);
+      return sendJson(res, 200, { qualities, selectedId: qualities[0]?.id || "source" });
+    } catch (e) { return sendJson(res, 400, { error: e.message }); }
+  }
   if (req.method === "POST" && pathname === "/download") {
     try {
       let body = "";
@@ -312,6 +389,22 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && match) {
     const job = jobs.get(match[1]);
     return job ? sendJson(res, 200, publicJob(job)) : sendJson(res, 404, { error: "Job tidak ditemukan." });
+  }
+  if (req.method === "DELETE" && match) {
+    const job = jobs.get(match[1]);
+    if (!job) return sendJson(res, 404, { error: "Job tidak ditemukan." });
+    if (!["completed", "error", "cancelled"].includes(job.status)) {
+      return sendJson(res, 409, { error: "Job yang masih berjalan tidak dapat dihapus." });
+    }
+    try {
+      await fs.promises.unlink(path.join(JOB_DIR, `${job.id}.json`)).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      jobs.delete(job.id);
+      return sendJson(res, 200, { ok: true, id: job.id });
+    } catch (error) {
+      return sendJson(res, 500, { error: `Tidak dapat menghapus catatan job: ${error.message}` });
+    }
   }
   const cancelMatch = pathname.match(/^\/jobs\/([a-f0-9-]+)\/cancel$/i);
   if (req.method === "POST" && cancelMatch) {
