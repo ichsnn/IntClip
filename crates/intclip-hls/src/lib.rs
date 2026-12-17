@@ -772,8 +772,13 @@ fn parse_playlist(playlist: &str) -> Result<Inspection, HlsError> {
             let attrs = parse_attributes(&attrs_text);
             let bandwidth = attrs
                 .get("BANDWIDTH")
-                .or_else(|| attrs.get("AVERAGE-BANDWIDTH"))
-                .and_then(|value| value.parse().ok());
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|value| *value > 0)
+                .or_else(|| {
+                    attrs
+                        .get("AVERAGE-BANDWIDTH")
+                        .and_then(|value| value.parse().ok())
+                });
             let (width, height) = attrs
                 .get("RESOLUTION")
                 .and_then(|value| value.split_once('x'))
@@ -930,6 +935,17 @@ mod tests {
     }
 
     #[test]
+    fn zero_bandwidth_falls_back_to_average_bandwidth_like_node() {
+        let input = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=0,AVERAGE-BANDWIDTH=950000,RESOLUTION=640x360\nlow.m3u8\n";
+        let Inspection::Master { qualities, .. } = HlsAdapter.inspect(input, &context()).unwrap()
+        else {
+            panic!("expected master playlist");
+        };
+        assert_eq!(qualities[0].bandwidth, Some(950_000));
+        assert_eq!(qualities[0].label, "360p · ~0.9 Mbps");
+    }
+
+    #[test]
     fn parses_fmp4_init_segment_and_media_segments() {
         let input = include_str!("../../../fixtures/hls/media-fmp4.m3u8");
         let Inspection::Media(media) = HlsAdapter.inspect(input, &context()).unwrap() else {
@@ -953,6 +969,42 @@ mod tests {
             HlsAdapter.inspect(ranged, &context()),
             Err(HlsError::UnsupportedByteRange)
         );
+    }
+
+    #[test]
+    fn rejects_unsupported_low_latency_and_init_byte_ranges() {
+        let low_latency = "#EXTM3U\n#EXT-X-PART:DURATION=0.2,URI=\"part.m4s\"\n";
+        assert_eq!(
+            HlsAdapter.inspect(low_latency, &context()),
+            Err(HlsError::UnsupportedByteRange)
+        );
+        let session_key =
+            "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:2,\na.ts\n";
+        assert_eq!(
+            HlsAdapter.inspect(session_key, &context()),
+            Err(HlsError::UnsupportedEncryption)
+        );
+        let map_range =
+            "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"100@0\"\n#EXTINF:2,\na.m4s\n";
+        assert_eq!(
+            HlsAdapter.inspect(map_range, &context()),
+            Err(HlsError::UnsupportedByteRange)
+        );
+    }
+
+    #[test]
+    fn playlist_inspection_serializes_with_the_documented_discriminator() {
+        let inspection = HlsAdapter
+            .inspect(
+                "#EXTM3U\n#EXTINF:2,\nsegment.ts\n#EXT-X-ENDLIST\n",
+                &context(),
+            )
+            .unwrap();
+        let value = serde_json::to_value(inspection).unwrap();
+        assert_eq!(value["playlistType"], "media");
+        assert_eq!(value["hasEndList"], true);
+        assert_eq!(value["segments"][0]["durationSeconds"], 2.0);
+        assert_eq!(value["segments"][0]["uri"], "segment.ts");
     }
 
     #[test]

@@ -43,7 +43,7 @@ The core must be usable without the desktop shell. The extension and desktop app
 
 Use these checklists as the release gate for each phase. Check an item only when its evidence is committed or linked from the phase notes. Later phases stay open until their own criteria are verified.
 
-- [ ] Phase 0 — baseline behavior documented; HLS fixtures and FFmpeg policy recorded.
+- [x] Phase 0 — baseline behavior documented; HLS fixtures and FFmpeg policy recorded.
 - [x] Phase 1 — API examples and schemas recorded; versioned/idempotent metadata migration implemented; generic job and data locations defined; old metadata can be read.
 - [ ] Phase 2 — Cargo workspace, source adapter operations, and end-to-end HLS parity criteria satisfied.
 - [ ] Phase 3 — Rust host API compatibility, identity, and single-instance ownership verified.
@@ -59,7 +59,17 @@ Phase evidence and the detailed Phase 1 contract are in [`RUST_API_CONTRACT_V1.m
 - Create reproducible fixtures for HLS MPEG-TS, fMP4 with `EXT-X-MAP`, master playlists with separate audio, quality variants, proxy errors, cancellation, and engine restart.
 - Record the current API contract, job shape, output locations, metadata format, and permission and proxy behavior.
 - Set Windows as the first release target. Add other operating systems after the engine and packaging are stable.
-- Decide the FFmpeg release policy: require users to install it or bundle a binary whose licensing and distribution have been reviewed.
+- Initial FFmpeg distribution policy: require FFmpeg on `PATH`; do not bundle it in the Node or Rust package. Revisit bundling only as a separate packaging decision after distribution review.
+
+#### Node engine baseline
+
+- The Node host listens on `127.0.0.1:8787`. Job metadata lives in `downloads/.jobs/`, outputs in `downloads/`, and temporary work uses the operating system temp directory.
+- At startup, active job records are changed to terminal `error` with an interruption message. Segment state is not checkpointed, so downloads do not resume. Existing output files are retained.
+- `HLS_PROXY_URL` is process-environment configuration. Proxy mode accepts HTTP(S), SOCKS5, and SOCKS5H agents, checks egress through `api.ipify.org` before requesting the source, and fails closed when configuration or the check is unavailable. Direct mode uses no proxy agent.
+- Playlist requests time out after 30 seconds, proxy egress checks after 15 seconds, and media requests after 60 seconds. Segment downloads retry up to three times. Cancelling marks and persists the job as `cancelled` and prevents workers from starting later tasks; active requests and retries are not aborted, and cancellation during merge/remux is not observed.
+- FFmpeg is invoked from `PATH`. The current package does not bundle an FFmpeg binary.
+
+Shared fixtures cover master variants and audio, MPEG-TS, fMP4 init/media segments, encryption, and byte ranges. Rust loopback tests cover proxy fail-closed behavior, retries, concurrency, cancellation, and playable remux outputs.
 
 **Exit criteria:** Node.js behavior and support limits are documented, including scenarios that cannot resume after a restart.
 

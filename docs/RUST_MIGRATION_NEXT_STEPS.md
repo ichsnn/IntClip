@@ -6,7 +6,7 @@ Updated: 2026-12-17
 
 - Phase 1 contract and metadata migration are implemented. Local commit: `37abe53` (`feat(migration): establish phase 1 data contract`).
 - Phase 1 is checked complete in `RUST_DESKTOP_MIGRATION_PLAN.md` and legacy metadata migration has Node tests.
-- The Phase 1 push to `origin/master` was rejected by automatic approval review because the destination/payload was not explicitly verified. Do not work around that rejection. If retrying, get the required authorization for this commit and destination first.
+- Phase 1 was later included in the verified push of `54e6c25` to `origin/master`; there is no outstanding Phase 1 push authorization.
 - Phase 2 is in progress and has uncommitted workspace changes. The current working tree contains the Cargo workspace, `intclip-core`, `intclip-hls`, an engine scaffold with `main.rs`, shared playlist/media fixtures, tests, docs, and `.gitignore` updates.
 - `.gitignore` excludes Rust `target/` build artifacts. `Cargo.lock` is tracked for reproducible Rust dependency resolution.
 
@@ -14,7 +14,7 @@ Updated: 2026-12-17
 
 - Core job schema and lifecycle, camelCase JSON fields, configuration schema version, source adapter trait, explicit routing context, and redacted proxy URL debug output.
 - HLS master/media parsing, Node-compatible quality IDs and labels, default audio group selection, quality ordering, fMP4 init segment handling, and safe rejection of encryption, byte ranges, and playlist init-segment replacement.
-- Blocking HTTP fetch with explicit proxy configuration, bounded segment workers, retries, progress counters, cancellation checks, segment joining, and FFmpeg MP4 remuxing.
+- Explicitly routed playlist HTTP and cancellable async segment HTTP, bounded workers, retries, progress counters, cancellation, segment joining, and FFmpeg MP4 remuxing.
 - End-to-end fixtures cover MPEG-TS, fMP4, and separate audio; tests use FFprobe to inspect playable output and audio/video duration alignment.
 - `intclip-engine` currently only prints that it is a scaffold. The compatible loopback API belongs to Phase 3.
 
@@ -22,16 +22,15 @@ Updated: 2026-12-17
 
 1. Preview extraction is implemented in the adapter: it fetches the highest-ranked variant's first media segment (including fMP4 init data), extracts a scaled JPEG with FFmpeg, and returns the Node-compatible data URL. Loopback tests verify MPEG-TS and fMP4 JPEG data URLs.
 2. Active segment requests now use async HTTP and race both request startup and streamed response chunks against the cancellation flag; cancellation drops in-flight requests promptly while preserving the 60-second request timeout. A stalled-body loopback test verifies cancellation completes within four seconds.
-3. Retry after an HTTP 503, invalid proxy configuration, concurrency bounds, and cancellation during work are covered. Add serialization against the documented job/API shape and an unsupported-playlist matrix.
-4. Compare Rust playlist parsing, selected quality IDs/labels, audio rendition selection, and error behavior against Node using the same fixtures. Fix any differences and update the contract notes.
-5. Complete Phase 0 baseline notes that are still open: record the FFmpeg distribution policy and document current Node restart/proxy/cancellation behavior against the fixtures.
+3. Retry after an HTTP 503, invalid proxy configuration, concurrency bounds, cancellation during work, core job serialization, HLS inspection serialization, and unsupported session-key/low-latency/init-byte-range cases are covered. Expand the unsupported-playlist matrix as parity work progresses.
+4. Parity review found and fixed Rust's `BANDWIDTH=0` handling so it falls back to `AVERAGE-BANDWIDTH`, matching Node. Continue comparing nested master playlists and errors; Rust deliberately rejects session keys and low-latency parts while the Node parser currently ignores those tags.
+5. Phase 0 baseline notes and the initial FFmpeg packaging policy are recorded in `RUST_DESKTOP_MIGRATION_PLAN.md`.
 6. Formatting, `cargo test --workspace --offline`, and `npm test` pass. Keep rerunning them after implementation changes; loopback HTTP tests require execution with localhost access in this environment.
 7. Update the Phase 2 checklist and architecture/development docs to match verified behavior. Commit Phase 2 when its DoD is complete; then push that phase separately, subject to the same destination approval requirement.
-8. Before continuing, resolve the pending push authorization for Phase 1 commit `37abe53` to `origin/master`; the automatic reviewer rejected the previous push attempt.
 
 ## Verification last completed
 
-- `cargo test --workspace --offline`: all 18 tests passed, including active-request cancellation, retry, concurrency bounds, invalid proxy configuration, MPEG-TS/fMP4 preview extraction, and end-to-end MPEG-TS, fMP4, and separate-audio remux tests. The loopback test command required localhost access because sandboxed localhost access failed.
+- `cargo test --workspace --offline`: all 22 tests passed, including serialization, unsupported playlist cases, Node bandwidth fallback parity, active-request cancellation, retry, concurrency bounds, invalid proxy configuration, MPEG-TS/fMP4 preview extraction, and end-to-end remux tests. The loopback test command requires localhost access because sandboxed localhost access fails.
 - `npm test`: all 4 job metadata migration tests passed.
 - `cargo run -p intclip-engine --offline`: ran the expected Phase 2 scaffold message.
 - `git diff --check`: passed before the latest checkpoint edits.
