@@ -1,4 +1,4 @@
-use intclip_core::{NetworkRoute, OperationContext, RoutingConfig};
+use intclip_core::{NetworkRoute, OperationContext, RoutingConfig, SourceAdapter};
 use intclip_hls::{DownloadRequest, HlsAdapter};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -173,6 +173,29 @@ fn downloads_http_hls_segment_and_remuxes_a_playable_mp4() {
     assert_eq!(*progress.lock().unwrap(), (1, 1));
     assert_playable_mp4(&result.path, false);
     let _ = std::fs::remove_dir_all(output_dir);
+}
+
+#[test]
+fn preview_extracts_jpeg_data_url_from_http_media_playlist() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let (base_url, server) = serve_routes(
+        HashMap::from([
+            (
+                "/media.m3u8",
+                ("application/vnd.apple.mpegurl", MEDIA_PLAYLIST.as_bytes()),
+            ),
+            ("/segment.ts", ("video/mp2t", VIDEO_SEGMENT)),
+        ]),
+        2,
+    );
+    let preview = HlsAdapter
+        .preview(&format!("{base_url}/media.m3u8"), &direct_context())
+        .unwrap();
+    assert_eq!(server.join().unwrap(), 2);
+    let preview = preview.expect("preview should be generated for the fixture");
+    assert!(preview.starts_with("data:image/jpeg;base64,/9j/"));
 }
 
 #[test]

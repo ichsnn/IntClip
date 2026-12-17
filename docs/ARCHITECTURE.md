@@ -43,7 +43,7 @@ flowchart LR
 
 `server.mjs` currently combines the HTTP API, HLS adapter, job manager, proxy routing, and FFmpeg orchestration. It binds to `127.0.0.1:8787`. Job metadata is persisted as JSON under `downloads/.jobs/`; output media is saved under `downloads/`, with temporary segments in the operating system temp directory.
 
-The Rust migration is in progress. The Cargo workspace currently contains `intclip-core` (generic job lifecycle and routing contracts), `intclip-hls` (playlist inspection and download planning), and `intclip-engine` (composition root). The Rust binary is only a scaffold; it does not yet serve HTTP, fetch media, or replace the Node engine. See [`RUST_DESKTOP_MIGRATION_PLAN.md`](RUST_DESKTOP_MIGRATION_PLAN.md) for phase DoD tracking.
+The Rust migration is in progress. The Cargo workspace currently contains `intclip-core` (generic job lifecycle and routing contracts), `intclip-hls` (playlist inspection, preview extraction, segment downloads, and remuxing), and `intclip-engine` (composition root). The Rust binary is only a scaffold; it does not yet serve HTTP or replace the Node engine. See [`RUST_DESKTOP_MIGRATION_PLAN.md`](RUST_DESKTOP_MIGRATION_PLAN.md) for phase DoD tracking.
 
 The engine reads `HLS_PROXY_URL` from its environment. Direct mode uses the system route. Proxy mode fails closed when the proxy is missing or unusable. Proxy credentials are not returned by the API or included in public job snapshots. The local metadata currently includes the source URL, so treat `downloads/.jobs/` as potentially sensitive.
 

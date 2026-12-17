@@ -85,7 +85,7 @@ Phase evidence and the detailed Phase 1 contract are in [`RUST_API_CONTRACT_V1.m
 - [ ] MPEG-TS/fMP4 and separate audio are assembled and remuxed; output is validated as playable.
 - [ ] Node/Rust parity, restart recovery, and safe rejection fixtures pass; update support limits from observed results.
 
-Phase 2 is in progress. The current adapter parses playlists and produces a download plan; it does not fetch media, decode thumbnails, or create output files yet.
+Phase 2 is in progress. The adapter now fetches and remuxes HLS downloads and extracts JPEG preview data URLs from the first media segment. The engine host is still a scaffold; preview is available through the adapter, not through a Rust HTTP endpoint yet.
 
 - Create a Cargo workspace with core, engine host, and HLS adapter crates.
 - Define adapter operations such as `inspect`, `preview`, and `download`. Each operation receives routing and configuration through an explicit context.

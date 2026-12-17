@@ -406,6 +406,41 @@ fn fetch_text(client: &Client, url: &str) -> Result<String, HlsError> {
         .map_err(|error| HlsError::Network(error.without_url().to_string()))
 }
 
+fn fetch_bytes(client: &Client, url: &str) -> Result<Vec<u8>, HlsError> {
+    client
+        .get(url)
+        .send()
+        .map_err(|error| HlsError::Network(error.without_url().to_string()))?
+        .error_for_status()
+        .map_err(|error| HlsError::Network(error.without_url().to_string()))?
+        .bytes()
+        .map(|bytes| bytes.to_vec())
+        .map_err(|error| HlsError::Network(error.without_url().to_string()))
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0];
+        let b = *chunk.get(1).unwrap_or(&0);
+        let c = *chunk.get(2).unwrap_or(&0);
+        encoded.push(TABLE[(a >> 2) as usize] as char);
+        encoded.push(TABLE[(((a & 3) << 4) | (b >> 4)) as usize] as char);
+        encoded.push(if chunk.len() > 1 {
+            TABLE[(((b & 15) << 2) | (c >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            TABLE[(c & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    encoded
+}
+
 fn download_with_retry(
     client: &Client,
     url: &str,
@@ -492,12 +527,86 @@ impl SourceAdapter for HlsAdapter {
 
     fn preview(
         &self,
-        _playlist: &str,
+        playlist: &str,
         context: &OperationContext,
     ) -> Result<Option<String>, HlsError> {
         context.validate().map_err(HlsError::Core)?;
-        // Thumbnail decoding is provided by the engine's media service in a later increment.
-        Ok(None)
+        let client = make_client(context)?;
+        let master_url =
+            reqwest::Url::parse(playlist).map_err(|error| HlsError::Network(error.to_string()))?;
+        if !matches!(master_url.scheme(), "http" | "https") {
+            return Err(HlsError::InvalidPlaylist);
+        }
+        let text = fetch_text(&client, playlist)?;
+        let (media_text, media_url) = match parse_playlist(&text)? {
+            Inspection::Media(_) => (text, master_url),
+            Inspection::Master { qualities, .. } => {
+                let quality = qualities.first().ok_or(HlsError::MissingVariantUri)?;
+                let url = resolve_url(&master_url, &quality.uri)?;
+                let parsed_url = reqwest::Url::parse(&url)
+                    .map_err(|error| HlsError::Network(error.to_string()))?;
+                (fetch_text(&client, &url)?, parsed_url)
+            }
+        };
+        let Inspection::Media(media) = parse_playlist(&media_text)? else {
+            return Err(HlsError::InvalidPlaylist);
+        };
+        let segment = media.segments.first().ok_or(HlsError::MissingSegmentUri)?;
+        let mut sample = fetch_bytes(&client, &resolve_url(&media_url, &segment.uri)?)?;
+        let is_fmp4 = media.init_segment.is_some();
+        if let Some(init_uri) = media.init_segment {
+            let init = fetch_bytes(&client, &resolve_url(&media_url, &init_uri)?)?;
+            let mut combined = init;
+            combined.append(&mut sample);
+            sample = combined;
+        }
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let work_dir =
+            std::env::temp_dir().join(format!("intclip-preview-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&work_dir).map_err(io_error)?;
+        let sample_path = work_dir.join(if is_fmp4 { "sample.mp4" } else { "sample.ts" });
+        let result = (|| {
+            fs::write(&sample_path, sample).map_err(io_error)?;
+            let seek = segment
+                .duration_seconds
+                .map(|duration| duration.min(2.0).max(0.0) / 2.0)
+                .unwrap_or(1.0);
+            let ffmpeg = std::env::var_os("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".into());
+            let output = Command::new(ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(&sample_path)
+                .arg("-ss")
+                .arg(seek.to_string())
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-an",
+                    "-vf",
+                    "scale=480:-2,format=yuvj420p",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "pipe:1",
+                ])
+                .output()
+                .map_err(|error| HlsError::Ffmpeg(format!("Could not start FFmpeg: {error}")))?;
+            if !output.status.success() || output.stdout.is_empty() {
+                return Err(HlsError::Ffmpeg(format!(
+                    "Could not extract preview frame: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+            Ok(Some(format!(
+                "data:image/jpeg;base64,{}",
+                base64_encode(&output.stdout)
+            )))
+        })();
+        let _ = fs::remove_dir_all(&work_dir);
+        result
     }
 
     fn download(
