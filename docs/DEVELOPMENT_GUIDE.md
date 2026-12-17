@@ -49,6 +49,8 @@ npm start
 
 `npm start` selects the Node development engine. To select Rust instead, use `cargo run -p intclip-engine --offline`. Do not run both engines at once against port `8787` or the same data directory. Rust accepts `INTCLIP_PORT`, `INTCLIP_DATA_DIR`, and `INTCLIP_HANDSHAKE_FILE`; `/health` reports its runtime and version. Set `HLS_PROXY_URL` before launching the selected engine when using proxy mode.
 
+The Rust terminal logs engine startup and restored job count, then each job's route, egress-check result, progress about every five seconds, completion size/path, and failures or cancellation. Logs omit the source URL and egress IP.
+
 Load `extension/` as an unpacked extension from `chrome://extensions`. After changing `server.mjs`, restart the Node engine. After changing extension files or permissions, reload the extension and reopen the popup.
 
 For proxy mode, set `HLS_PROXY_URL` in the environment before starting Node.js. Direct mode must remain an explicit choice; never fall back to direct networking when proxy mode is selected but unavailable.

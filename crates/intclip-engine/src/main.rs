@@ -44,6 +44,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     lock.try_lock()
         .map_err(|e| format!("Engine data directory is already owned by another process: {e}"))?;
     let app = Arc::new(load_app(job_dir, data_dir)?);
+    eprintln!(
+        "[engine] restored {} job record(s)",
+        app.jobs.lock().unwrap().len()
+    );
     let port = std::env::var("INTCLIP_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -53,13 +57,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = std::env::var_os("INTCLIP_HANDSHAKE_FILE") {
         fs::write(path, json!({"host":"127.0.0.1","port":actual_port,"runtime":"rust","version":ENGINE_VERSION}).to_string())?;
     }
-    println!("{ENGINE_NAME} {ENGINE_VERSION} listening at http://127.0.0.1:{actual_port}");
+    println!("[engine] {ENGINE_NAME} {ENGINE_VERSION} listening at http://127.0.0.1:{actual_port}");
+    println!("[engine] output directory: {}", app.output_dir.display());
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
                 let state = Arc::clone(&app);
                 std::thread::spawn(move || {
-                    let _ = handle(stream, state);
+                    if let Err(error) = handle(stream, state) {
+                        eprintln!("[http] request I/O error: {error}");
+                    }
                 });
             }
             Err(error) => eprintln!("Request accept failed: {error}"),
@@ -385,6 +392,12 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         .lock()
         .unwrap()
         .insert(id.clone(), Arc::clone(&flag));
+    let route = if p["useProxy"].as_bool().unwrap_or(false) {
+        "proxy"
+    } else {
+        "direct"
+    };
+    println!("[job {id}] queued (route={route})");
     let state = Arc::clone(app);
     let args = p.clone();
     let job_id = id.clone();
@@ -423,6 +436,7 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
             persist(&app.job_dir, job).ok();
         }
         drop(j);
+        println!("[job {id}] egress check passed; resolving playlist");
         let out = app.output_dir.join(format!(
             "{id}-{}.mp4",
             safe_name(p["outputName"].as_str().unwrap_or("hls-video"))
@@ -476,9 +490,15 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
                             } else {
                                 (done * 90 / total) as u8
                             });
+                            j["downloadedBytes"] = json!(bytes);
+                            j["speedBytesPerSec"] =
+                                json!(bytes / started.elapsed().as_secs().max(1));
                             j["elapsedMs"] = json!(started.elapsed().as_millis() as u64);
                             j["updatedAt"] = json!(now());
-                            let _ = persist(&app.job_dir, j);
+                            if persist_now { let _ = persist(&app.job_dir, j); }
+                            if log_now {
+                                println!("[job {id}] downloading {done}/{total} segments ({:.0}%) · {} · {}", if total == 0 { 0.0 } else { done as f64 * 100.0 / total as f64 }, format_size(bytes), format_rate(bytes, started.elapsed()));
+                            }
                         }
                     }
                 }),
@@ -500,6 +520,11 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
                 job["elapsedMs"] = json!(started.elapsed().as_millis() as u64);
                 job["output"] = json!({"path":r.path,"sizeBytes":r.size_bytes});
                 job["qualityLabel"] = json!(r.selected_quality_label);
+                println!(
+                    "[job {id}] completed · {} · {}",
+                    format_size(r.size_bytes),
+                    r.path.display()
+                );
             }
             Err(e) => {
                 if cancel.load(Ordering::Relaxed) {
@@ -509,7 +534,12 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
                     job["status"] = json!("error");
                     job["phase"] = json!("error");
                 }
-                job["error"] = json!(e);
+                job["error"] = json!(e.clone());
+                if cancel.load(Ordering::Relaxed) {
+                    println!("[job {id}] cancelled");
+                } else {
+                    eprintln!("[job {id}] failed: {e}");
+                }
             }
         }
         job["finishedAt"] = json!(now());
