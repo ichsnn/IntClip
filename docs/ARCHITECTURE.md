@@ -6,7 +6,7 @@ This document describes the architecture that exists today and the intended dire
 
 - IntClip is a media downloader product, not an HLS-only product.
 - The Chrome extension detects candidates, presents source options, and displays engine-owned job state.
-- The local Node.js engine owns network requests, downloads, persistence, assembly, and FFmpeg.
+- The selected local Node.js or Rust engine owns network requests, downloads, persistence, assembly, and FFmpeg.
 - Source-specific parsing belongs behind an engine adapter boundary as more formats are added.
 - The system must not bypass DRM, encryption, authentication, or other access controls.
 
@@ -19,7 +19,7 @@ flowchart LR
   Worker -->|session stream cache| Storage[(chrome.storage.session)]
   Worker -->|tracked job IDs and snapshots| Local[(chrome.storage.local)]
   Popup[Popup: streams, downloads, history, settings] -->|messages| Worker
-  Popup -->|HTTP on loopback| API[Node.js engine API]
+  Popup -->|HTTP on loopback| API[Node.js or Rust engine API]
   API --> Source[Selected media source]
   API --> Proxy[Direct route or configured proxy]
   Source --> API
@@ -43,9 +43,9 @@ flowchart LR
 
 `server.mjs` currently combines the HTTP API, HLS adapter, job manager, proxy routing, and FFmpeg orchestration. It binds to `127.0.0.1:8787`. Job metadata is persisted as JSON under `downloads/.jobs/`; output media is saved under `downloads/`, with temporary segments in the operating system temp directory.
 
-The Rust migration is in progress. The Cargo workspace currently contains `intclip-core` (generic job lifecycle and routing contracts), `intclip-hls` (playlist inspection, preview extraction, segment downloads, and remuxing), and `intclip-engine` (composition root). The Rust binary is only a scaffold; it does not yet serve HTTP or replace the Node engine. See [`RUST_DESKTOP_MIGRATION_PLAN.md`](RUST_DESKTOP_MIGRATION_PLAN.md) for phase DoD tracking.
+The Cargo workspace contains `intclip-core` (generic job lifecycle and routing contracts), `intclip-hls` (playlist inspection, preview extraction, segment downloads, and remuxing), and `intclip-engine` (loopback HTTP host and job lifecycle). The Rust host implements the extension routes and identifies its runtime/version through `/health`; Phase 3 remains open until extension smoke verification passes. See [`RUST_DESKTOP_MIGRATION_PLAN.md`](RUST_DESKTOP_MIGRATION_PLAN.md) for phase DoD tracking.
 
-The engine reads `HLS_PROXY_URL` from its environment. Direct mode uses the system route. Proxy mode fails closed when the proxy is missing or unusable. Proxy credentials are not returned by the API or included in public job snapshots. The local metadata currently includes the source URL, so treat `downloads/.jobs/` as potentially sensitive.
+The selected engine reads `HLS_PROXY_URL` from its environment. Direct mode bypasses configured proxy environment variables. Proxy mode fails closed when the proxy is missing or unusable. Proxy credentials are not returned by the API or included in public job snapshots. The local metadata currently includes the source URL, so treat `downloads/.jobs/` as potentially sensitive.
 
 ## Request flows
 

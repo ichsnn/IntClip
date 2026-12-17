@@ -456,6 +456,9 @@ version = "0.1.0"
 dependencies = [
  "intclip-core",
  "intclip-hls",
+ "reqwest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

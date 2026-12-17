@@ -23,7 +23,7 @@ Do not describe a source type as supported until its download path and output ha
 
 ### Rust migration workspace
 
-The workspace is under `crates/`: `intclip-core` defines generic job and routing contracts, `intclip-hls` inspects playlists, extracts previews, downloads and remuxes HLS media, and `intclip-engine` composes them. Shared Node/Rust parser results and error messages are defined in `fixtures/hls/parity.json` and checked by `test/hls-playlist.test.mjs` and the Rust crate tests. Run `cargo test --workspace --offline` and `npm test` for these suites. The current binary is still a scaffold and does not replace `server.mjs` or expose its HTTP API; consult the migration plan's Definition of Done before claiming API parity.
+The workspace is under `crates/`: `intclip-core` defines generic job and routing contracts, `intclip-hls` inspects playlists, extracts previews, downloads and remuxes HLS media, and `intclip-engine` exposes the Rust loopback API. Shared Node/Rust parser results and error messages are defined in `fixtures/hls/parity.json` and checked by `test/hls-playlist.test.mjs` and the Rust crate tests. Run `cargo test --workspace --offline` and `npm test` for these suites. The Rust host implements the extension routes; use the migration plan's Phase 3 checklist to track live extension compatibility verification.
 
 The engine currently lives in one file. For future source types, consider extracting source-specific code into modules instead of growing `server.mjs` with more protocol-specific branches.
 
@@ -47,6 +47,8 @@ npm install
 npm start
 ```
 
+`npm start` selects the Node development engine. To select Rust instead, use `cargo run -p intclip-engine --offline`. Do not run both engines at once against port `8787` or the same data directory. Rust accepts `INTCLIP_PORT`, `INTCLIP_DATA_DIR`, and `INTCLIP_HANDSHAKE_FILE`; `/health` reports its runtime and version. Set `HLS_PROXY_URL` before launching the selected engine when using proxy mode.
+
 Load `extension/` as an unpacked extension from `chrome://extensions`. After changing `server.mjs`, restart the Node engine. After changing extension files or permissions, reload the extension and reopen the popup.
 
 For proxy mode, set `HLS_PROXY_URL` in the environment before starting Node.js. Direct mode must remain an explicit choice; never fall back to direct networking when proxy mode is selected but unavailable.
@@ -68,7 +70,7 @@ All routes use `http://127.0.0.1:8787`.
 | `DELETE /jobs/:id` | Removes terminal job metadata while keeping the media file |
 | `GET /jobs/:id/file` | Serves a completed MP4 to the extension |
 
-The JSON API is local and does not replace URL validation. Keep it bound to loopback. Proxy credentials belong only in the Node.js environment; never put them in extension storage, job metadata, API responses, or logs.
+The JSON API is local and does not replace URL validation. Keep it bound to loopback. Proxy credentials belong only in the selected engine's process environment; never put them in extension storage, job metadata, API responses, or logs.
 
 ## Adding another media source
 

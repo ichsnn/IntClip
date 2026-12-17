@@ -1,6 +1,678 @@
-fn main() {
-    println!(
-        "{} scaffold (Phase 2). The loopback API host is implemented in Phase 3.",
-        intclip_engine::ENGINE_NAME
-    );
+use intclip_core::{CoreError, NetworkRoute, OperationContext, RoutingConfig, SourceAdapter};
+use intclip_hls::{DownloadRequest, HlsAdapter};
+use reqwest::blocking::Client;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const ENGINE_NAME: &str = "IntClip Rust Engine";
+const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+type Jobs = Arc<Mutex<HashMap<String, Value>>>;
+type Cancels = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
+struct App {
+    jobs: Jobs,
+    cancels: Cancels,
+    job_dir: PathBuf,
+    output_dir: PathBuf,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("INTCLIP_RUNTIME").is_ok_and(|v| v != "rust") {
+        return Err("INTCLIP_RUNTIME must be rust when launching this binary".into());
+    }
+    let data_dir = std::env::var_os("INTCLIP_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?.join("downloads"));
+    let job_dir = data_dir.join(".jobs");
+    fs::create_dir_all(&job_dir)?;
+    fs::create_dir_all(&data_dir)?;
+    // The OS releases this advisory lock when the process exits, including crashes.
+    // Keep the lock file in place to avoid inode replacement races between processes.
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data_dir.join(".engine.lock"))?;
+    lock.try_lock()
+        .map_err(|e| format!("Engine data directory is already owned by another process: {e}"))?;
+    let app = Arc::new(load_app(job_dir, data_dir)?);
+    let port = std::env::var("INTCLIP_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8787u16);
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))?;
+    let actual_port = listener.local_addr()?.port();
+    if let Some(path) = std::env::var_os("INTCLIP_HANDSHAKE_FILE") {
+        fs::write(path, json!({"host":"127.0.0.1","port":actual_port,"runtime":"rust","version":ENGINE_VERSION}).to_string())?;
+    }
+    println!("{ENGINE_NAME} {ENGINE_VERSION} listening at http://127.0.0.1:{actual_port}");
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(stream) => {
+                let state = Arc::clone(&app);
+                std::thread::spawn(move || {
+                    let _ = handle(stream, state);
+                });
+            }
+            Err(error) => eprintln!("Request accept failed: {error}"),
+        }
+    }
+    Ok(())
+}
+
+fn load_app(job_dir: PathBuf, output_dir: PathBuf) -> Result<App, Box<dyn std::error::Error>> {
+    let mut jobs = HashMap::new();
+    for entry in fs::read_dir(&job_dir)? {
+        let entry = entry?;
+        if entry.path().extension().is_some_and(|ext| ext == "json") {
+            if let Ok(bytes) = fs::read(entry.path()) {
+                if let Ok(mut job) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Some(status) = job.get("status").and_then(Value::as_str) {
+                        if !matches!(status, "completed" | "error" | "cancelled") {
+                            job["status"] = json!("error");
+                            job["phase"] = json!("error");
+                            job["error"] =
+                                json!("Engine restarted; this download could not be resumed.");
+                            job["finishedAt"] = json!(now());
+                            persist(&job_dir, &job)?;
+                        }
+                    }
+                    if let Some(id) = job.get("id").and_then(Value::as_str) {
+                        jobs.insert(id.to_owned(), job);
+                    }
+                }
+            }
+        }
+    }
+    Ok(App {
+        jobs: Arc::new(Mutex::new(jobs)),
+        cancels: Arc::new(Mutex::new(HashMap::new())),
+        job_dir,
+        output_dir,
+    })
+}
+
+fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut data = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(());
+        }
+        data.extend_from_slice(&chunk[..n]);
+        if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = i + 4;
+            break;
+        }
+        if data.len() > 32768 {
+            return response(
+                &mut stream,
+                413,
+                json!({"error":"Request headers too large."}),
+            );
+        }
+    }
+    let header = String::from_utf8_lossy(&data[..header_end]).into_owned();
+    let mut parts = header.lines().next().unwrap_or("").split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let path = target.split('?').next().unwrap_or("");
+    let host_ok = header
+        .lines()
+        .find_map(|line| {
+            line.split_once(':')
+                .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+                .map(|(_, v)| v.trim())
+        })
+        .is_some_and(|host| {
+            host == "127.0.0.1"
+                || host.starts_with("127.0.0.1:")
+                || host == "localhost"
+                || host.starts_with("localhost:")
+        });
+    if !host_ok {
+        return response(&mut stream, 403, json!({"error":"Loopback Host required."}));
+    }
+    let length = header
+        .lines()
+        .find_map(|l| {
+            l.split_once(':')
+                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+        })
+        .unwrap_or(0);
+    if length > 100_000 {
+        return response(&mut stream, 413, json!({"error":"Request terlalu besar."}));
+    }
+    while data.len() < header_end + length {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n]);
+    }
+    let body = &data[header_end..data.len().min(header_end + length)];
+    let payload: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(_) => return response(&mut stream, 400, json!({"error":"Invalid JSON body."})),
+        }
+    };
+    if method == "OPTIONS" {
+        return empty_response(&mut stream, 204);
+    }
+    if method == "GET" && path == "/health" {
+        return response(
+            &mut stream,
+            200,
+            json!({"ok":true,"service":"HLS Privacy Engine","runtime":"rust","engine":ENGINE_NAME,"version":ENGINE_VERSION,"proxyConfigured":std::env::var("HLS_PROXY_URL").is_ok()}),
+        );
+    }
+    if method == "GET" && path == "/jobs" {
+        let mut list: Vec<_> = app.jobs.lock().unwrap().values().cloned().collect();
+        list.sort_by_key(|j| std::cmp::Reverse(j["createdAt"].as_u64().unwrap_or(0)));
+        let list: Vec<_> = list
+            .into_iter()
+            .map(|j| public_job(&j, &app.output_dir))
+            .collect();
+        return response(&mut stream, 200, json!({"jobs":list}));
+    }
+    if method == "GET" && path == "/ip-check" {
+        let use_proxy = target
+            .split('?')
+            .nth(1)
+            .unwrap_or("")
+            .split('&')
+            .any(|part| part == "proxy=1");
+        return ip_check(&mut stream, use_proxy);
+    }
+    if method == "POST" && path == "/qualities" {
+        return qualities(&mut stream, &payload);
+    }
+    if method == "POST" && path == "/thumbnail" {
+        return thumbnail(&mut stream, &payload);
+    }
+    if method == "POST" && path == "/download" {
+        return start_download(&mut stream, &payload, &app);
+    }
+    if let Some(id) = path.strip_prefix("/jobs/") {
+        if !valid_id(id.split('/').next().unwrap_or("")) {
+            return response(&mut stream, 404, json!({"error":"Job tidak ditemukan."}));
+        }
+        if let Some(id) = id.strip_suffix("/cancel") {
+            if method == "POST" {
+                return cancel_job(&mut stream, id, &app);
+            }
+        }
+        if let Some(id) = id.strip_suffix("/file") {
+            if method == "GET" {
+                return serve_file(&mut stream, id, &app);
+            }
+        }
+        if method == "GET" {
+            let job = app.jobs.lock().unwrap().get(id).cloned();
+            return match job {
+                Some(j) => response(&mut stream, 200, public_job(&j, &app.output_dir)),
+                None => response(&mut stream, 404, json!({"error":"Job tidak ditemukan."})),
+            };
+        }
+        if method == "DELETE" {
+            return delete_job(&mut stream, id, &app);
+        }
+    }
+    if method == "GET" {
+        if let Some(id) = path.strip_prefix("/files/") {
+            return serve_file(&mut stream, id, &app);
+        }
+    }
+    response(&mut stream, 404, json!({"error":"Not found"}))
+}
+
+fn context(use_proxy: bool, concurrency: usize) -> Result<OperationContext, String> {
+    let proxy_url = if use_proxy {
+        Some(std::env::var("HLS_PROXY_URL").unwrap_or_default())
+    } else {
+        None
+    };
+    let context = OperationContext {
+        routing: RoutingConfig {
+            route: if use_proxy {
+                NetworkRoute::Proxy
+            } else {
+                NetworkRoute::Direct
+            },
+            proxy_url,
+        },
+        concurrency: concurrency.clamp(1, 32),
+    };
+    context.validate().map_err(|e| match e {
+        CoreError::ProxyUnavailable => {
+            "Proxy mode dipilih, tetapi HLS_PROXY_URL belum dikonfigurasi.".to_owned()
+        }
+        CoreError::InvalidConcurrency(value) => format!("Invalid concurrency: {value}."),
+        CoreError::InvalidTransition { .. } => "Invalid job status transition.".to_owned(),
+    })?;
+    Ok(context)
+}
+fn request_client(use_proxy: bool, timeout: u64) -> Result<Client, String> {
+    let mut b = Client::builder()
+        .timeout(Duration::from_secs(timeout))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::limited(10));
+    if use_proxy {
+        let p = std::env::var("HLS_PROXY_URL")
+            .map_err(|_| "Proxy mode dipilih, tetapi HLS_PROXY_URL belum dikonfigurasi.")?;
+        b = b.proxy(reqwest::Proxy::all(p).map_err(|_| "Proxy URL tidak valid.")?);
+    }
+    b.build()
+        .map_err(|_| "Invalid proxy configuration.".to_owned())
+}
+fn fetch_playlist(url: &str, use_proxy: bool) -> Result<(String, String), String> {
+    validate_url(url)?;
+    let client = request_client(use_proxy, 30)?;
+    let res = client
+        .get(url)
+        .header("user-agent", "HLS-Parallel-Downloader/1.1")
+        .send()
+        .map_err(|e| network_error(&e))?;
+    if !res.status().is_success() {
+        return Err(format!(
+            "HTTP request failed (status {}).",
+            res.status().as_u16()
+        ));
+    }
+    let final_url = res.url().to_string();
+    let text = res.text().map_err(|e| network_error(&e))?;
+    Ok((text, final_url))
+}
+fn validate_url(value: &str) -> Result<(), String> {
+    let u = reqwest::Url::parse(value)
+        .map_err(|_| "URL sumber harus HTTP/HTTPS tanpa kredensial tertanam.".to_owned())?;
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some()
+    {
+        return Err("URL sumber harus HTTP/HTTPS tanpa kredensial tertanam.".into());
+    }
+    Ok(())
+}
+fn network_error(e: &reqwest::Error) -> String {
+    if let Some(s) = e.status() {
+        format!("HTTP request failed (status {}).", s.as_u16())
+    } else if e.is_timeout() {
+        "Request timed out.".into()
+    } else {
+        "Network request failed.".into()
+    }
+}
+fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
+    let Some(url) = p["url"].as_str() else {
+        return response(
+            stream,
+            400,
+            json!({"error":"URL sumber harus HTTP/HTTPS tanpa kredensial tertanam."}),
+        );
+    };
+    let result: Result<Vec<Value>, String> = (|| {
+        let (text, _) = fetch_playlist(url, p["useProxy"].as_bool().unwrap_or(false))?;
+        let ctx = context(p["useProxy"].as_bool().unwrap_or(false), 8)?;
+        match HlsAdapter.inspect(&text,&ctx).map_err(|e|e.message())? { intclip_hls::Inspection::Master{qualities,..}=>Ok(qualities.into_iter().map(|q|json!({"id":q.id,"label":q.label,"bandwidth":q.bandwidth.unwrap_or(0),"width":q.width.unwrap_or(0),"height":q.height.unwrap_or(0)})).collect::<Vec<_>>()), intclip_hls::Inspection::Media(_)=>Ok(vec![json!({"id":"source","label":"Source playlist quality","bandwidth":0,"width":0,"height":0})])}
+    })();
+    match result {
+        Ok(q) => response(
+            stream,
+            200,
+            json!({"qualities":q,"selectedId":q.first().and_then(|x|x["id"].as_str()).unwrap_or("source")}),
+        ),
+        Err(e) => response(stream, 400, json!({"error":e})),
+    }
+}
+fn thumbnail(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
+    let Some(url) = p["url"].as_str() else {
+        return response(
+            stream,
+            400,
+            json!({"error":"URL sumber harus HTTP/HTTPS tanpa kredensial tertanam."}),
+        );
+    };
+    let proxy = p["useProxy"].as_bool().unwrap_or(false);
+    let result = context(proxy, 8)
+        .map_err(|e| e)
+        .and_then(|ctx| HlsAdapter.preview(url, &ctx).map_err(|e| e.message()));
+    match result {
+        Ok(Some(t)) => response(stream, 200, json!({"thumbnail":t})),
+        Ok(None) => response(stream, 200, json!({"thumbnail":null})),
+        Err(e) => response(stream, 400, json!({"error":e})),
+    }
+}
+
+fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io::Result<()> {
+    let Some(url) = p["url"].as_str() else {
+        return response(
+            stream,
+            400,
+            json!({"error":"URL sumber harus HTTP/HTTPS tanpa kredensial tertanam."}),
+        );
+    };
+    if let Err(e) = validate_url(url) {
+        return response(stream, 400, json!({"error":e}));
+    }
+    let id = format!("{}-{}", now_nanos(), std::process::id());
+    let name = safe_name(p["outputName"].as_str().unwrap_or("hls-video"));
+    let now = now();
+    let job = json!({"id":id,"schemaVersion":1,"sourceType":"hls","status":"queued","phase":"queued","progress":0,"downloadedBytes":0,"totalSegments":0,"completedSegments":0,"speedBytesPerSec":0,"error":null,"route":if p["useProxy"].as_bool().unwrap_or(false){"proxy"}else{"direct"},"egressIp":null,"fileName":format!("{name}.mp4"),"createdAt":now,"updatedAt":now,"startedAt":now,"sourceUrl":url,"useProxy":p["useProxy"].as_bool().unwrap_or(false),"elapsedMs":0,"qualityLabel":null});
+    persist(&app.job_dir, &job).map_err(|_| std::io::Error::other("job persistence failed"))?;
+    app.jobs.lock().unwrap().insert(id.clone(), job);
+    let flag = Arc::new(AtomicBool::new(false));
+    app.cancels
+        .lock()
+        .unwrap()
+        .insert(id.clone(), Arc::clone(&flag));
+    let state = Arc::clone(app);
+    let args = p.clone();
+    let job_id = id.clone();
+    std::thread::spawn(move || run_download(job_id, args, state, flag));
+    response(stream, 202, json!({"id":id}))
+}
+fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
+    let started = std::time::Instant::now();
+    let proxy = p["useProxy"].as_bool().unwrap_or(false);
+    let result = (|| -> Result<intclip_hls::DownloadResult, String> {
+        let ctx = context(proxy, p["concurrency"].as_u64().unwrap_or(8) as usize)?;
+        let client = request_client(proxy, 15)?;
+        let ip = client
+            .get("https://api.ipify.org")
+            .send()
+            .map_err(|e| network_error(&e))?
+            .text()
+            .map_err(|e| network_error(&e))?
+            .trim()
+            .to_owned();
+        if ip.is_empty()
+            || !ip
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':'))
+        {
+            return Err("Layanan pemeriksaan IP mengembalikan respons yang tidak valid.".into());
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Download cancelled.".into());
+        }
+        let mut j = app.jobs.lock().unwrap();
+        if let Some(job) = j.get_mut(&id) {
+            job["egressIp"] = json!(ip);
+            job["status"] = json!("downloading_playlist");
+            job["phase"] = json!("downloading_playlist");
+            persist(&app.job_dir, job).ok();
+        }
+        drop(j);
+        let out = app.output_dir.join(format!(
+            "{id}-{}.mp4",
+            safe_name(p["outputName"].as_str().unwrap_or("hls-video"))
+        ));
+        let req = DownloadRequest {
+            playlist_url: p["url"].as_str().unwrap_or_default().into(),
+            output_dir: app.output_dir.clone(),
+            file_name: out.file_name().unwrap().to_string_lossy().into_owned(),
+            selected_quality_id: p["qualityId"].as_str().map(str::to_owned),
+            ffmpeg_path: None,
+        };
+        HlsAdapter
+            .download_to(
+                &req,
+                &ctx,
+                &cancel,
+                Arc::new({
+                    let app = Arc::clone(&app);
+                    let id = id.clone();
+                    move |done, total| {
+                        if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
+                            if matches!(
+                                j["status"].as_str(),
+                                Some("cancelled" | "error" | "completed")
+                            ) {
+                                return;
+                            }
+                            j["status"] = json!("downloading_segments");
+                            j["phase"] = json!("downloading_segments");
+                            j["completedSegments"] = json!(done);
+                            j["totalSegments"] = json!(total);
+                            j["progress"] = json!(if total == 0 {
+                                0
+                            } else {
+                                (done * 90 / total) as u8
+                            });
+                            j["elapsedMs"] = json!(started.elapsed().as_millis() as u64);
+                            j["updatedAt"] = json!(now());
+                            let _ = persist(&app.job_dir, j);
+                        }
+                    }
+                }),
+            )
+            .map_err(|e| e.message())
+    })();
+    let mut jobs = app.jobs.lock().unwrap();
+    if let Some(job) = jobs.get_mut(&id) {
+        match result {
+            Ok(r) => {
+                job["status"] = json!("completed");
+                job["phase"] = json!("completed");
+                job["progress"] = json!(100);
+                job["fileUrl"] = json!(format!("/files/{id}"));
+                job["fileSize"] = json!(r.size_bytes);
+                job["downloadedBytes"] = json!(r.downloaded_bytes);
+                job["speedBytesPerSec"] =
+                    json!(r.downloaded_bytes / started.elapsed().as_secs().max(1));
+                job["elapsedMs"] = json!(started.elapsed().as_millis() as u64);
+                job["output"] = json!({"path":r.path,"sizeBytes":r.size_bytes});
+                job["qualityLabel"] = json!(r.selected_quality_label);
+            }
+            Err(e) => {
+                if cancel.load(Ordering::Relaxed) {
+                    job["status"] = json!("cancelled");
+                    job["phase"] = json!("cancelled");
+                } else {
+                    job["status"] = json!("error");
+                    job["phase"] = json!("error");
+                }
+                job["error"] = json!(e);
+            }
+        }
+        job["finishedAt"] = json!(now());
+        job["updatedAt"] = json!(now());
+        let _ = persist(&app.job_dir, job);
+    }
+    app.cancels.lock().unwrap().remove(&id);
+}
+fn cancel_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
+    let mut jobs = a.jobs.lock().unwrap();
+    let Some(j) = jobs.get_mut(id) else {
+        return response(s, 404, json!({"error":"Job tidak ditemukan."}));
+    };
+    if matches!(
+        j["status"].as_str(),
+        Some("completed" | "error" | "cancelled")
+    ) {
+        return response(s, 409, json!({"error":"Job sudah selesai."}));
+    }
+    if let Some(c) = a.cancels.lock().unwrap().get(id) {
+        c.store(true, Ordering::Relaxed)
+    }
+    j["status"] = json!("cancelled");
+    j["phase"] = json!("cancelled");
+    j["error"] = json!("Download cancelled.");
+    j["finishedAt"] = json!(now());
+    persist(&a.job_dir, j).ok();
+    response(s, 200, public_job(j, &a.output_dir))
+}
+fn delete_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
+    let mut jobs = a.jobs.lock().unwrap();
+    let Some(j) = jobs.get(id) else {
+        return response(s, 404, json!({"error":"Job tidak ditemukan."}));
+    };
+    if !matches!(
+        j["status"].as_str(),
+        Some("completed" | "error" | "cancelled")
+    ) {
+        return response(
+            s,
+            409,
+            json!({"error":"Job yang masih berjalan tidak dapat dihapus."}),
+        );
+    }
+    jobs.remove(id);
+    let _ = fs::remove_file(a.job_dir.join(format!("{id}.json")));
+    response(s, 200, json!({"ok":true,"id":id}))
+}
+fn serve_file(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
+    if !valid_id(id) {
+        return response(s, 404, json!({"error":"File belum tersedia."}));
+    }
+    let jobs = a.jobs.lock().unwrap();
+    let Some(j) = jobs.get(id) else {
+        return response(s, 404, json!({"error":"File belum tersedia."}));
+    };
+    if j["status"] != "completed" {
+        return response(s, 404, json!({"error":"File belum tersedia."}));
+    }
+    let filename = j["fileName"].as_str().unwrap_or("video.mp4");
+    let path = a.output_dir.join(format!("{id}-{filename}"));
+    let Ok(mut f) = File::open(&path) else {
+        return response(s, 404, json!({"error":"File tidak ditemukan."}));
+    };
+    let Ok(meta) = f.metadata() else {
+        return response(s, 404, json!({"error":"File tidak ditemukan."}));
+    };
+    let name = filename.replace(['"', '\\'], "_");
+    write!(
+        s,
+        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        meta.len(),
+        name
+    )?;
+    std::io::copy(&mut f, s).map(|_| ())
+}
+fn ip_check(s: &mut TcpStream, proxy: bool) -> std::io::Result<()> {
+    match request_client(proxy, 15).and_then(|c| {
+        c.get("https://api.ipify.org")
+            .send()
+            .map_err(|e| network_error(&e))
+            .and_then(|r| r.text().map_err(|e| network_error(&e)))
+    }) {
+        Ok(ip) => response(
+            s,
+            200,
+            json!({"route":if proxy{"proxy"}else{"direct"},"egressIp":ip.trim()}),
+        ),
+        Err(e) => response(s, 502, json!({"error":e})),
+    }
+}
+fn public_job(job: &Value, output_dir: &Path) -> Value {
+    let mut v = job.clone();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("sourceUrl");
+    }
+    let available = job["status"] == "completed"
+        && output_dir
+            .join(format!(
+                "{}-{}",
+                job["id"].as_str().unwrap_or(""),
+                job["fileName"].as_str().unwrap_or("video.mp4")
+            ))
+            .exists();
+    v["fileAvailable"] = json!(available);
+    v
+}
+fn persist(dir: &Path, job: &Value) -> std::io::Result<()> {
+    let id = job["id"].as_str().unwrap_or("invalid");
+    let mut snap = job.clone();
+    snap["updatedAt"] = json!(now());
+    let target = dir.join(format!("{id}.json"));
+    let tmp = dir.join(format!("{id}.{}.tmp", std::process::id()));
+    fs::write(&tmp, snap.to_string())?;
+    match fs::rename(&tmp, &target) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            // Windows does not replace an existing destination with rename.
+            if target.exists() {
+                fs::remove_file(&target)?;
+                fs::rename(&tmp, &target)
+            } else {
+                let _ = fs::remove_file(&tmp);
+                Err(first)
+            }
+        }
+    }
+}
+fn safe_name(s: &str) -> String {
+    let stem = s.rsplit_once('.').map(|(a, _)| a).unwrap_or(s);
+    let name: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(100)
+        .collect();
+    if name.trim().is_empty() {
+        "hls-video".into()
+    } else {
+        name.trim().into()
+    }
+}
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 80 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+fn response(s: &mut TcpStream, status: u16, value: Value) -> std::io::Result<()> {
+    let body = value.to_string();
+    let label = match status {
+        200 => "OK",
+        202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        _ => "Error",
+    };
+    write!(
+        s,
+        "HTTP/1.1 {status} {label}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+fn empty_response(s: &mut TcpStream, status: u16) -> std::io::Result<()> {
+    write!(
+        s,
+        "HTTP/1.1 {status} No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n"
+    )
 }

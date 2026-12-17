@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 intclip-core = { path = "../intclip-core" }
 intclip-hls = { path = "../intclip-hls" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [[bin]]
 name = "intclip-engine"

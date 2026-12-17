@@ -95,7 +95,7 @@ Shared fixtures cover master variants and audio, MPEG-TS, fMP4 init/media segmen
 - [x] MPEG-TS/fMP4 and separate audio are assembled and remuxed; output is validated as playable.
 - [x] Shared Node/Rust HLS result and error fixtures pass, including safe rejection cases. Job restart recovery moves to Phase 4, when the Rust job repository is added.
 
-Phase 2 is complete. The adapter fetches and remuxes HLS downloads, extracts JPEG preview data URLs, and follows nested masters. The engine host remains a scaffold; the compatible HTTP API belongs to Phase 3.
+Phase 2 is complete. The adapter fetches and remuxes HLS downloads, extracts JPEG preview data URLs, and follows nested masters. The Phase 3 engine host is implemented; the compatible HTTP API still needs extension smoke verification.
 
 Evidence: shared expected results and error cases are in [`fixtures/hls/parity.json`](../fixtures/hls/parity.json), checked by the [Node parity tests](../test/hls-playlist.test.mjs) and Rust tests in [`intclip-hls`](../crates/intclip-hls/src/lib.rs). Loopback download, preview, retry, cancellation, concurrency, and playable output coverage is in [`download_http.rs`](../crates/intclip-hls/tests/download_http.rs).
 
@@ -115,6 +115,8 @@ Evidence: shared expected results and error cases are in [`fixtures/hls/parity.j
 - Ensure only one engine manages application data and jobs at a time. Use a process or instance lock to prevent two runtimes from writing the same job files.
 - Provide an explicit Node or Rust runtime choice for development. Do not run both against the same port or output directory.
 - Restrict the local API to loopback. Plan session tokens or Chrome Native Messaging to authorize the extension; CORS alone is not authentication.
+
+Implementation note: the Rust host binds only to `127.0.0.1`, reports runtime/version from `/health`, supports `INTCLIP_PORT` and `INTCLIP_HANDSHAKE_FILE`, and uses an OS file lock in the configured data root. The extension endpoint contract is implemented for health, jobs/history, IP check, qualities, thumbnail, download, cancel, delete, and file delivery. The completion checklist stays open until extension smoke scenarios pass. Local API authentication remains a follow-up security item; loopback binding and Host validation do not authenticate callers.
 
 **Exit criteria:** the existing extension can inspect, preview, download, cancel, view history, and save files through the Rust engine.
 
