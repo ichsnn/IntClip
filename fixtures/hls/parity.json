@@ -1,0 +1,68 @@
+{
+  "master": {
+    "qualities": [
+      {
+        "id": "3",
+        "label": "720p · ~1.8 Mbps",
+        "bandwidth": 1800000,
+        "width": 1280,
+        "height": 720
+      }
+    ],
+    "selectedId": "3",
+    "defaultAudioUri": "audio.m3u8"
+  },
+  "media": {
+    "container": "mp4",
+    "initSegment": "init.mp4",
+    "segments": ["seg-1.m4s", "seg-2.m4s"],
+    "hasEndList": true
+  },
+  "errors": [
+    {
+      "operation": "media",
+      "playlist": "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128\n#EXTINF:2,\nsegment.ts\n",
+      "message": "HLS terenkripsi tidak didukung."
+    },
+    {
+      "operation": "media",
+      "playlist": "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:2,\nsegment.ts\n",
+      "message": "HLS terenkripsi tidak didukung."
+    },
+    {
+      "operation": "media",
+      "playlist": "#EXTM3U\n#EXT-X-BYTERANGE:20@0\n#EXTINF:2,\nsegment.ts\n",
+      "message": "Playlist byte-range belum didukung."
+    },
+    {
+      "operation": "media",
+      "playlist": "#EXTM3U\n#EXT-X-PART:DURATION=0.2,URI=\"part.m4s\"\n",
+      "message": "Playlist low-latency HLS belum didukung."
+    },
+    {
+      "operation": "media",
+      "playlist": "#EXTM3U\n#EXT-X-MAP:URI=\"\"\n#EXTINF:2,\nsegment.m4s\n",
+      "message": "URI init segment tidak ditemukan."
+    },
+    {
+      "operation": "media",
+      "playlist": "#EXTM3U\n#EXT-X-MAP:URI=\"init1.mp4\"\n#EXT-X-MAP:URI=\"init2.mp4\"\n#EXTINF:2,\nsegment.m4s\n",
+      "message": "Playlist yang mengganti init segment di tengah stream belum didukung."
+    },
+    {
+      "operation": "media",
+      "playlist": "#EXTM3U\n#EXTINF:2,\n",
+      "message": "Segmen media tidak ditemukan."
+    },
+    {
+      "operation": "variants",
+      "playlist": "#comment\n#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvariant.m3u8\n",
+      "message": "Playlist M3U8 tidak valid."
+    },
+    {
+      "operation": "variants",
+      "playlist": "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n",
+      "message": "URI variant tidak ditemukan."
+    }
+  ]
+}

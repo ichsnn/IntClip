@@ -23,7 +23,7 @@ Do not describe a source type as supported until its download path and output ha
 
 ### Rust migration workspace
 
-The in-progress workspace is under `crates/`: `intclip-core` defines generic job and routing contracts, `intclip-hls` parses supported playlist structures and prepares quality-aware download plans, and `intclip-engine` composes them. Build and run the Rust checks with `cargo test --workspace --offline`. The current binary is a scaffold, not a replacement for `server.mjs`; consult the migration plan's Definition of Done before claiming Rust download/API parity.
+The workspace is under `crates/`: `intclip-core` defines generic job and routing contracts, `intclip-hls` inspects playlists, extracts previews, downloads and remuxes HLS media, and `intclip-engine` composes them. Shared Node/Rust parser results and error messages are defined in `fixtures/hls/parity.json` and checked by `test/hls-playlist.test.mjs` and the Rust crate tests. Run `cargo test --workspace --offline` and `npm test` for these suites. The current binary is still a scaffold and does not replace `server.mjs` or expose its HTTP API; consult the migration plan's Definition of Done before claiming API parity.
 
 The engine currently lives in one file. For future source types, consider extracting source-specific code into modules instead of growing `server.mjs` with more protocol-specific branches.
 

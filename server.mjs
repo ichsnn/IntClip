@@ -9,6 +9,7 @@ import { JOB_SCHEMA_VERSION, migrateJobMetadata } from "./job-metadata.mjs";
 import got from "got";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import { SocksProxyAgent } from "socks-proxy-agent";
+import { parseMediaPlaylist, parseVariants, qualityLabel, validateM3u8Header } from "./hls-playlist.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DOWNLOAD_DIR = path.join(HERE, "downloads");
@@ -161,68 +162,6 @@ function validateUrl(value) {
   return url;
 }
 
-function parseAttributeList(raw) {
-  const attributes = {};
-  const matcher = /([A-Z0-9-]+)=("[^"]*"|[^,]*)/gi;
-  for (const match of raw.matchAll(matcher)) attributes[match[1].toUpperCase()] = match[2].replace(/^"|"$/g, "");
-  return attributes;
-}
-
-function validateM3u8Header(text) {
-  const first = text.split(/\r?\n/).map(line => line.trim()).find(Boolean);
-  if (first !== "#EXTM3U") throw new Error("Playlist M3U8 tidak valid.");
-}
-
-function parseVariants(text, finalUrl) {
-  validateM3u8Header(text);
-  if (/#EXT-X-KEY:(?!.*METHOD=NONE)/i.test(text) || /#EXT-X-SESSION-KEY:/i.test(text)) {
-    throw new Error("HLS terenkripsi tidak didukung.");
-  }
-  if (/#EXT-X-BYTERANGE/i.test(text)) throw new Error("Playlist byte-range belum didukung.");
-  if (/#EXT-X-PART:/i.test(text)) throw new Error("Playlist low-latency HLS belum didukung.");
-  const lines = text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-  const audioGroups = new Map();
-  for (const line of lines) {
-    if (!line.startsWith("#EXT-X-MEDIA:")) continue;
-    const attributes = parseAttributeList(line.slice(line.indexOf(":") + 1));
-    if (attributes.TYPE !== "AUDIO" || !attributes.URI || !attributes["GROUP-ID"]) continue;
-    const rendition = { url: new URL(attributes.URI, finalUrl).href, isDefault: attributes.DEFAULT === "YES", autoselect: attributes.AUTOSELECT === "YES" };
-    const existing = audioGroups.get(attributes["GROUP-ID"]);
-    if (!existing || rendition.isDefault || (!existing.isDefault && rendition.autoselect && !existing.autoselect)) {
-      audioGroups.set(attributes["GROUP-ID"], rendition);
-    }
-  }
-  const variants = [];
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].startsWith("#EXT-X-STREAM-INF:")) {
-      const attributes = parseAttributeList(lines[i].slice(lines[i].indexOf(":") + 1));
-      const bw = Number(attributes.BANDWIDTH || 0);
-      const averageBw = Number(attributes["AVERAGE-BANDWIDTH"] || 0);
-      const resolution = String(attributes.RESOLUTION || "").match(/^(\d+)x(\d+)$/i);
-      const next = lines.slice(i + 1).find(line => !line.startsWith("#"));
-      if (!next) throw new Error("URI variant tidak ditemukan.");
-      variants.push({
-        id: String(i),
-        bandwidth: bw || averageBw,
-        width: resolution ? Number(resolution[1]) : 0,
-        height: resolution ? Number(resolution[2]) : 0,
-        pixels: resolution ? Number(resolution[1]) * Number(resolution[2]) : 0,
-        url: new URL(next, finalUrl).href,
-        audioUrl: attributes.AUDIO ? audioGroups.get(attributes.AUDIO)?.url || null : null
-      });
-    }
-  }
-  return variants.sort((a, b) => b.bandwidth - a.bandwidth || b.pixels - a.pixels);
-}
-
-function qualityLabel(variant) {
-  if (variant.height) {
-    const rate = variant.bandwidth ? ` · ~${(variant.bandwidth / 1_000_000).toFixed(1)} Mbps` : "";
-    return `${variant.height}p${rate}`;
-  }
-  return variant.bandwidth ? `${(variant.bandwidth / 1_000_000).toFixed(1)} Mbps` : "Source quality";
-}
-
 async function inspectQualities(inputUrl, agent) {
   const { text, finalUrl } = await requestText(inputUrl, agent);
   if (!text.includes("#EXTM3U")) throw new Error("Playlist M3U8 tidak valid.");
@@ -234,28 +173,6 @@ async function inspectQualities(inputUrl, agent) {
   return variants.map(({ id, bandwidth, width, height }) => ({
     id, label: qualityLabel({ bandwidth, width, height }), bandwidth, width, height
   }));
-}
-
-function parseMediaPlaylist(text, finalUrl, name) {
-  validateM3u8Header(text);
-  if (/#EXT-X-KEY:(?!.*METHOD=NONE)/i.test(text)) throw new Error("HLS terenkripsi tidak didukung.");
-  if (/#EXT-X-SESSION-KEY:/i.test(text)) throw new Error("HLS terenkripsi tidak didukung.");
-  if (/#EXT-X-BYTERANGE/i.test(text)) throw new Error("Playlist byte-range belum didukung.");
-  if (/#EXT-X-PART:/i.test(text)) throw new Error("Playlist low-latency HLS belum didukung.");
-  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  const mapTags = lines.filter(line => line.startsWith("#EXT-X-MAP:"));
-  if (mapTags.length > 1) throw new Error("Playlist yang mengganti init segment di tengah stream belum didukung.");
-  const mapAttributes = mapTags.length ? parseAttributeList(mapTags[0].slice(mapTags[0].indexOf(":") + 1)) : null;
-  if (mapAttributes?.BYTERANGE) throw new Error("Init segment byte-range belum didukung.");
-  if (mapTags.length && !mapAttributes?.URI) throw new Error("URI init segment tidak ditemukan.");
-  const segments = lines.filter(line => !line.startsWith("#")).map(line => new URL(line, finalUrl).href);
-  if (!segments.length) throw new Error("Segmen media tidak ditemukan.");
-  return {
-    name,
-    segments,
-    initSegmentUrl: mapAttributes?.URI ? new URL(mapAttributes.URI, finalUrl).href : null,
-    container: mapAttributes ? "mp4" : "ts"
-  };
 }
 
 async function resolvePlaylist(inputUrl, agent, requestedQualityId) {

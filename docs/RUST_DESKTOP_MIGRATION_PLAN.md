@@ -45,7 +45,7 @@ Use these checklists as the release gate for each phase. Check an item only when
 
 - [x] Phase 0 — baseline behavior documented; HLS fixtures and FFmpeg policy recorded.
 - [x] Phase 1 — API examples and schemas recorded; versioned/idempotent metadata migration implemented; generic job and data locations defined; old metadata can be read.
-- [ ] Phase 2 — Cargo workspace, source adapter operations, and end-to-end HLS parity criteria satisfied.
+- [x] Phase 2 — Cargo workspace, source adapter operations, and end-to-end HLS parity criteria satisfied.
 - [ ] Phase 3 — Rust host API compatibility, identity, and single-instance ownership verified.
 - [ ] Phase 4 — legacy data migration and rollback verified without moving/deleting output files.
 - [ ] Phase 5 — desktop MVP manages jobs through the shared Rust core with explicit close behavior.
@@ -91,11 +91,13 @@ Shared fixtures cover master variants and audio, MPEG-TS, fMP4 init/media segmen
 - [x] Core defines a generic job lifecycle, operation context, and fail-closed proxy routing contract.
 - [x] HLS adapter parses master variants/default audio and MPEG-TS/fMP4 media playlist structure, with shared playlist fixtures.
 - [x] Adapter exposes inspect, preview, and download-planning operations; quality selection rejects stale IDs.
-- [ ] Rust fetches and downloads segments through the explicit route, with bounded workers, retry, progress, and cancellation.
-- [ ] MPEG-TS/fMP4 and separate audio are assembled and remuxed; output is validated as playable.
-- [ ] Node/Rust parity, restart recovery, and safe rejection fixtures pass; update support limits from observed results.
+- [x] Rust fetches and downloads segments through the explicit route, with bounded workers, retry, progress, and cancellation.
+- [x] MPEG-TS/fMP4 and separate audio are assembled and remuxed; output is validated as playable.
+- [x] Shared Node/Rust HLS result and error fixtures pass, including safe rejection cases. Job restart recovery moves to Phase 4, when the Rust job repository is added.
 
-Phase 2 is in progress. The adapter now fetches and remuxes HLS downloads and extracts JPEG preview data URLs from the first media segment. The engine host is still a scaffold; preview is available through the adapter, not through a Rust HTTP endpoint yet.
+Phase 2 is complete. The adapter fetches and remuxes HLS downloads, extracts JPEG preview data URLs, and follows nested masters. The engine host remains a scaffold; the compatible HTTP API belongs to Phase 3.
+
+Evidence: shared expected results and error cases are in [`fixtures/hls/parity.json`](../fixtures/hls/parity.json), checked by the [Node parity tests](../test/hls-playlist.test.mjs) and Rust tests in [`intclip-hls`](../crates/intclip-hls/src/lib.rs). Loopback download, preview, retry, cancellation, concurrency, and playable output coverage is in [`download_http.rs`](../crates/intclip-hls/tests/download_http.rs).
 
 - Create a Cargo workspace with core, engine host, and HLS adapter crates.
 - Define adapter operations such as `inspect`, `preview`, and `download`. Each operation receives routing and configuration through an explicit context.
@@ -120,6 +122,7 @@ Phase 2 is in progress. The adapter now fetches and remuxes HLS downloads and ex
 
 - On the first Rust engine start, scan old JSON metadata, validate it, and migrate terminal jobs and their file references.
 - Mark old active jobs as interrupted. Do not claim partial segments can resume unless the checkpoint format is safe.
+- Add Rust job restart recovery when the persistent job repository is introduced; adapter-level downloads do not own durable job state.
 - Do not move or delete existing MP4 files during migration. Keep their names and locations unless the user explicitly chooses a new folder.
 - Import worker and route settings. Do not write proxy secrets to metadata; treat `HLS_PROXY_URL` as temporary compatibility configuration.
 - Test rollback: if Rust fails to start, users can select the Node engine without losing output or migrated history.

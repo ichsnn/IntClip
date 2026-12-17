@@ -1088,6 +1088,48 @@ mod tests {
     }
 
     #[test]
+    fn rust_parsing_matches_the_shared_node_parity_fixture() {
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("../../../fixtures/hls/parity.json")).unwrap();
+        let master = include_str!("../../../fixtures/hls/master-audio.m3u8");
+        let Inspection::Master { qualities, .. } = HlsAdapter.inspect(master, &context()).unwrap()
+        else {
+            panic!("expected master playlist");
+        };
+        let plan = HlsAdapter.download(master, None, &context()).unwrap();
+        let actual = serde_json::json!({
+            "qualities": qualities.iter().map(|quality| serde_json::json!({
+                "id": quality.id,
+                "label": quality.label,
+                "bandwidth": quality.bandwidth,
+                "width": quality.width,
+                "height": quality.height,
+            })).collect::<Vec<_>>(),
+            "selectedId": plan.selected_quality.as_ref().map(|quality| &quality.id),
+            "defaultAudioUri": plan.default_audio_uri,
+        });
+        assert_eq!(actual, expected["master"]);
+
+        let media_text = include_str!("../../../fixtures/hls/media-fmp4.m3u8");
+        let Inspection::Media(media) = HlsAdapter.inspect(media_text, &context()).unwrap() else {
+            panic!("expected media playlist");
+        };
+        let actual = serde_json::json!({
+            "container": if media.init_segment.is_some() { "mp4" } else { "ts" },
+            "initSegment": media.init_segment,
+            "segments": media.segments.iter().map(|segment| &segment.uri).collect::<Vec<_>>(),
+            "hasEndList": media.has_end_list,
+        });
+        assert_eq!(actual, expected["media"]);
+
+        for case in expected["errors"].as_array().unwrap() {
+            let playlist = case["playlist"].as_str().unwrap();
+            let error = HlsAdapter.inspect(playlist, &context()).unwrap_err();
+            assert_eq!(error.message(), case["message"].as_str().unwrap(), "{case}");
+        }
+    }
+
+    #[test]
     fn rejects_encryption_and_byte_ranges() {
         let encrypted = include_str!("../../../fixtures/hls/encrypted.m3u8");
         assert_eq!(
