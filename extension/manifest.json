@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "HLS Parallel Downloader \u2014 Privacy",
+  "version": "2.0.0",
+  "description": "Auto-detects authorized HLS streams while a video is playing; downloads via local Node.js engine.",
+  "permissions": [
+    "downloads",
+    "webRequest",
+    "tabs",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8787/*",
+    "<all_urls>"
+  ],
+  "action": {
+    "default_title": "HLS Downloader",
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ]
+}

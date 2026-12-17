@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HLS Privacy Downloader</title><link rel="stylesheet" href="popup.css">
+</head>
+<body><main>
+  <header><div class="logo">↓</div><div><h1>HLS Downloader</h1><p>Privacy Edition · Local engine</p></div></header>
+  <section class="detect">
+    <div class="detect-head"><strong>Auto-detected streams</strong><span id="detectState">Waiting for video…</span></div>
+    <div id="streamList" class="stream-list"><p class="empty">Putar video di halaman, lalu daftar HLS akan muncul di sini.</p></div>
+    <button id="refreshStreams" class="small secondary">Refresh detection</button>
+  </section>
+  <label for="url">M3U8 URL</label>
+  <textarea id="url" rows="3" placeholder="https://example.com/master.m3u8"></textarea>
+  <div class="row">
+    <div><label for="workers">Workers</label><select id="workers"><option>4</option><option selected>8</option><option>12</option><option>16</option><option>24</option><option>32</option></select></div>
+    <div><label for="name">Output name</label><input id="name" value="hls-video" maxlength="80"></div>
+  </div>
+  <label for="route">Network route</label>
+  <select id="route"><option value="proxy" selected>Use engine proxy (fail closed)</option><option value="direct">Direct connection</option></select>
+  <div class="ipbox"><div><span class="muted">Engine egress IP</span><strong id="ip">Not checked</strong></div><button id="checkIp" class="small">Check IP</button></div>
+  <button id="start">Start download</button>
+  <section id="status" class="status hidden">
+    <div class="statusline"><strong id="phase">Waiting…</strong><span id="percent">0%</span></div>
+    <div class="stats"><span id="fileName">No job</span><span id="elapsed">Elapsed 0s</span></div>
+    <div class="bar"><div id="barFill"></div></div>
+    <div class="stats"><span id="segments">0 / 0 segments</span><span id="speed">0 MB/s</span></div>
+    <p id="message" class="message"></p><button id="save" class="secondary hidden">Save MP4</button>
+  </section>
+  <p id="connection" class="connection">Checking local engine…</p>
+  <p class="footnote">Use only streams you are authorized to download. No DRM or access-control bypass.</p>
+</main><script src="popup.js"></script></body></html>

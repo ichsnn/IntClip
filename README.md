@@ -1,0 +1,68 @@
+# HLS Parallel Downloader — Privacy Edition
+
+Chrome Extension + local Node.js engine. Supports authorized, unencrypted MPEG-TS HLS downloads through a user-configured HTTP/HTTPS or SOCKS5 proxy. It can also use a system VPN.
+
+## Persistent job tracking
+The engine exposes `GET /jobs`, `GET /jobs/:id`, `POST /download`, `POST /jobs/:id/cancel`, and `GET /jobs/:id/file` in addition to `/health` and `/ip-check`. Job metadata is saved in `downloads/.jobs/`; completed jobs remain available in the history, and active jobs are marked interrupted if the engine restarts because segment work cannot safely resume. Proxy credentials are not written to job metadata. The extension stores tracked job IDs in `chrome.storage.local`, while its MV3 service worker refreshes job snapshots with an alarm. Closing the popup does not stop the Node.js download.
+
+Progress is reported by the engine with explicit states (`queued`, `downloading_playlist`, `downloading_segments`, `merging`, `remuxing`, `completed`, `error`, and `cancelled`). The popup restores the last tracked job and provides its filename, phase, percentage, segment counts, speed, elapsed time, error, and completed-file action.
+
+## Requirements
+- Node.js 18.17+ (Node 20+ recommended)
+- FFmpeg installed and available on PATH
+- Chrome / Chromium
+
+## Install
+1. Extract the project.
+2. In this folder run `npm install`.
+3. Start the local engine with `npm start`.
+4. Open `chrome://extensions`, enable Developer mode, select **Load unpacked**, and choose `extension/`.
+
+## Proxy configuration
+Set a proxy URL in the engine's environment before starting it. Examples:
+
+Linux/macOS:
+```bash
+HLS_PROXY_URL='socks5h://127.0.0.1:9050' npm start
+```
+
+Windows PowerShell:
+```powershell
+$env:HLS_PROXY_URL='http://127.0.0.1:8080'
+npm start
+```
+
+Supported URL schemes:
+- `http://user:password@host:port`
+- `https://user:password@host:port`
+- `socks5://user:password@host:port`
+- `socks5h://user:password@host:port` (prefer this when supported; hostname resolution is delegated to the proxy)
+
+For each download, the extension offers **Use engine proxy** or **Direct connection**. Direct mode intentionally bypasses the configured proxy; use it only when that is what you want. The proxy URL is never entered into or stored by the extension.
+
+The engine checks its public egress IP through `https://api.ipify.org` using the selected route before starting the job. If proxy mode is selected and that check fails, the job is not started (fail closed). This check is a useful sanity check, not proof against every possible leak or a guarantee of anonymity.
+
+## VPN
+A VPN is system-level. Connect it using your VPN provider's app and enable its kill switch. The Node.js engine will use the system network route unless an explicit proxy is selected. The extension popup's IP check shows the route used by the Node engine, not every app or browser request on the computer.
+
+## Important privacy notes
+- A website normally sees the public egress IP used by the request. A VPN or proxy changes that visible egress IP; it does not make activity anonymous.
+- The proxy provider can see connection metadata and may be able to observe unencrypted traffic. Use a provider you trust.
+- This engine routes playlist and segment requests through the same selected route. It does not rotate proxies automatically or attempt to evade rate limits, bans, DRM, authentication, or access controls.
+- Avoid putting proxy credentials in shell history on shared machines. Environment variables are convenient but are not a full secrets-management system.
+- The local engine binds only to `127.0.0.1`. Do not expose it to the LAN or public internet.
+
+## Supported media
+- Supported: ordinary HLS master/media playlists with MPEG-TS segments.
+- Not supported: DRM, encrypted HLS (`EXT-X-KEY`), fMP4 (`EXT-X-MAP`), byte-range playlists, and live playlists that do not finish.
+- Parallel workers are configurable (1–32). More workers do not necessarily improve speed and the source may enforce its own limits.
+
+
+## Automatic HLS detection while video is playing
+The extension now observes network requests only while an HTML5 video element in the current tab reports playback. Open the extension popup while the video is playing; detected `.m3u8` URLs appear under **Auto-detected streams**. Choose **Use this stream** to fill the download URL, then start the download.
+
+### Detection permissions and limitations
+- The extension requests broad site access (`<all_urls>`) plus `webRequest` so it can observe playlist requests on pages you choose to visit. Chrome will show this permission during installation.
+- Detection starts on the `playing` event and pauses tracking when video playback pauses/ends. Some sites may issue their playlist request before the playback event, hide the playlist behind a custom transport, or use non-HLS streaming; those streams may not be detected.
+- Detection identifies playlist URLs; it does not bypass DRM, encryption, login requirements, paywalls, or other access controls. Use only streams you are authorized to download.
+- Keep the extension enabled on the target tab and open its popup to view the detected list.
