@@ -1,0 +1,23 @@
+# Node dependencies
+node_modules/
+
+# Downloaded media and local job metadata
+downloads/
+
+# Local secrets and environment configuration
+.env
+.env.*
+!.env.example
+
+# Logs and temporary files
+npm-debug.log*
+*.log
+*.tmp
+*.part
+
+# Generated release archives
+*.zip
+
+# Operating system files
+.DS_Store
+Thumbs.db
