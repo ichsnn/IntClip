@@ -2,10 +2,14 @@ const API = "http://127.0.0.1:8787";
 const $ = id => document.getElementById(id);
 let currentTabId = null;
 const launching = new Set();
+let toastTimer = null;
+let streamRefreshPromise = null;
 const DEFAULTS = { workerCount: 8, networkRoute: "proxy" };
 const FALLBACK_KEY = "hlsDownloaderState";
 const qualityCache = new Map();
 const qualityRequests = new Map();
+const thumbnailCache = new Map();
+const thumbnailRequests = new Map();
 
 async function localGet(keysOrDefaults) {
   if (chrome.storage?.local) return chrome.storage.local.get(keysOrDefaults);
@@ -28,59 +32,112 @@ function hostOf(rawUrl) {
   try { return new URL(rawUrl).hostname; } catch { return "Detected HLS"; }
 }
 
-async function refreshStreams() {
-  if (currentTabId == null) return;
-  try {
-    const data = await chrome.runtime.sendMessage({ type: "GET_STREAMS", tabId: currentTabId });
-    const list = $("streamList");
-    list.replaceChildren();
-    const streams = data?.streams || [];
-    $("detectState").textContent = streams.length ? `${streams.length} found` : "Scanning this tab";
-    if (!streams.length) {
-      const empty = document.createElement("p");
-      empty.className = "empty";
-      empty.textContent = "HLS playlists will show up here when this page requests them. Video playback is not required.";
-      list.append(empty);
-      return;
-    }
-    for (const item of streams) {
-      const row = document.createElement("article"); row.className = "stream-card";
-      const thumbnail = document.createElement("div"); thumbnail.className = "thumbnail";
-      if (item.thumbnail) {
-        const img = document.createElement("img"); img.src = item.thumbnail; img.alt = "Video thumbnail";
-        img.onerror = () => { img.remove(); thumbnail.classList.add("no-thumbnail"); };
-        thumbnail.append(img);
-      } else thumbnail.classList.add("no-thumbnail");
-      const detail = document.createElement("div"); detail.className = "card-detail";
-      const title = document.createElement("strong"); title.className = "video-title"; title.textContent = item.title || "HLS video"; title.title = title.textContent;
-      const meta = document.createElement("span"); meta.className = "stream-meta"; meta.textContent = hostOf(item.url);
-      const url = document.createElement("span"); url.className = "stream-url"; url.textContent = item.url; url.title = item.url;
-      let qualityState = qualityCache.get(item.url);
-      if (!qualityState) {
-        qualityState = { loading: true, qualities: [], selected: null };
-        qualityCache.set(item.url, qualityState);
-        loadQualityOptions(item.url);
-      }
-      const select = document.createElement("select"); select.className = "quality-select";
-      const choices = qualityState.loading ? [{ id: "", label: "Loading qualities…" }]
-        : qualityState.qualities.length ? qualityState.qualities : [{ id: "", label: "Auto · engine default" }];
-      for (const quality of choices) {
-        const option = document.createElement("option"); option.value = quality.id == null ? "" : String(quality.id); option.textContent = quality.label;
-        select.append(option);
-      }
-      select.value = qualityState.selected ?? (qualityState.selectedId == null ? (choices[0]?.id ?? "") : String(qualityState.selectedId));
-      select.disabled = qualityState.loading || choices.length < 2;
-      select.addEventListener("change", () => { qualityState.selected = select.value; });
-      detail.append(title, meta, select, url);
-      const action = document.createElement("button"); action.className = "download-button";
-      action.textContent = launching.has(item.url) ? "Starting…" : "↓ Download";
-      action.disabled = launching.has(item.url);
-      action.addEventListener("click", () => startDownload(item, action));
-      row.append(thumbnail, detail, action); list.append(row);
-    }
-  } catch {
-    $("detectState").textContent = "Detection unavailable";
+function refreshStreams(manual = false) {
+  if (currentTabId == null) return Promise.resolve();
+  const list = $("streamList");
+  const refreshButton = $("refreshStreams");
+  if (streamRefreshPromise) {
+    if (!manual) return streamRefreshPromise;
+    refreshButton.disabled = true;
+    refreshButton.classList.add("spinning");
+    $("detectState").textContent = "Refreshing…";
+    list.classList.add("refreshing");
+    const overlay = document.createElement("div"); overlay.className = "refresh-overlay"; overlay.setAttribute("role", "status");
+    const spinner = document.createElement("span"); spinner.className = "loading-spinner";
+    const label = document.createElement("span"); label.textContent = "Refreshing detected streams…";
+    overlay.append(spinner, label); list.replaceChildren(overlay);
+    return streamRefreshPromise.finally(() => {
+      refreshButton.disabled = false;
+      refreshButton.classList.remove("spinning");
+      list.classList.remove("refreshing");
+      list.querySelector(".refresh-overlay")?.remove();
+    });
   }
+  if (manual) {
+    refreshButton.disabled = true;
+    refreshButton.classList.add("spinning");
+    $("detectState").textContent = "Refreshing…";
+    list.classList.add("refreshing");
+    const overlay = document.createElement("div"); overlay.className = "refresh-overlay"; overlay.setAttribute("role", "status");
+    const spinner = document.createElement("span"); spinner.className = "loading-spinner";
+    const label = document.createElement("span"); label.textContent = "Refreshing detected streams…";
+    overlay.append(spinner, label); list.replaceChildren(overlay);
+  }
+  const request = (async () => {
+    try {
+      const data = await chrome.runtime.sendMessage({ type: "GET_STREAMS", tabId: currentTabId });
+      if (manual) await new Promise(resolve => setTimeout(resolve, 350));
+      list.replaceChildren();
+      const streams = data?.streams || [];
+      $("detectState").textContent = streams.length ? `${streams.length} found` : "Scanning this tab";
+      if (!streams.length) {
+        const empty = document.createElement("p");
+        empty.className = "empty";
+        empty.textContent = "HLS playlists will show up here when this page requests them. Video playback is not required.";
+        list.append(empty);
+        return;
+      }
+      for (const [streamIndex, item] of streams.entries()) {
+        const row = document.createElement("article"); row.className = "stream-card";
+        const thumbnail = document.createElement("div"); thumbnail.className = "thumbnail";
+        const preview = thumbnailCache.get(item.url);
+        const thumbnailSource = preview || item.thumbnail;
+        if (thumbnailSource) {
+          const img = document.createElement("img"); img.src = thumbnailSource; img.alt = "Video thumbnail";
+          img.onerror = () => {
+            img.remove(); thumbnail.classList.add("no-thumbnail");
+            if (!thumbnailCache.has(item.url) && !thumbnailRequests.has(item.url) && item.thumbnailKind === "poster" && currentTabId != null) {
+              chrome.runtime.sendMessage({ type: "GET_STREAMS", tabId: currentTabId, forceThumbnail: true })
+                .then(() => refreshStreams()).catch(() => {});
+            }
+          };
+          thumbnail.append(img);
+        } else thumbnail.classList.add("no-thumbnail");
+        const detail = document.createElement("div"); detail.className = "card-detail";
+        const title = document.createElement("strong"); title.className = "video-title"; title.textContent = item.title || "HLS video"; title.title = title.textContent;
+        const meta = document.createElement("span"); meta.className = "stream-meta"; meta.textContent = hostOf(item.url);
+        const url = document.createElement("span"); url.className = "stream-url"; url.textContent = item.url; url.title = item.url;
+        let qualityState = qualityCache.get(item.url);
+        if (!qualityState) {
+          qualityState = { loading: true, qualities: [], selected: null };
+          qualityCache.set(item.url, qualityState);
+          loadQualityOptions(item.url);
+        }
+        if (streamIndex < 3 && !thumbnailCache.has(item.url) && !thumbnailRequests.has(item.url)) loadPlaylistThumbnail(item.url);
+        const select = document.createElement("select"); select.className = "quality-select";
+        const choices = qualityState.loading ? [{ id: "", label: "Loading qualities…" }]
+          : qualityState.qualities.length ? qualityState.qualities : [{ id: "", label: "Auto · engine default" }];
+        for (const quality of choices) {
+          const option = document.createElement("option"); option.value = quality.id == null ? "" : String(quality.id); option.textContent = quality.label;
+          select.append(option);
+        }
+        select.value = qualityState.selected ?? (qualityState.selectedId == null ? (choices[0]?.id ?? "") : String(qualityState.selectedId));
+        select.disabled = qualityState.loading || choices.length < 2;
+        select.addEventListener("change", () => { qualityState.selected = select.value; });
+        detail.append(title, meta, select, url);
+        const action = document.createElement("button"); action.className = "download-button";
+        action.textContent = launching.has(item.url) ? "Starting…" : "↓ Download";
+        action.disabled = launching.has(item.url);
+        action.addEventListener("click", () => startDownload(item, action));
+        row.append(thumbnail, detail, action); list.append(row);
+      }
+    } catch {
+      $("detectState").textContent = "Detection unavailable";
+      if (manual) {
+        const empty = document.createElement("p"); empty.className = "empty"; empty.textContent = "Could not refresh streams. Check extension and engine."; list.replaceChildren(empty);
+      }
+    }
+  })();
+  streamRefreshPromise = request.finally(() => {
+    if (manual) {
+      refreshButton.disabled = false;
+      refreshButton.classList.remove("spinning");
+      list.classList.remove("refreshing");
+      list.querySelector(".refresh-overlay")?.remove();
+    }
+    streamRefreshPromise = null;
+  });
+  return streamRefreshPromise;
 }
 
 function loadQualityOptions(url) {
@@ -104,6 +161,26 @@ function loadQualityOptions(url) {
     refreshStreams();
   });
   qualityRequests.set(url, request);
+  return request;
+}
+
+function loadPlaylistThumbnail(url) {
+  const request = (async () => {
+    const settings = await localGet(DEFAULTS);
+    const response = await fetch(`${API}/thumbnail`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, useProxy: settings.networkRoute === "proxy" })
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Preview unavailable");
+    thumbnailCache.set(url, data.thumbnail || null);
+  })().catch(() => {
+    thumbnailCache.set(url, null);
+  }).finally(() => {
+    thumbnailRequests.delete(url);
+    refreshStreams();
+  });
+  thumbnailRequests.set(url, request);
   return request;
 }
 
@@ -162,8 +239,12 @@ async function startDownload(item, button) {
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Could not start download.");
-    const stored = await localGet(["trackedJobIds"]);
-    await localSet({ activeJobId: result.id, trackedJobIds: [...new Set([...(stored.trackedJobIds || []), result.id])] });
+    const stored = await localGet(["trackedJobIds", "jobStatuses"]);
+    await localSet({
+      activeJobId: result.id,
+      trackedJobIds: [...new Set([...(stored.trackedJobIds || []), result.id])],
+      jobStatuses: { ...(stored.jobStatuses || {}), [result.id]: "queued" }
+    });
     chrome.runtime.sendMessage({ type: "TRACK_JOB", id: result.id }).catch(() => {});
     $("footerStatus").textContent = "Download started";
     await refreshJobs();
@@ -199,13 +280,58 @@ async function removeJob(jobId) {
     const response = await fetch(`${API}/jobs/${jobId}`, { method: "DELETE" });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Could not remove download record.");
-    const saved = await localGet(["trackedJobIds", "activeJobId"]);
+    const saved = await localGet(["trackedJobIds", "activeJobId", "jobStatuses"]);
+    const jobStatuses = { ...(saved.jobStatuses || {}) }; delete jobStatuses[jobId];
     await localSet({
       trackedJobIds: (saved.trackedJobIds || []).filter(id => id !== jobId),
-      activeJobId: saved.activeJobId === jobId ? null : saved.activeJobId
+      activeJobId: saved.activeJobId === jobId ? null : saved.activeJobId,
+      jobStatuses
     });
     await refreshJobs();
   } catch (error) { $("footerStatus").textContent = error.message; }
+}
+
+function showToast(jobs) {
+  $("toastText").textContent = jobs.length > 1 ? `${jobs.length} downloads completed` : `${jobs[0].fileName || "Download"} completed`;
+  $("toast").classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("toast").classList.add("hidden"), 6000);
+}
+
+function makeJobCard(job, history = false) {
+  const row = document.createElement("article"); row.className = "job-card";
+  const detail = document.createElement("div"); detail.className = "job-top";
+  const name = document.createElement("strong"); name.className = "video-title"; name.textContent = job.fileName || "HLS video";
+  const phase = document.createElement("span"); phase.className = "job-phase";
+  phase.textContent = history ? "completed" : job.status.replaceAll("_", " ");
+  detail.append(name, phase);
+  const bar = document.createElement("div"); bar.className = "bar";
+  const fill = document.createElement("div"); fill.className = "bar-fill"; fill.style.width = `${Number.isFinite(job.progress) ? job.progress : 0}%`; bar.append(fill);
+  const stats = document.createElement("div"); stats.className = "job-stats";
+  const progress = document.createElement("span"); progress.textContent = `${job.qualityLabel ? `${job.qualityLabel} · ` : ""}${Number.isFinite(job.progress) ? job.progress : 0}% · ${job.completedSegments || 0}/${job.totalSegments || 0} segments`;
+  const speed = document.createElement("span"); speed.textContent = history ? (job.fileSize ? `${(job.fileSize / 1_000_000).toFixed(1)} MB` : "Complete") : speedText(job.speedBytesPerSec);
+  const elapsed = document.createElement("span"); elapsed.className = "elapsed-time"; elapsed.textContent = `Elapsed ${elapsedText(job)}`;
+  stats.append(progress, speed, elapsed);
+  row.append(detail, bar, stats);
+  if (history && job.finishedAt) {
+    const date = document.createElement("p"); date.className = "history-date"; date.textContent = new Date(job.finishedAt).toLocaleString(); row.append(date);
+  }
+  if (job.error) { const error = document.createElement("p"); error.className = "job-error"; error.textContent = job.error; row.append(error); }
+  const actions = document.createElement("div"); actions.className = "job-actions";
+  if (job.status === "completed" && job.fileAvailable) {
+    const save = document.createElement("button"); save.className = "download-button"; save.textContent = "Save MP4";
+    save.addEventListener("click", () => chrome.downloads.download({ url: `${API}/jobs/${job.id}/file`, filename: job.fileName, saveAs: true })); actions.append(save);
+  } else if (["queued", "downloading_playlist", "downloading_segments", "merging", "remuxing", "running"].includes(job.status)) {
+    const cancel = document.createElement("button"); cancel.className = "cancel-button"; cancel.textContent = "Cancel";
+    cancel.addEventListener("click", () => cancelJob(job.id)); actions.append(cancel);
+  }
+  if (["completed", "error", "cancelled"].includes(job.status)) {
+    const remove = document.createElement("button"); remove.className = "remove-button"; remove.textContent = "Remove";
+    remove.title = "Remove this item from history. The MP4 file remains in downloads.";
+    remove.addEventListener("click", () => removeJob(job.id)); actions.append(remove);
+  }
+  if (actions.childElementCount) row.append(actions);
+  return row;
 }
 
 async function refreshJobs() {
@@ -213,57 +339,66 @@ async function refreshJobs() {
     const response = await fetch(`${API}/jobs`);
     if (!response.ok) throw new Error();
     const { jobs = [] } = await response.json();
+    const stored = await localGet(["jobStatuses"]);
+    const previous = stored.jobStatuses || {};
+    const completedNow = jobs.filter(job => job.status === "completed" && previous[job.id] && previous[job.id] !== "completed");
+    if (completedNow.length) showToast(completedNow);
+    const jobStatuses = Object.fromEntries(jobs.map(job => [job.id, job.status]));
+    await localSet({ jobStatuses });
+    const activeJobs = jobs.filter(job => job.status !== "completed");
+    const history = jobs.filter(job => job.status === "completed");
     const list = $("jobList"); list.replaceChildren();
-    $("jobCount").textContent = String(jobs.length);
-    if (!jobs.length) {
-      const empty = document.createElement("p"); empty.className = "empty"; empty.textContent = "Your downloads will appear here."; list.append(empty); return;
-    }
-    for (const job of jobs) {
-      const row = document.createElement("article"); row.className = "job-card";
-      const detail = document.createElement("div"); detail.className = "job-top";
-      const name = document.createElement("strong"); name.className = "video-title"; name.textContent = job.fileName || "HLS video";
-      const phase = document.createElement("span"); phase.className = "job-phase"; phase.textContent = job.status.replaceAll("_", " ");
-      detail.append(name, phase);
-      const bar = document.createElement("div"); bar.className = "bar";
-      const fill = document.createElement("div"); fill.className = "bar-fill"; fill.style.width = `${Number.isFinite(job.progress) ? job.progress : 0}%`; bar.append(fill);
-      const stats = document.createElement("div"); stats.className = "job-stats";
-      const progress = document.createElement("span"); progress.textContent = `${job.qualityLabel ? `${job.qualityLabel} · ` : ""}${Number.isFinite(job.progress) ? job.progress : 0}% · ${job.completedSegments || 0}/${job.totalSegments || 0} segments`;
-      const speed = document.createElement("span"); speed.textContent = job.status === "completed" ? "Complete" : speedText(job.speedBytesPerSec);
-      const elapsed = document.createElement("span"); elapsed.className = "elapsed-time"; elapsed.textContent = `Elapsed ${elapsedText(job)}`;
-      stats.append(progress, speed, elapsed);
-      row.append(detail, bar, stats);
-      if (job.error) { const error = document.createElement("p"); error.className = "job-error"; error.textContent = job.error; row.append(error); }
-      const actions = document.createElement("div"); actions.className = "job-actions";
-      if (job.status === "completed" && job.fileAvailable) {
-        const save = document.createElement("button"); save.className = "download-button"; save.textContent = "Save MP4";
-        save.addEventListener("click", () => chrome.downloads.download({ url: `${API}/jobs/${job.id}/file`, filename: job.fileName, saveAs: true })); actions.append(save);
-      } else if (["queued", "downloading_playlist", "downloading_segments", "merging", "remuxing", "running"].includes(job.status)) {
-        const cancel = document.createElement("button"); cancel.className = "cancel-button"; cancel.textContent = "Cancel";
-        cancel.addEventListener("click", () => cancelJob(job.id)); actions.append(cancel);
-      }
-      if (["completed", "error", "cancelled"].includes(job.status)) {
-        const remove = document.createElement("button"); remove.className = "remove-button"; remove.textContent = "Remove";
-        remove.title = "Remove this item from download history";
-        remove.addEventListener("click", () => removeJob(job.id)); actions.append(remove);
-      }
-      if (actions.childElementCount) row.append(actions);
-      list.append(row);
-    }
+    $("jobCount").textContent = String(activeJobs.length);
+    if (!activeJobs.length) {
+      const empty = document.createElement("p"); empty.className = "empty"; empty.textContent = "No active downloads."; list.append(empty);
+    } else activeJobs.forEach(job => list.append(makeJobCard(job)));
+    const historyList = $("historyList"); historyList.replaceChildren();
+    $("historyCount").textContent = `${history.length} completed`;
+    if (!history.length) {
+      const empty = document.createElement("p"); empty.className = "empty"; empty.textContent = "Completed downloads will appear here."; historyList.append(empty);
+    } else history.forEach(job => historyList.append(makeJobCard(job, true)));
   } catch {
     $("jobList").innerHTML = '<p class="empty">Engine unavailable. Job status will return when it reconnects.</p>';
   }
 }
 
-$("openSettings").addEventListener("click", () => {
-  $("homeView").classList.add("hidden"); $("settingsView").classList.remove("hidden");
-  $("subtitle").textContent = "Workers, network, and IP check"; $("openSettings").classList.add("hidden");
-});
-$("backHome").addEventListener("click", () => {
-  $("settingsView").classList.add("hidden"); $("homeView").classList.remove("hidden");
-  $("subtitle").textContent = "Detected streams on this tab"; $("openSettings").classList.remove("hidden");
-});
+async function clearHistory() {
+  try {
+    const response = await fetch(`${API}/jobs`);
+    const { jobs = [] } = await response.json();
+    const completed = jobs.filter(job => job.status === "completed");
+    if (!completed.length) return;
+    if (!confirm(`Remove ${completed.length} history item(s)? Downloaded MP4 files will remain in the downloads folder.`)) return;
+    const results = await Promise.all(completed.map(job => fetch(`${API}/jobs/${job.id}`, { method: "DELETE" })));
+    const failed = results.filter(result => !result.ok).length;
+    $("footerStatus").textContent = failed ? `Could not remove ${failed} item(s)` : "History cleared · MP4 files kept";
+    await refreshJobs();
+  } catch { $("footerStatus").textContent = "Could not clear history. Check engine connection."; }
+}
+
+function showPage(page) {
+  $("homeView").classList.toggle("hidden", page !== "home");
+  $("historyView").classList.toggle("hidden", page !== "history");
+  $("settingsView").classList.toggle("hidden", page !== "settings");
+  $("openHistory").classList.toggle("hidden", page === "history");
+  $("openSettings").classList.toggle("hidden", page === "settings");
+  $("refreshStreams").classList.toggle("hidden", page !== "home");
+  $("subtitle").textContent = page === "settings" ? "Workers, network, and IP check"
+    : page === "history" ? "Completed downloads"
+      : "Detected streams on this tab";
+}
+
+$("openSettings").addEventListener("click", () => showPage("settings"));
+$("backHome").addEventListener("click", () => showPage("home"));
+$("openHistory").addEventListener("click", () => showPage("history"));
+$("historyBack").addEventListener("click", () => showPage("home"));
+$("clearHistory").addEventListener("click", clearHistory);
+$("toastHistory").addEventListener("click", () => { $("toast").classList.add("hidden"); showPage("history"); });
 $("checkIp").addEventListener("click", checkIp);
-$("refreshStreams").addEventListener("click", refreshStreams);
+$("refreshStreams").addEventListener("click", () => {
+  thumbnailCache.clear();
+  refreshStreams(true);
+});
 
 loadSettings(); checkEngine(); getCurrentTab().then(() => { refreshStreams(); setInterval(refreshStreams, 1800); });
 refreshJobs(); setInterval(refreshJobs, 1500);

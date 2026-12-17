@@ -8,7 +8,7 @@
   <header>
     <div class="logo">HLS</div>
     <div class="brand"><h1>HLS Downloader</h1><p id="subtitle">Detected streams on this tab</p></div>
-    <button id="refreshStreams" class="icon-button" title="Refresh streams" aria-label="Refresh">↻</button>
+    <button id="refreshStreams" class="icon-button" title="Refresh streams" aria-label="Refresh"><span id="refreshIcon" aria-hidden="true">↻</span></button>
   </header>
   <p id="connection" class="connection">Connecting to local engine…</p>
 
@@ -17,6 +17,15 @@
     <div id="streamList" class="stream-list"><p class="empty">Looking for HLS playlists on this page…</p></div>
     <div class="section-title jobs-heading"><strong>Downloads</strong><span id="jobCount">0</span></div>
     <div id="jobList" class="job-list"><p class="empty">Your downloads will appear here.</p></div>
+  </section>
+
+  <section id="historyView" class="hidden">
+    <div class="history-heading">
+      <button id="historyBack" class="back-button">‹</button>
+      <div><strong>Download history</strong><span id="historyCount">0 completed</span></div>
+      <button id="clearHistory" class="remove-button">Clear history</button>
+    </div>
+    <div id="historyList" class="job-list"><p class="empty">Completed downloads will appear here.</p></div>
   </section>
 
   <section id="settingsView" class="hidden">
@@ -29,5 +38,6 @@
     <p class="settings-note">Proxy credentials stay in the Node.js engine environment. Proxy mode requires HLS_PROXY_URL to be configured.</p>
   </section>
 
-  <footer><span id="footerStatus">Ready</span><button id="openSettings" class="settings-button" title="Settings" aria-label="Settings">⚙</button></footer>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"><span id="toastText"></span><button id="toastHistory">History</button></div>
+  <footer><span id="footerStatus">Ready</span><div class="footer-actions"><button id="openHistory" class="footer-button">History</button><button id="openSettings" class="settings-button" title="Settings" aria-label="Settings">⚙</button></div></footer>
 </main><script src="popup.js"></script></body></html>

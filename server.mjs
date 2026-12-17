@@ -134,23 +134,42 @@ function validateUrl(value) {
   return url;
 }
 
+function parseAttributeList(raw) {
+  const attributes = {};
+  const matcher = /([A-Z0-9-]+)=("[^"]*"|[^,]*)/gi;
+  for (const match of raw.matchAll(matcher)) attributes[match[1].toUpperCase()] = match[2].replace(/^"|"$/g, "");
+  return attributes;
+}
+
 function parseVariants(text, finalUrl) {
   const lines = text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const audioGroups = new Map();
+  for (const line of lines) {
+    if (!line.startsWith("#EXT-X-MEDIA:")) continue;
+    const attributes = parseAttributeList(line.slice(line.indexOf(":") + 1));
+    if (attributes.TYPE !== "AUDIO" || !attributes.URI || !attributes["GROUP-ID"]) continue;
+    const rendition = { url: new URL(attributes.URI, finalUrl).href, isDefault: attributes.DEFAULT === "YES", autoselect: attributes.AUTOSELECT === "YES" };
+    const existing = audioGroups.get(attributes["GROUP-ID"]);
+    if (!existing || rendition.isDefault || (!existing.isDefault && rendition.autoselect && !existing.autoselect)) {
+      audioGroups.set(attributes["GROUP-ID"], rendition);
+    }
+  }
   const variants = [];
   for (let i = 0; i < lines.length; i++) {
     if (lines[i].startsWith("#EXT-X-STREAM-INF:")) {
-      const attributes = lines[i].slice(lines[i].indexOf(":") + 1);
-      const bw = attributes.match(/(?:^|,)\s*BANDWIDTH=(\d+)/i);
-      const averageBw = attributes.match(/(?:^|,)\s*AVERAGE-BANDWIDTH=(\d+)/i);
-      const resolution = attributes.match(/(?:^|,)\s*RESOLUTION=(\d+)x(\d+)/i);
+      const attributes = parseAttributeList(lines[i].slice(lines[i].indexOf(":") + 1));
+      const bw = Number(attributes.BANDWIDTH || 0);
+      const averageBw = Number(attributes["AVERAGE-BANDWIDTH"] || 0);
+      const resolution = String(attributes.RESOLUTION || "").match(/^(\d+)x(\d+)$/i);
       const next = lines.slice(i + 1).find(line => !line.startsWith("#"));
       if (next) variants.push({
         id: String(i),
-        bandwidth: Number(bw?.[1] || averageBw?.[1] || 0),
+        bandwidth: bw || averageBw,
         width: resolution ? Number(resolution[1]) : 0,
         height: resolution ? Number(resolution[2]) : 0,
         pixels: resolution ? Number(resolution[1]) * Number(resolution[2]) : 0,
-        url: new URL(next, finalUrl).href
+        url: new URL(next, finalUrl).href,
+        audioUrl: attributes.AUDIO ? audioGroups.get(attributes.AUDIO)?.url || null : null
       });
     }
   }
@@ -175,21 +194,44 @@ async function inspectQualities(inputUrl, agent) {
   }));
 }
 
+function parseMediaPlaylist(text, finalUrl, name) {
+  if (!text.includes("#EXTM3U")) throw new Error("Playlist M3U8 tidak valid.");
+  if (/#EXT-X-KEY:(?!.*METHOD=NONE)/i.test(text)) throw new Error("HLS terenkripsi tidak didukung.");
+  if (/#EXT-X-BYTERANGE/i.test(text)) throw new Error("Playlist byte-range belum didukung.");
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const mapTags = lines.filter(line => line.startsWith("#EXT-X-MAP:"));
+  if (mapTags.length > 1) throw new Error("Playlist yang mengganti init segment di tengah stream belum didukung.");
+  const mapAttributes = mapTags.length ? parseAttributeList(mapTags[0].slice(mapTags[0].indexOf(":") + 1)) : null;
+  if (mapAttributes?.BYTERANGE) throw new Error("Init segment byte-range belum didukung.");
+  if (mapTags.length && !mapAttributes?.URI) throw new Error("URI init segment tidak ditemukan.");
+  const segments = lines.filter(line => !line.startsWith("#")).map(line => new URL(line, finalUrl).href);
+  if (!segments.length) throw new Error(`Segmen ${name} tidak ditemukan.`);
+  return {
+    name,
+    segments,
+    initSegmentUrl: mapAttributes?.URI ? new URL(mapAttributes.URI, finalUrl).href : null,
+    container: mapAttributes ? "mp4" : "ts"
+  };
+}
+
 async function resolvePlaylist(inputUrl, agent, requestedQualityId) {
   let { text, finalUrl } = await requestText(inputUrl, agent);
   let variants = parseVariants(text, finalUrl);
   let selectedQuality = { id: "source", label: "Source playlist quality", bandwidth: 0, width: 0, height: 0 };
+  let audioUrl = null;
   if (variants.length) {
     const selected = requestedQualityId == null
       ? variants[0]
       : variants.find(variant => variant.id === String(requestedQualityId));
     if (!selected) throw new Error("Selected quality is no longer available. Refresh the stream and choose again.");
     selectedQuality = { id: selected.id, label: qualityLabel(selected), bandwidth: selected.bandwidth, width: selected.width, height: selected.height };
+    audioUrl = selected.audioUrl;
     ({ text, finalUrl } = await requestText(selected.url, agent));
     // Some providers nest another master playlist behind the first variant.
     variants = parseVariants(text, finalUrl);
     if (variants.length) {
       const nested = variants[0];
+      audioUrl ||= nested.audioUrl;
       ({ text, finalUrl } = await requestText(nested.url, agent));
       if (!selectedQuality.height && nested.height) selectedQuality = { id: selectedQuality.id, label: qualityLabel(nested), bandwidth: nested.bandwidth, width: nested.width, height: nested.height };
     }
@@ -198,15 +240,12 @@ async function resolvePlaylist(inputUrl, agent, requestedQualityId) {
   }
 
   if (!text.includes("#EXTM3U")) throw new Error("Playlist M3U8 tidak valid.");
-  if (/#EXT-X-KEY:(?!.*METHOD=NONE)/i.test(text)) throw new Error("HLS terenkripsi tidak didukung.");
-  if (/#EXT-X-MAP:/i.test(text)) throw new Error("HLS fMP4 (EXT-X-MAP) belum didukung.");
-  if (/#EXT-X-BYTERANGE/i.test(text)) throw new Error("Playlist byte-range belum didukung.");
-
-  const segments = text.split(/\r?\n/).map(s => s.trim())
-    .filter(s => s && !s.startsWith("#"))
-    .map(s => new URL(s, finalUrl).href);
-  if (!segments.length) throw new Error("Tidak menemukan segmen media.");
-  return { segments, selectedQuality };
+  const tracks = [parseMediaPlaylist(text, finalUrl, "video")];
+  if (audioUrl) {
+    const audioPlaylist = await requestText(audioUrl, agent);
+    tracks.push(parseMediaPlaylist(audioPlaylist.text, audioPlaylist.finalUrl, "audio"));
+  }
+  return { tracks, selectedQuality };
 }
 
 async function downloadOne(url, destination, agent, retries = 3) {
@@ -236,11 +275,15 @@ async function runWorkers(items, concurrency, worker) {
   }));
 }
 
-function runFfmpeg(inputPath, outputPath) {
+function runFfmpeg(inputPaths, outputPath) {
+  const inputs = Array.isArray(inputPaths) ? inputPaths : [inputPaths];
+  const args = ["-hide_banner", "-loglevel", "error", "-y"];
+  for (const input of inputs) args.push("-i", input);
+  if (inputs.length > 1) args.push("-map", "0:v:0?", "-map", "1:a:0?");
+  else args.push("-map", "0");
+  args.push("-c", "copy", "-movflags", "+faststart", outputPath);
   return new Promise((resolve, reject) => {
-    const child = spawn("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y",
-      "-i", inputPath, "-map", "0", "-c", "copy", "-movflags", "+faststart", outputPath],
-      { stdio: ["ignore", "ignore", "pipe"] });
+    const child = spawn("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"] });
     let stderr = "";
     child.stderr.on("data", c => stderr += c.toString());
     child.on("error", e => reject(e.code === "ENOENT"
@@ -248,6 +291,63 @@ function runFfmpeg(inputPath, outputPath) {
     child.on("close", code => code === 0 ? resolve()
       : reject(new Error(`FFmpeg gagal: ${stderr.slice(-1200)}`)));
   });
+}
+
+function extractPreviewFrame(inputPath, seekSeconds = 1) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("ffmpeg", ["-hide_banner", "-loglevel", "error", "-ss", String(seekSeconds),
+      "-i", inputPath, "-frames:v", "1", "-an", "-vf", "scale=480:-2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"],
+      { stdio: ["ignore", "pipe", "pipe"] });
+    const chunks = [];
+    let stderr = "";
+    child.stdout.on("data", chunk => chunks.push(chunk));
+    child.stderr.on("data", chunk => { stderr += chunk.toString(); });
+    child.on("error", error => reject(error.code === "ENOENT" ? new Error("FFmpeg tidak ditemukan di PATH.") : error));
+    child.on("close", code => {
+      const image = Buffer.concat(chunks);
+      if (code === 0 && image.length) resolve(image);
+      else reject(new Error(`Tidak dapat membuat thumbnail video: ${stderr.slice(-500) || "frame tidak tersedia"}`));
+    });
+  });
+}
+
+async function createPlaylistThumbnail(inputUrl, agent) {
+  let { text, finalUrl } = await requestText(inputUrl, agent);
+  if (!text.includes("#EXTM3U")) throw new Error("Playlist M3U8 tidak valid.");
+  let variants = parseVariants(text, finalUrl);
+  if (variants.length) {
+    ({ text, finalUrl } = await requestText(variants[0].url, agent));
+    variants = parseVariants(text, finalUrl);
+    if (variants.length) ({ text, finalUrl } = await requestText(variants[0].url, agent));
+  }
+  if (/#EXT-X-KEY:(?!.*METHOD=NONE)/i.test(text)) throw new Error("Thumbnail tidak tersedia untuk HLS terenkripsi.");
+  if (/#EXT-X-BYTERANGE/i.test(text)) throw new Error("Thumbnail otomatis belum didukung untuk playlist byte-range.");
+  const lines = text.split(/\r?\n/).map(line => line.trim());
+  const mapTag = lines.find(line => line.startsWith("#EXT-X-MAP:"));
+  const mapUri = mapTag?.match(/\bURI="([^"]+)"/i)?.[1];
+  const initUrl = mapUri ? new URL(mapUri, finalUrl).href : null;
+  let segmentUrl = null;
+  let duration = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const match = lines[i].match(/^#EXTINF:([\d.]+)/i);
+    if (!match) continue;
+    duration = Number(match[1]) || 0;
+    const next = lines.slice(i + 1).find(line => line && !line.startsWith("#"));
+    if (next) { segmentUrl = new URL(next, finalUrl).href; break; }
+  }
+  if (!segmentUrl) throw new Error("Segmen video untuk thumbnail tidak ditemukan.");
+  const { body: segment } = await requestBuffer(segmentUrl, agent);
+  const init = initUrl ? (await requestBuffer(initUrl, agent)).body : null;
+  const workDir = path.join(os.tmpdir(), `hls-thumb-${randomUUID()}`);
+  const segmentPath = path.join(workDir, init ? "sample.mp4" : "sample.ts");
+  try {
+    await fs.promises.mkdir(workDir, { recursive: true });
+    await fs.promises.writeFile(segmentPath, init ? Buffer.concat([init, segment]) : segment);
+    const frame = await extractPreviewFrame(segmentPath, Math.min(1, Math.max(0, duration / 2)));
+    return `data:image/jpeg;base64,${frame.toString("base64")}`;
+  } finally {
+    await fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 async function startJob(data) {
@@ -275,18 +375,29 @@ async function startJob(data) {
       job.status = "downloading_playlist";
       job.phase = "downloading_playlist";
       await persistJob(job);
-      const { segments, selectedQuality } = await resolvePlaylist(data.url, route.agent, data.qualityId);
+      const { tracks, selectedQuality } = await resolvePlaylist(data.url, route.agent, data.qualityId);
       job.qualityLabel = selectedQuality.label;
-      job.totalSegments = segments.length;
+      const tasks = [];
+      const started = Date.now();
+      for (const track of tracks) {
+        track.segmentPaths = new Array(track.segments.length);
+        if (track.initSegmentUrl) {
+          track.initPath = path.join(workDir, `${track.name}-init.${track.container}`);
+          job.downloadedBytes += await downloadOne(track.initSegmentUrl, track.initPath, route.agent);
+        }
+        track.segments.forEach((url, index) => tasks.push({ track, url, index }));
+      }
+      job.totalSegments = tasks.length;
+      if (!job.totalSegments) throw new Error("Tidak menemukan segmen media.");
       job.status = "downloading_segments";
       job.phase = "downloading_segments";
-      const started = Date.now();
 
-      await runWorkers(segments, Math.max(1, Math.min(32, Number(data.concurrency) || 8)),
-        async (segmentUrl, index) => {
+      await runWorkers(tasks, Math.max(1, Math.min(32, Number(data.concurrency) || 8)),
+        async ({ track, url, index }) => {
           if (job.status === "cancelled") return;
-          const segmentPath = path.join(workDir, `${String(index).padStart(8, "0")}.ts`);
-          const bytes = await downloadOne(segmentUrl, segmentPath, route.agent);
+          const segmentPath = path.join(workDir, `${track.name}-${String(index).padStart(8, "0")}.segment`);
+          const bytes = await downloadOne(url, segmentPath, route.agent);
+          track.segmentPaths[index] = segmentPath;
           job.completedSegments++;
           job.downloadedBytes += bytes;
           job.speedBytesPerSec = job.downloadedBytes / Math.max((Date.now() - started) / 1000, 0.25);
@@ -299,24 +410,29 @@ async function startJob(data) {
       job.status = "merging"; job.phase = "merging";
       job.progress = 92;
       await persistJob(job);
-      const joinedPath = path.join(workDir, "joined.ts");
-      const out = fs.createWriteStream(joinedPath);
-      for (let i = 0; i < segments.length; i++) {
+      const joinedPaths = [];
+      for (const track of tracks) {
+        const joinedPath = path.join(workDir, `joined-${track.name}.${track.container}`);
+        const out = fs.createWriteStream(joinedPath);
+        const pieces = [...(track.initPath ? [track.initPath] : []), ...track.segmentPaths];
+        for (const piece of pieces) {
+          await new Promise((resolve, reject) => {
+            const input = fs.createReadStream(piece);
+            input.on("error", reject);
+            input.on("end", resolve);
+            input.pipe(out, { end: false });
+          });
+        }
         await new Promise((resolve, reject) => {
-          const input = fs.createReadStream(path.join(workDir, `${String(i).padStart(8, "0")}.ts`));
-          input.on("error", reject);
-          input.on("end", resolve);
-          input.pipe(out, { end: false });
+          out.end(); out.on("finish", resolve); out.on("error", reject);
         });
+        joinedPaths.push(joinedPath);
       }
-      await new Promise((resolve, reject) => {
-        out.end(); out.on("finish", resolve); out.on("error", reject);
-      });
 
       job.status = "remuxing"; job.phase = "remuxing";
       job.progress = 96;
       await persistJob(job);
-      await runFfmpeg(joinedPath, outputPath);
+      await runFfmpeg(joinedPaths, outputPath);
       job.status = "completed";
       job.phase = "completed";
       job.progress = 100;
@@ -361,6 +477,17 @@ const server = http.createServer(async (req, res) => {
       const route = routeFor(useProxy);
       return sendJson(res, 200, { route: route.route, egressIp: await checkEgressIp(route.agent) });
     } catch (e) { return sendJson(res, 502, { error: e.message }); }
+  }
+  if (req.method === "POST" && pathname === "/thumbnail") {
+    try {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (body.length > 100_000) return sendJson(res, 413, { error: "Request terlalu besar." });
+      const data = JSON.parse(body || "{}");
+      validateUrl(data.url);
+      const route = routeFor(Boolean(data.useProxy));
+      return sendJson(res, 200, { thumbnail: await createPlaylistThumbnail(data.url, route.agent) });
+    } catch (e) { return sendJson(res, 400, { error: e.message }); }
   }
   if (req.method === "POST" && pathname === "/qualities") {
     try {

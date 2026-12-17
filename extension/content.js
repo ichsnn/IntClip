@@ -12,8 +12,20 @@
     if (message?.type !== "GET_VIDEO_INFO") return;
     const video = [...document.querySelectorAll("video")].find(v => v.currentSrc || v.src) || document.querySelector("video");
     const title = video?.getAttribute("title") || video?.getAttribute("aria-label") || document.querySelector('meta[property="og:title"]')?.content || document.title;
-    const poster = video?.poster || document.querySelector('meta[property="og:image"]')?.content || null;
-    sendResponse({ title, poster });
+    const rawPoster = video?.poster || document.querySelector('meta[property="og:image"]')?.content || null;
+    let poster = null;
+    try { if (rawPoster) poster = new URL(rawPoster, location.href).href; } catch { /* Ignore malformed poster URLs. */ }
+    let videoFrame = null;
+    if (video?.readyState >= 2 && video.videoWidth && video.videoHeight) {
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.min(480, video.videoWidth);
+        canvas.height = Math.round(canvas.width * video.videoHeight / video.videoWidth);
+        canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+        videoFrame = canvas.toDataURL("image/jpeg", 0.72);
+      } catch { /* Cross-origin media may prevent canvas capture; use the playlist sample instead. */ }
+    }
+    sendResponse({ title, poster, videoFrame });
   });
 
   function attach(video) {

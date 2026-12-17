@@ -101,12 +101,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           let pageInfo = {};
           try { pageInfo = await chrome.tabs.sendMessage(message.tabId, { type: "GET_VIDEO_INFO" }); } catch { /* Restricted tabs have no content script. */ }
           for (const item of streams) item.title ||= pageInfo.title || tab.title || "HLS video";
-          if (!streams[0].thumbnail) {
-            const thumbnail = pageInfo.poster || await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 55 });
-            for (const item of streams) item.thumbnail = thumbnail;
+          if (message.forceThumbnail || (!streams[0].thumbnail && streams[0].thumbnailKind !== "unavailable")) {
+            const posterUrl = pageInfo.poster && /^(https?:|data:image\/)/i.test(pageInfo.poster) ? pageInfo.poster : null;
+            const thumbnail = pageInfo.videoFrame || posterUrl;
+            for (const item of streams) {
+              item.thumbnail = thumbnail || null;
+              item.thumbnailKind = pageInfo.videoFrame ? "frame" : posterUrl ? "poster" : "unavailable";
+            }
             await sessionSet({ [key]: streams });
           }
-        } catch { /* Some pages cannot be captured; cards still show a placeholder. */ }
+        } catch { /* Some pages do not expose video metadata; cards may use the engine sample or a placeholder. */ }
       }
       sendResponse({ playing: isTabPlaying(message.tabId), streams });
     })();
