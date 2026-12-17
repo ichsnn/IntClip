@@ -44,7 +44,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .open(data_dir.join(".engine.lock"))?;
     lock.try_lock()
         .map_err(|e| format!("Engine data directory is already owned by another process: {e}"))?;
-    let app = Arc::new(load_app(job_dir, data_dir)?);
+    let legacy_dir = std::env::var_os("INTCLIP_LEGACY_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?.join("downloads"));
+    let app = Arc::new(load_app(job_dir, data_dir, &legacy_dir)?);
     eprintln!(
         "[engine] restored {} job record(s)",
         app.jobs.lock().unwrap().len()
@@ -76,36 +79,99 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn load_app(job_dir: PathBuf, output_dir: PathBuf) -> Result<App, Box<dyn std::error::Error>> {
+fn load_app(
+    job_dir: PathBuf,
+    output_dir: PathBuf,
+    legacy_dir: &Path,
+) -> Result<App, Box<dyn std::error::Error>> {
     let mut jobs = HashMap::new();
-    for entry in fs::read_dir(&job_dir)? {
-        let entry = entry?;
-        if entry.path().extension().is_some_and(|ext| ext == "json") {
-            if let Ok(bytes) = fs::read(entry.path()) {
-                if let Ok(mut job) = serde_json::from_slice::<Value>(&bytes) {
-                    if let Some(status) = job.get("status").and_then(Value::as_str) {
-                        if !matches!(status, "completed" | "error" | "cancelled") {
-                            job["status"] = json!("error");
-                            job["phase"] = json!("error");
-                            job["error"] =
-                                json!("Engine restarted; this download could not be resumed.");
-                            job["finishedAt"] = json!(now());
-                            persist(&job_dir, &job)?;
-                        }
-                    }
-                    if let Some(id) = job.get("id").and_then(Value::as_str) {
-                        jobs.insert(id.to_owned(), job);
-                    }
-                }
-            }
-        }
-    }
+    restore_records(&job_dir, legacy_dir, &mut jobs)?;
     Ok(App {
         jobs: Arc::new(Mutex::new(jobs)),
         cancels: Arc::new(Mutex::new(HashMap::new())),
         job_dir,
         output_dir,
     })
+}
+
+fn restore_records(
+    job_dir: &Path,
+    legacy_dir: &Path,
+    jobs: &mut HashMap<String, Value>,
+) -> std::io::Result<()> {
+    // Restore the Rust store first, then import legacy records only when absent.
+    let legacy_jobs_dir = legacy_dir.join(".jobs");
+    for (dir, legacy) in [(job_dir, false), (legacy_jobs_dir.as_path(), true)] {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.path().extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(entry.path()) else {
+                continue;
+            };
+            let Ok(mut job) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if !valid_id(job["id"].as_str().unwrap_or("")) {
+                continue;
+            }
+            let version = job["schemaVersion"].as_u64().unwrap_or(0);
+            // Do not overwrite or downgrade metadata written by a newer runtime.
+            if version > 1 {
+                eprintln!(
+                    "[migration] skipped future job schema in {}",
+                    entry.path().display()
+                );
+                continue;
+            }
+            let id = job["id"].as_str().unwrap().to_owned();
+            if jobs.contains_key(&id) {
+                continue;
+            }
+            if version == 0 {
+                job["schemaVersion"] = json!(1);
+            }
+            if job["sourceType"].as_str().is_none() {
+                job["sourceType"] = json!("hls");
+            }
+            let file_name = safe_name(job["fileName"].as_str().unwrap_or("hls-video"));
+            if job["fileName"].as_str().is_none() {
+                job["fileName"] = json!(format!("{file_name}.mp4"));
+            }
+            if job["output"]["path"].as_str().is_none() {
+                let candidate = legacy_dir.join(format!(
+                    "{id}-{}",
+                    job["fileName"].as_str().unwrap_or("video.mp4")
+                ));
+                if candidate.is_file() {
+                    let size = fs::metadata(&candidate).ok().map(|m| m.len());
+                    job["output"] = json!({"path":candidate.to_string_lossy(),"sizeBytes":size});
+                }
+            }
+            if let Some(status) = job["status"].as_str() {
+                if !matches!(status, "completed" | "error" | "cancelled") {
+                    job["status"] = json!("error");
+                    job["phase"] = json!("error");
+                    job["error"] = json!("Engine restarted; this download could not be resumed.");
+                    job["finishedAt"] = json!(now());
+                    job["updatedAt"] = json!(now());
+                }
+            }
+            if legacy {
+                // Persist the validated copy; source JSON and media remain available for rollback.
+                persist(job_dir, &job)?;
+            } else if job["status"] == "error"
+                && job["error"] == "Engine restarted; this download could not be resumed."
+            {
+                persist(job_dir, &job)?;
+            }
+            jobs.insert(id, job);
+        }
+    }
+    Ok(())
 }
 
 fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
@@ -646,9 +712,8 @@ fn delete_job(s: &mut TcpStream, id: &str, a: &App, delete_file: bool) -> std::i
     }
     let should_delete_file = delete_file && j["status"] == "completed";
     if should_delete_file {
-        let filename = j["fileName"].as_str().unwrap_or("video.mp4");
-        let output_path = a.output_dir.join(format!("{id}-{filename}"));
-        if output_path.exists() {
+        let output_path = job_output_path(j, &a.output_dir);
+        if let Some(output_path) = output_path.filter(|path| path.is_file()) {
             if let Err(error) = fs::remove_file(output_path) {
                 return response(
                     s,
@@ -679,7 +744,9 @@ fn serve_file(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
         return response(s, 404, json!({"error":"File belum tersedia."}));
     }
     let filename = j["fileName"].as_str().unwrap_or("video.mp4");
-    let path = a.output_dir.join(format!("{id}-{filename}"));
+    let Some(path) = job_output_path(j, &a.output_dir) else {
+        return response(s, 404, json!({"error":"File tidak ditemukan."}));
+    };
     let Ok(mut f) = File::open(&path) else {
         return response(s, 404, json!({"error":"File tidak ditemukan."}));
     };
@@ -716,15 +783,29 @@ fn public_job(job: &Value, output_dir: &Path) -> Value {
         o.remove("sourceUrl");
     }
     let available = job["status"] == "completed"
-        && output_dir
-            .join(format!(
-                "{}-{}",
-                job["id"].as_str().unwrap_or(""),
-                job["fileName"].as_str().unwrap_or("video.mp4")
-            ))
-            .exists();
+        && job_output_path(job, output_dir).is_some_and(|p| p.is_file());
     v["fileAvailable"] = json!(available);
     v
+}
+fn job_output_path(job: &Value, output_dir: &Path) -> Option<PathBuf> {
+    let id = job["id"].as_str()?;
+    let fallback = || {
+        output_dir.join(format!(
+            "{id}-{}",
+            job["fileName"].as_str().unwrap_or("video.mp4")
+        ))
+    };
+    let Some(path) = job["output"]["path"].as_str() else {
+        return Some(fallback());
+    };
+    let candidate = PathBuf::from(path);
+    if candidate.is_absolute() {
+        Some(candidate)
+    } else if candidate.components().count() > 1 {
+        Some(candidate)
+    } else {
+        Some(fallback())
+    }
 }
 fn persist(dir: &Path, job: &Value) -> std::io::Result<()> {
     let id = job["id"].as_str().unwrap_or("invalid");

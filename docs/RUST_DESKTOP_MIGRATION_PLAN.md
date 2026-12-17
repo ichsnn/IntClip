@@ -122,6 +122,14 @@ Implementation note: the Rust host binds only to `127.0.0.1`, reports runtime/ve
 
 ### Phase 4 — Migrate data and switch the extension runtime
 
+#### Implementation status
+
+- Rust startup restores its own `.jobs/` records and imports validated legacy JSON from `<INTCLIP_LEGACY_DATA_DIR>/.jobs/` (default: `<working-directory>/downloads/.jobs/`) into the configured Rust data root. Set `INTCLIP_DATA_DIR` for the Rust metadata store and `INTCLIP_LEGACY_DATA_DIR` when the Node downloads directory is elsewhere.
+- Import is idempotent by job ID, accepts legacy schema v0 as HLS, skips malformed records, and leaves future schema versions untouched. Imported JSON is copied; the legacy JSON and completed media are never moved or deleted.
+- Active records found at startup become terminal errors explaining that they could not resume. Segment checkpoints are not claimed. A completed output found under the legacy downloads directory is referenced by its existing path and served there; a missing file leaves history available with `fileAvailable: false`.
+- The Chrome extension remains the settings owner: `workerCount`, `networkRoute`, and `useBrowserSession` stay in `chrome.storage.local` and are sent with requests to whichever compatible engine is selected. No proxy URL or credentials are imported or persisted; `HLS_PROXY_URL` remains process environment configuration. Rollback means stop Rust and start Node against its original downloads directory; the import does not alter that directory.
+- Build and restart/rollback smoke verification are still required before checking the Phase 4 release gate.
+
 - On the first Rust engine start, scan old JSON metadata, validate it, and migrate terminal jobs and their file references.
 - Mark old active jobs as interrupted. Do not claim partial segments can resume unless the checkpoint format is safe.
 - Add Rust job restart recovery when the persistent job repository is introduced; adapter-level downloads do not own durable job state.
