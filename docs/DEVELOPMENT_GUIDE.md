@@ -67,7 +67,7 @@ All routes use `http://127.0.0.1:8787`.
 | `POST /thumbnail` | Extracts a preview frame from a short HLS sample |
 | `POST /download` | Creates a download job |
 | `POST /jobs/:id/cancel` | Cancels a specific active job |
-| `DELETE /jobs/:id` | Removes terminal job metadata while keeping the media file |
+| `DELETE /jobs/:id` | Removes terminal metadata; `?deleteFile=1` also deletes a completed MP4 after user confirmation |
 | `GET /jobs/:id/file` | Serves a completed MP4 to the extension |
 
 The JSON API is local and does not replace URL validation. Keep it bound to loopback. Proxy credentials belong only in the selected engine's process environment; never put them in extension storage, job metadata, API responses, or logs.

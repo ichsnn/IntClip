@@ -65,11 +65,12 @@ Returns the updated job object. Missing jobs return 404; already terminal jobs r
 
 ```http
 DELETE /jobs/9a4d...
+DELETE /jobs/9a4d...?deleteFile=1
 ```
 ```json
 { "ok": true, "id": "9a4d..." }
 ```
-Only terminal records can be removed; active jobs return 409. Removing history never removes output media.
+Only terminal records can be removed; active jobs return 409. By default, removing history retains output media. `?deleteFile=1` also deletes a completed job's MP4; clients should ask the user before sending this option.
 
 ```http
 GET /jobs/9a4d.../file

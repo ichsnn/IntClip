@@ -230,7 +230,13 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
             };
         }
         if method == "DELETE" {
-            return delete_job(&mut stream, id, &app);
+            let delete_file = target
+                .split('?')
+                .nth(1)
+                .unwrap_or("")
+                .split('&')
+                .any(|part| part == "deleteFile=1");
+            return delete_job(&mut stream, id, &app, delete_file);
         }
     }
     if method == "GET" {
@@ -514,9 +520,10 @@ fn cancel_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     j["error"] = json!("Download cancelled.");
     j["finishedAt"] = json!(now());
     persist(&a.job_dir, j).ok();
+    println!("[job {id}] cancellation requested");
     response(s, 200, public_job(j, &a.output_dir))
 }
-fn delete_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
+fn delete_job(s: &mut TcpStream, id: &str, a: &App, delete_file: bool) -> std::io::Result<()> {
     let mut jobs = a.jobs.lock().unwrap();
     let Some(j) = jobs.get(id) else {
         return response(s, 404, json!({"error":"Job tidak ditemukan."}));
@@ -531,9 +538,28 @@ fn delete_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
             json!({"error":"Job yang masih berjalan tidak dapat dihapus."}),
         );
     }
+    let should_delete_file = delete_file && j["status"] == "completed";
+    if should_delete_file {
+        let filename = j["fileName"].as_str().unwrap_or("video.mp4");
+        let output_path = a.output_dir.join(format!("{id}-{filename}"));
+        if output_path.exists() {
+            if let Err(error) = fs::remove_file(output_path) {
+                return response(
+                    s,
+                    500,
+                    json!({"error":format!("Tidak dapat menghapus file unduhan: {error}")}),
+                );
+            }
+        }
+    }
     jobs.remove(id);
     let _ = fs::remove_file(a.job_dir.join(format!("{id}.json")));
-    response(s, 200, json!({"ok":true,"id":id}))
+    println!("[job {id}] history removed (file_deleted={should_delete_file})");
+    response(
+        s,
+        200,
+        json!({"ok":true,"id":id,"fileDeleted":should_delete_file}),
+    )
 }
 fn serve_file(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     if !valid_id(id) {

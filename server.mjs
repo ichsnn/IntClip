@@ -422,7 +422,8 @@ const server = http.createServer(async (req, res) => {
     });
     return res.end();
   }
-  const pathname = new URL(req.url, `http://${HOST}:${PORT}`).pathname;
+  const requestUrl = new URL(req.url, `http://${HOST}:${PORT}`);
+  const pathname = requestUrl.pathname;
 
   if (req.method === "GET" && pathname === "/health") {
     return sendJson(res, 200, { ok: true, service: "HLS Privacy Engine", proxyConfigured: Boolean(configuredProxy) });
@@ -484,11 +485,17 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 409, { error: "Job yang masih berjalan tidak dapat dihapus." });
     }
     try {
+      const deleteFile = requestUrl.searchParams.get("deleteFile") === "1";
+      if (deleteFile && job.status === "completed") {
+        await fs.promises.unlink(path.join(DOWNLOAD_DIR, `${job.id}-${job.fileName}`)).catch(error => {
+          if (error.code !== "ENOENT") throw error;
+        });
+      }
       await fs.promises.unlink(path.join(JOB_DIR, `${job.id}.json`)).catch(error => {
         if (error.code !== "ENOENT") throw error;
       });
       jobs.delete(job.id);
-      return sendJson(res, 200, { ok: true, id: job.id });
+      return sendJson(res, 200, { ok: true, id: job.id, fileDeleted: deleteFile && job.status === "completed" });
     } catch (error) {
       return sendJson(res, 500, { error: `Tidak dapat menghapus catatan job: ${error.message}` });
     }

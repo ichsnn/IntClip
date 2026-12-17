@@ -66,7 +66,7 @@ The selected engine reads `HLS_PROXY_URL` from its environment. Direct mode bypa
 
 ### History and output files
 
-The engine retains terminal job records so the extension can populate History. `DELETE /jobs/:id` removes a terminal job record and its metadata only; it does not delete the MP4. Clearing history uses the same operation for each completed record. `GET /jobs/:id/file` serves a completed output to the extension.
+The engine retains terminal job records so the extension can populate History. `DELETE /jobs/:id` removes a terminal job record and retains the MP4 by default. After confirmation, `DELETE /jobs/:id?deleteFile=1` also deletes the completed MP4. Clearing all history retains files. `GET /jobs/:id/file` serves a completed output to the extension.
 
 ## Engine API
 
@@ -82,7 +82,7 @@ Every route is served from `http://127.0.0.1:8787`.
 | `POST /thumbnail` | Extract a preview frame from a short HLS sample |
 | `POST /download` | Create a job using the selected option |
 | `POST /jobs/:id/cancel` | Cancel a job |
-| `DELETE /jobs/:id` | Remove terminal job metadata, retaining output media |
+| `DELETE /jobs/:id` | Remove terminal metadata; `?deleteFile=1` also removes its completed MP4 |
 | `GET /jobs/:id/file` | Serve a completed MP4 |
 
 The API is local but still validates URLs and request bodies. Keep the listener on loopback; do not expose it to the LAN or public internet.

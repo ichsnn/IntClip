@@ -275,9 +275,29 @@ async function cancelJob(jobId) {
   } catch { $("footerStatus").textContent = "Could not cancel download"; }
 }
 
-async function removeJob(jobId) {
+function confirmRemoveJob(job) {
+  const dialog = $("removeDialog");
+  const checkbox = $("deleteFileCheckbox");
+  const option = $("deleteFileOption");
+  $("removeDialogName").textContent = job.fileName || "This download";
+  checkbox.checked = false;
+  option.hidden = !job.fileAvailable;
+  dialog.showModal();
+  return new Promise(resolve => dialog.addEventListener("close", () => {
+    resolve({ confirmed: dialog.returnValue === "remove", deleteFile: checkbox.checked });
+  }, { once: true }));
+}
+
+async function removeJob(job) {
+  const hasCompletedFile = job.status === "completed" && job.fileAvailable;
+  const choice = hasCompletedFile
+    ? await confirmRemoveJob(job)
+    : { confirmed: true, deleteFile: false };
+  if (!choice.confirmed) return;
+  const jobId = job.id;
   try {
-    const response = await fetch(`${API}/jobs/${jobId}`, { method: "DELETE" });
+    const deleteFile = choice.deleteFile ? "?deleteFile=1" : "";
+    const response = await fetch(`${API}/jobs/${jobId}${deleteFile}`, { method: "DELETE" });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Could not remove download record.");
     const saved = await localGet(["trackedJobIds", "activeJobId", "jobStatuses"]);
@@ -328,7 +348,7 @@ function makeJobCard(job, history = false) {
   if (["completed", "error", "cancelled"].includes(job.status)) {
     const remove = document.createElement("button"); remove.className = "remove-button"; remove.textContent = "Remove";
     remove.title = "Remove this item from history. The MP4 file remains in downloads.";
-    remove.addEventListener("click", () => removeJob(job.id)); actions.append(remove);
+    remove.addEventListener("click", () => removeJob(job)); actions.append(remove);
   }
   if (actions.childElementCount) row.append(actions);
   return row;
