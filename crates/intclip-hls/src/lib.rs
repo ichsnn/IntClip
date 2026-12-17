@@ -141,7 +141,7 @@ impl HlsAdapter {
         let master = parse_playlist(&master_text)?;
         let master_url = parsed_url;
 
-        let (quality, video_playlist_url, audio_playlist_url) = match master {
+        let (mut quality, mut video_playlist_url, mut audio_playlist_url) = match master {
             Inspection::Master {
                 qualities,
                 audio_renditions,
@@ -168,17 +168,44 @@ impl HlsAdapter {
             Inspection::Media(_) => (None, request.playlist_url.clone(), None),
         };
 
-        let video_url = reqwest::Url::parse(&video_playlist_url)
+        let mut video_url = reqwest::Url::parse(&video_playlist_url)
             .map_err(|error| HlsError::Network(error.to_string()))?;
-        let video_text = if video_playlist_url == request.playlist_url {
+        let mut video_text = if video_playlist_url == request.playlist_url {
             master_text
         } else {
             fetch_text(&client, &video_playlist_url)?
         };
-        let video = match parse_playlist(&video_text)? {
-            Inspection::Media(playlist) => (playlist, video_url),
-            Inspection::Master { .. } => return Err(HlsError::InvalidPlaylist),
+        if let Inspection::Master {
+            qualities,
+            audio_renditions,
+        } = parse_playlist(&video_text)?
+        {
+            let nested_quality = qualities
+                .first()
+                .cloned()
+                .ok_or(HlsError::MissingVariantUri)?;
+            if let Some(selected) = quality
+                .as_mut()
+                .filter(|selected| selected.height.is_none() && nested_quality.height.is_some())
+            {
+                selected.label = nested_quality.label.clone();
+                selected.width = nested_quality.width;
+                selected.height = nested_quality.height;
+            }
+            if audio_playlist_url.is_none() {
+                audio_playlist_url = default_audio_for_quality(&nested_quality, &audio_renditions)
+                    .map(|uri| resolve_url(&video_url, &uri))
+                    .transpose()?;
+            }
+            video_playlist_url = resolve_url(&video_url, &nested_quality.uri)?;
+            video_url = reqwest::Url::parse(&video_playlist_url)
+                .map_err(|error| HlsError::Network(error.to_string()))?;
+            video_text = fetch_text(&client, &video_playlist_url)?;
+        }
+        let Inspection::Media(video_playlist) = parse_playlist(&video_text)? else {
+            return Err(HlsError::InvalidPlaylist);
         };
+        let video = (video_playlist, video_url);
         let audio = if let Some(audio_url) = audio_playlist_url {
             let text = fetch_text(&client, &audio_url)?;
             let url = reqwest::Url::parse(&audio_url)
@@ -598,16 +625,18 @@ impl SourceAdapter for HlsAdapter {
             return Err(HlsError::InvalidPlaylist);
         }
         let text = fetch_text(&client, playlist)?;
-        let (media_text, media_url) = match parse_playlist(&text)? {
-            Inspection::Media(_) => (text, master_url),
-            Inspection::Master { qualities, .. } => {
-                let quality = qualities.first().ok_or(HlsError::MissingVariantUri)?;
-                let url = resolve_url(&master_url, &quality.uri)?;
-                let parsed_url = reqwest::Url::parse(&url)
-                    .map_err(|error| HlsError::Network(error.to_string()))?;
-                (fetch_text(&client, &url)?, parsed_url)
-            }
-        };
+        let mut media_text = text;
+        let mut media_url = master_url;
+        for _ in 0..2 {
+            let Inspection::Master { qualities, .. } = parse_playlist(&media_text)? else {
+                break;
+            };
+            let quality = qualities.first().ok_or(HlsError::MissingVariantUri)?;
+            let url = resolve_url(&media_url, &quality.uri)?;
+            media_url =
+                reqwest::Url::parse(&url).map_err(|error| HlsError::Network(error.to_string()))?;
+            media_text = fetch_text(&client, &url)?;
+        }
         let Inspection::Media(media) = parse_playlist(&media_text)? else {
             return Err(HlsError::InvalidPlaylist);
         };

@@ -18,6 +18,9 @@ const AUDIO_SEGMENT: &[u8] = include_bytes!("../../../fixtures/hls/audio-segment
 const FMP4_PLAYLIST: &str = include_str!("../../../fixtures/hls/fmp4/media.m3u8");
 const FMP4_INIT: &[u8] = include_bytes!("../../../fixtures/hls/fmp4/init.mp4");
 const FMP4_SEGMENT: &[u8] = include_bytes!("../../../fixtures/hls/fmp4/segment0.m4s");
+const NESTED_ROOT: &str =
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\nnested/master.m3u8\n";
+const NESTED_MASTER: &str = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Default\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1280x720,AUDIO=\"aud\"\nvideo.m3u8\n";
 
 fn serve_routes(
     routes: HashMap<&'static str, (&'static str, &'static [u8])>,
@@ -218,6 +221,36 @@ fn preview_extracts_jpeg_data_url_from_fmp4_playlist() {
         .preview(&format!("{base_url}/media.m3u8"), &direct_context())
         .unwrap();
     assert_eq!(server.join().unwrap(), 3);
+    assert!(preview.unwrap().starts_with("data:image/jpeg;base64,/9j/"));
+}
+
+#[test]
+fn preview_follows_nested_master_playlists() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let (base_url, server) = serve_routes(
+        HashMap::from([
+            (
+                "/master.m3u8",
+                ("application/vnd.apple.mpegurl", NESTED_ROOT.as_bytes()),
+            ),
+            (
+                "/nested/master.m3u8",
+                ("application/vnd.apple.mpegurl", NESTED_MASTER.as_bytes()),
+            ),
+            (
+                "/nested/video.m3u8",
+                ("application/vnd.apple.mpegurl", VIDEO_PLAYLIST.as_bytes()),
+            ),
+            ("/nested/video.ts", ("video/mp2t", VIDEO_SEGMENT)),
+        ]),
+        4,
+    );
+    let preview = HlsAdapter
+        .preview(&format!("{base_url}/master.m3u8"), &direct_context())
+        .unwrap();
+    assert_eq!(server.join().unwrap(), 4);
     assert!(preview.unwrap().starts_with("data:image/jpeg;base64,/9j/"));
 }
 
@@ -484,5 +517,55 @@ fn downloads_fmp4_init_and_fragment_and_remuxes_playable_mp4() {
         (FMP4_INIT.len() + FMP4_SEGMENT.len()) as u64
     );
     assert_playable_mp4(&result.path, false);
+    let _ = std::fs::remove_dir_all(output_dir);
+}
+
+#[test]
+fn follows_nested_master_and_uses_its_default_audio_rendition() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let (base_url, server) = serve_routes(
+        HashMap::from([
+            (
+                "/master.m3u8",
+                ("application/vnd.apple.mpegurl", NESTED_ROOT.as_bytes()),
+            ),
+            (
+                "/nested/master.m3u8",
+                ("application/vnd.apple.mpegurl", NESTED_MASTER.as_bytes()),
+            ),
+            (
+                "/nested/video.m3u8",
+                ("application/vnd.apple.mpegurl", VIDEO_PLAYLIST.as_bytes()),
+            ),
+            (
+                "/nested/audio.m3u8",
+                ("application/vnd.apple.mpegurl", AUDIO_PLAYLIST.as_bytes()),
+            ),
+            ("/nested/video.ts", ("video/mp2t", VIDEO_SEGMENT)),
+            ("/nested/audio.ts", ("video/mp2t", AUDIO_SEGMENT)),
+        ]),
+        6,
+    );
+    let output_dir = output_dir();
+    let result = HlsAdapter
+        .download_to(
+            &download_request(format!("{base_url}/master.m3u8"), output_dir.clone()),
+            &direct_context(),
+            &AtomicBool::new(false),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+    assert_eq!(server.join().unwrap(), 6);
+    assert_eq!(
+        result.selected_quality_label.as_deref(),
+        Some("720p · ~2.0 Mbps")
+    );
+    assert_eq!(
+        result.downloaded_bytes,
+        (VIDEO_SEGMENT.len() + AUDIO_SEGMENT.len()) as u64
+    );
+    assert_playable_mp4(&result.path, true);
     let _ = std::fs::remove_dir_all(output_dir);
 }
