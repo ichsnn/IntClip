@@ -433,8 +433,16 @@ impl HlsAdapter {
 
         fs::create_dir_all(&request.output_dir).map_err(io_error)?;
         let file_name = safe_file_name(&request.file_name);
-        let output_path = request.output_dir.join(file_name);
-        let temporary_output = work_dir.join("output.mp4");
+        let output_path = request.output_dir.join(&file_name);
+        // Keep FFmpeg's staging file on the output volume so the final rename works
+        // even when the system temp directory and downloads folder are on different drives.
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temporary_output = request
+            .output_dir
+            .join(format!(".{file_name}.{nonce}.tmp.mp4"));
         let ffmpeg = std::env::var_os("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".into());
         let ffmpeg = request.ffmpeg_path.as_deref().unwrap_or(Path::new(&ffmpeg));
         let mut command = Command::new(ffmpeg);
@@ -451,18 +459,26 @@ impl HlsAdapter {
         command
             .args(["-c", "copy", "-movflags", "+faststart"])
             .arg(&temporary_output);
-        let result = command
-            .output()
-            .map_err(|error| HlsError::Ffmpeg(ffmpeg_start_message(error)))?;
-        if !result.status.success() {
-            let stderr = String::from_utf8_lossy(&result.stderr);
-            return Err(HlsError::Ffmpeg(format!(
-                "FFmpeg gagal: {}",
-                tail_chars(&stderr, 1200)
-            )));
-        }
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(HlsError::Cancelled);
+        let output_result = (|| {
+            let result = command
+                .output()
+                .map_err(|error| HlsError::Ffmpeg(ffmpeg_start_message(error)))?;
+            if !result.status.success() {
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                return Err(HlsError::Ffmpeg(format!(
+                    "FFmpeg gagal: {}",
+                    tail_chars(&stderr, 1200)
+                )));
+            }
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(HlsError::Cancelled);
+            }
+            fs::rename(&temporary_output, &output_path).map_err(io_error)?;
+            Ok(())
+        })();
+        if let Err(error) = output_result {
+            let _ = fs::remove_file(&temporary_output);
+            return Err(error);
         }
         let size_bytes = fs::metadata(&output_path).map_err(io_error)?.len();
         progress(
