@@ -31,9 +31,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = std::env::var_os("INTCLIP_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?.join("downloads"));
+    let output_dir = std::env::var_os("INTCLIP_OUTPUT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.clone());
     let job_dir = data_dir.join(".jobs");
     fs::create_dir_all(&job_dir)?;
     fs::create_dir_all(&data_dir)?;
+    fs::create_dir_all(&output_dir)?;
     // The OS releases this advisory lock when the process exits, including crashes.
     // Keep the lock file in place to avoid inode replacement races between processes.
     let lock = OpenOptions::new()
@@ -47,7 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let legacy_dir = std::env::var_os("INTCLIP_LEGACY_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?.join("downloads"));
-    let app = Arc::new(load_app(job_dir, data_dir, &legacy_dir)?);
+    let app = Arc::new(load_app(job_dir, output_dir, &legacy_dir)?);
     eprintln!(
         "[engine] restored {} job record(s)",
         app.jobs.lock().unwrap().len()

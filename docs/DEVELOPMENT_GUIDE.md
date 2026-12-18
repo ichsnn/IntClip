@@ -25,6 +25,8 @@ Do not describe a source type as supported until its download path and output ha
 
 The workspace is under `crates/`: `intclip-core` defines generic job and routing contracts, `intclip-hls` inspects playlists, extracts previews, downloads and remuxes HLS media, and `intclip-engine` exposes the Rust loopback API. Shared Node/Rust parser results and error messages are defined in `fixtures/hls/parity.json` and checked by `test/hls-playlist.test.mjs` and the Rust crate tests. Run `cargo test --workspace --offline` and `npm test` for these suites. The Rust host implements the extension routes; use the migration plan's Phase 3 checklist to track live extension compatibility verification.
 
+`intclip-desktop` is a standalone Tauri app (excluded from the root Cargo workspace so GUI dependencies do not block engine builds). Windows requires WebView2. Build it with `cargo build --manifest-path crates/intclip-desktop/Cargo.toml`, then launch the executable next to `intclip-engine` (or set `INTCLIP_ENGINE_BIN`). Job metadata is stored under `%APPDATA%\IntClip`; new downloads go to `%USERPROFILE%\Downloads\IntClip` by default, with `INTCLIP_OUTPUT_DIR` as an override. The engine uses port `8787` by default, so the optional Chrome extension can connect. The UI accepts HLS URLs manually; browser detection remains an extension feature. Closing with active work offers to cancel and quit or keep the app open. FFmpeg is still required on `PATH`.
+
 The engine currently lives in one file. For future source types, consider extracting source-specific code into modules instead of growing `server.mjs` with more protocol-specific branches.
 
 ## Current request and job flow

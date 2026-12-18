@@ -39,6 +39,13 @@ flowchart LR
 - `extension/popup.js` renders detected candidates, requests quality and thumbnail data, starts and cancels jobs, polls engine state, shows completion toasts, and separates active downloads from history.
 - `extension/popup.html` and `extension/popup.css` define the views and presentation. Settings in the popup choose the worker count and network route.
 
+### Tauri desktop proof of concept
+
+- `crates/intclip-desktop/` provides a manual URL workflow with Tauri and the Windows WebView2 runtime.
+- Its Rust commands start and manage the existing `intclip-engine` process; they do not implement a second downloader. The engine owns persistence, networking, HLS work, cancellation, and output files.
+- The HTML interface invokes Tauri Rust commands for inspection, download start, cancellation, and history. The interface polls the engine through these commands. On close, the user can cancel jobs and quit or keep the app open while jobs continue.
+- Desktop mode does not detect streams from external browser pages. That remains in the Chrome extension.
+
 ### Node.js engine
 
 `server.mjs` currently combines the HTTP API, HLS adapter, job manager, proxy routing, and FFmpeg orchestration. It binds to `127.0.0.1:8787`. Job metadata is persisted as JSON under `downloads/.jobs/`; output media is saved under `downloads/`, with temporary segments in the operating system temp directory.

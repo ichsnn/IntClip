@@ -32,7 +32,7 @@ flowchart LR
 
 1. **`intclip-core`** — job model and lifecycle, configuration, repository, network routing, and source adapter traits.
 2. **`intclip-engine`** — local host exposing an API compatible with the extension and calling the core.
-3. **`intclip-desktop`** — desktop shell, recommended for a Tauri proof of concept. It calls the same core and provides the UI and notifications.
+3. **`intclip-desktop`** — Tauri desktop shell providing the UI and calling the shared engine host.
 4. **Source adapters** — format-specific parsing and download behavior, starting with HLS. New adapters should not change the generic popup or job contract.
 
 The core must be usable without the desktop shell. The extension and desktop app must not implement separate download engines.
@@ -141,8 +141,17 @@ Implementation note: the Rust host binds only to `127.0.0.1`, reports runtime/ve
 
 ### Phase 5 — Build desktop mode
 
-- Build a Tauri proof of concept using the shared frontend and the same Rust core. The desktop UI should use a command/event bridge rather than duplicating download logic in JavaScript.
-- Expose source inspection, quality options, job start/cancel, job snapshots, history, settings, and file availability through Tauri commands and events.
+#### Implementation status
+
+- The standalone Tauri application provides manual URL entry, quality inspection, download controls, history, cancellation, and output-folder reveal.
+- The HTML interface invokes Rust commands that call the existing engine host. Engine-owned persistence and HLS implementation remain shared with the extension.
+- Desktop starts the Rust host on compatibility port `8787` by default so the existing extension can connect; `INTCLIP_PORT` can override it for isolated development.
+- Job metadata is stored under `%APPDATA%\\IntClip`; output files go to `%USERPROFILE%\\Downloads\\IntClip` by default, with `INTCLIP_OUTPUT_DIR` available as an override. Existing output paths are retained and not moved.
+- The close prompt lets users cancel active work and quit or keep the app open while jobs continue. Browser-page detection remains extension-only.
+- The desktop UI is a separate manual-URL frontend; extracting shared frontend components with the extension remains outstanding. Tauri build and smoke scenarios must pass before Phase 5 is complete.
+
+- Build a native desktop proof of concept using a shared frontend and the same Rust core. The desktop UI should use Rust callbacks rather than duplicating download logic in JavaScript.
+- Expose source inspection, quality options, job start/cancel, job snapshots, history, settings, and file availability through the desktop UI bridge.
 - Manage the engine through the desktop app lifecycle. If a window closes while a download is running, keep the process active in the tray or offer a clear choice; do not silently stop the job.
 - The desktop MVP can accept URLs manually and manage downloads. Automatic detection on external browser pages requires extension/native messaging or an embedded browser/webview; do not promise detection parity until one approach is selected and verified.
 - Keep the Chrome extension as an optional client. Manual URL entry in desktop mode must not require the extension.
@@ -153,10 +162,10 @@ Implementation note: the Rust host binds only to `127.0.0.1`, reports runtime/ve
 - Store installer configuration and database in the user's application data directory and allow an output folder choice. Do not write mutable data to `Program Files`.
 - Store portable data in a `data/` directory beside the application only when that directory is writable. Otherwise show a clear message or request a data location; do not silently write to an unwritable directory.
 - Keep portable path configuration separate from installer configuration. Test paths with spaces, read-only permissions, and moving the portable folder.
-- Check WebView2 availability and show clear installation guidance. Tauri documents MSI/NSIS installers, WebView2 installation modes, and relative path configuration for portable builds: [Windows installer](https://v2.tauri.app/distribute/windows-installer/), [configuration](https://v2.tauri.app/reference/config/).
+- Verify WebView2 installation and runtime requirements during Windows packaging.
 - Distribute FFmpeg according to the Phase 0 decision. Include license notices and provide an understandable error if FFmpeg is missing.
 
-**Exit criteria:** fresh install, upgrade, uninstall, portable use without admin rights, data directories, FFmpeg, and WebView2 are verified on a clean Windows machine.
+**Exit criteria:** fresh install, upgrade, uninstall, portable use without admin rights, data directories, native UI startup, and FFmpeg are verified on a clean Windows machine.
 
 ### Phase 7 — Release and retire Node.js
 
@@ -186,7 +195,7 @@ Job history references output paths; it does not own the output files. Removing 
 | Installer deleting or moving user files | Non-destructive migration; output files are not removed by uninstall or clearing history |
 | Portable folder is not writable | Read-only tests and an explicit fallback data directory choice |
 | Local API called by another site | Loopback only, Origin/Host validation, session token or Native Messaging |
-| WebView2/FFmpeg unavailable | Detect at startup and provide clear setup guidance; bundle only after review |
+| FFmpeg unavailable | Detect at startup and provide clear setup guidance; bundle only after review |
 | Desktop detection assumed to match the extension | Document the manual-URL MVP; design browser integration as a separate phase |
 
 ## Migration completion criteria

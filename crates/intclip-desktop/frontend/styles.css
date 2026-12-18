@@ -1,0 +1,36 @@
+:root { color-scheme: dark; font-family: system-ui, sans-serif; background: #10151c; color: #edf3f8; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 1180px; margin: auto; padding: 28px; }
+header, .controls, .section-heading, .job-heading { display: flex; align-items: center; gap: 12px; }
+header { margin-bottom: 22px; }
+.logo { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 13px; background: #a8f071; color: #17220f; font-weight: 800; }
+h1, h2, p { margin: 0; }
+h1 { font-size: 22px; }
+h2 { font-size: 20px; }
+p { color: #aab7c4; font-size: 13px; }
+#engine-status { margin-left: auto; color: #b9ef94; font-size: 12px; }
+.panel, .job, dialog { background: #171e27; border: 1px solid #2a3744; border-radius: 16px; padding: 20px; }
+.panel { display: grid; gap: 10px; margin-bottom: 22px; }
+.eyebrow { font-size: 11px; font-weight: 700; letter-spacing: .08em; }
+form, #selection { display: grid; gap: 10px; }
+input, select, button { font: inherit; border: 1px solid #364657; border-radius: 8px; padding: 9px 12px; background: #202a35; color: inherit; }
+input[type=url] { width: 100%; }
+input[type=checkbox] { accent-color: #a8f071; }
+button { cursor: pointer; }
+button:hover { background: #303e4c; }
+button:disabled { opacity: .55; cursor: wait; }
+#inspect, #download, #quit { background: #a8f071; color: #17220f; font-weight: 700; margin-left: auto; }
+#quality { flex: 1; }
+#preview { max-width: 240px; max-height: 135px; border-radius: 8px; }
+[hidden] { display: none !important; }
+.section-heading { justify-content: space-between; margin-bottom: 12px; }
+#jobs { display: grid; gap: 9px; }
+.job { display: grid; gap: 7px; padding: 13px; border-radius: 12px; }
+.job-heading { justify-content: space-between; }
+.job-heading span { color: #b9ef94; }
+progress { width: 100%; accent-color: #a8f071; }
+.error { color: #ffb5a9; }
+dialog { color: inherit; max-width: 440px; }
+dialog[open] { display: grid; gap: 14px; }
+dialog::backdrop { background: #0009; }

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IntClip</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="logo">IC</div>
+      <div><h1>IntClip</h1><p>Desktop downloader</p></div>
+      <span id="engine-status" role="status">Starting engine…</span>
+    </header>
+    <section class="panel">
+      <p class="eyebrow">NEW DOWNLOAD</p>
+      <h2>Paste an HLS playlist URL</h2>
+      <p>Use a playlist you are authorized to download.</p>
+      <form id="inspect-form">
+        <input id="source" type="url" placeholder="https://example.com/master.m3u8" required>
+        <div class="controls">
+          <select id="workers" aria-label="Workers">
+            <option>4</option><option selected>8</option><option>12</option>
+            <option>16</option><option>24</option><option>32</option>
+          </select>
+          <label><input id="proxy" type="checkbox"> Use engine proxy</label>
+          <button id="inspect" type="submit">Inspect</button>
+        </div>
+      </form>
+      <div id="selection" hidden>
+        <div class="controls">
+          <select id="quality" aria-label="Quality"></select>
+          <input id="filename" value="hls-video" aria-label="File name">
+          <button id="download" type="button">Start download</button>
+        </div>
+        <img id="preview" alt="Playlist preview" hidden>
+      </div>
+      <p id="message" role="status">Enter an HLS playlist URL.</p>
+    </section>
+    <section>
+      <div class="section-heading"><h2>Downloads &amp; history</h2><button id="refresh" type="button">Refresh</button></div>
+      <div id="jobs"><p>No downloads yet.</p></div>
+    </section>
+  </main>
+  <dialog id="close-dialog">
+    <h2>Close IntClip?</h2>
+    <p>Downloads are active. Keep the app open or cancel them before quitting.</p>
+    <div class="controls">
+      <button id="stay" type="button">Stay open</button>
+      <button id="quit" type="button">Cancel downloads &amp; quit</button>
+    </div>
+  </dialog>
+</body>
+</html>

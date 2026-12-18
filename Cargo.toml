@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["crates/intclip-desktop"]
 members = [
   "crates/intclip-core",
   "crates/intclip-hls",

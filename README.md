@@ -4,6 +4,12 @@ IntClip is a Chrome Extension with a local Node.js media engine. It is designed 
 
 For the project structure, development workflow, and guidance for adding future media sources, see [the development guide](docs/DEVELOPMENT_GUIDE.md), [architecture overview](docs/ARCHITECTURE.md), and [Rust/desktop migration plan](docs/RUST_DESKTOP_MIGRATION_PLAN.md).
 
+## Rust desktop proof of concept
+
+The Phase 5 desktop shell is under `crates/intclip-desktop/` as a standalone Tauri app. On Windows it uses Microsoft Edge WebView2. It accepts an HLS playlist URL manually, inspects qualities, and manages active jobs and history through the shared Rust engine. Build the engine with `cargo build -p intclip-engine` and the desktop with `cargo build --manifest-path crates/intclip-desktop/Cargo.toml`, then launch the generated `intclip-desktop.exe`. It looks for the engine beside itself and in the repository's `target/debug/` or `target/release/`; set `INTCLIP_ENGINE_BIN` if the engine is elsewhere. Job data is stored under `%APPDATA%\IntClip`; new output files go to `%USERPROFILE%\Downloads\IntClip` by default. Set `INTCLIP_OUTPUT_DIR` to change the output folder. FFmpeg must be available on `PATH`.
+
+When closing with active downloads, choose to cancel them and quit or keep the app open until they finish. Automatic browser-page detection is not part of desktop mode; enter a playlist URL manually.
+
 ## Persistent job tracking
 The engine exposes `GET /jobs`, `GET /jobs/:id`, `POST /qualities` to list master-playlist renditions, `POST /thumbnail` to extract a preview frame from a short HLS segment, `POST /download`, `POST /jobs/:id/cancel`, `DELETE /jobs/:id` for removing terminal history entries, and `GET /jobs/:id/file`, in addition to `/health` and `/ip-check`. Completed jobs move to the popup's History page, where individual entries or all history metadata can be cleared. **Remove** opens a dialog; downloaded MP4 files are kept by default, and checking “Also delete the MP4 from downloads” removes that file too. Job metadata is saved in `downloads/.jobs/`; active jobs are marked interrupted if the engine restarts because segment work cannot safely resume. Proxy credentials are not written to job metadata. The extension stores tracked job IDs in `chrome.storage.local`, while its MV3 service worker refreshes job snapshots with an alarm. Closing the popup does not stop the download.
 
