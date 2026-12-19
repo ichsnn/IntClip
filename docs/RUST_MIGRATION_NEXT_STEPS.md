@@ -4,11 +4,9 @@ Updated: 2026-12-19
 
 ## Current checkpoint
 
-- Phase 1 contract and metadata migration are implemented. Local commit: `37abe53` (`feat(migration): establish phase 1 data contract`).
-- Phase 1 is checked complete in `RUST_DESKTOP_MIGRATION_PLAN.md` and legacy metadata migration has Node tests.
-- Phase 1 was later included in the verified push of `54e6c25` to `origin/master`; there is no outstanding Phase 1 push authorization.
-- Phase 2 implementation is complete and tracked in the commit history; the current turn adds shared cross-language parity fixtures and closes its checklist.
-- `.gitignore` excludes Rust `target/` build artifacts. `Cargo.lock` is tracked for reproducible Rust dependency resolution.
+- Phases 0–6 are complete and committed.
+- Phase 7 progress: local API security hardening (CSPRNG session token + scoped extension CORS + Fetch Metadata checks) and legacy Node.js retirement (`server.mjs`, `package.json`, `package-lock.json`, `test/`, `node_modules/` removed; `fixtures/hls/` retained for Rust tests) are complete.
+- Remaining for Phase 7: set up CI/release workflow (`.github/workflows/`) for Rust tests, Windows portable ZIP / NSIS installer builds, checksums, and release notes.
 
 ## Phase 2 work already present
 

@@ -176,6 +176,12 @@ Implementation note: the Rust host binds only to `127.0.0.1`, reports runtime/ve
 
 ### Phase 7 — Release and retire Node.js
 
+#### Implementation status
+
+- Local API security hardening is implemented: wildcard CORS removed, OS CSPRNG per-session `X-IntClip-Token` exchanged via `engine-handshake.json`, strict extension `Origin` / `Referer` / `Sec-Fetch-Site` validation, and optional `INTCLIP_REQUIRE_TOKEN=1` / `INTCLIP_ALLOWED_EXTENSION_IDS`.
+- Legacy Node.js runtime files (`server.mjs`, `hls-playlist.mjs`, `job-metadata.mjs`, `package.json`, `package-lock.json`, `test/`, `node_modules/`) have been retired; shared `fixtures/hls/` is retained for Rust tests.
+- Remaining before checking Phase 7 complete: CI workflow for tests, release builds, portable ZIP/NSIS artifacts, checksums, and release notes.
+
 - Release the Rust engine as opt-in or beta first, then make it the default after data and behavior are stable.
 - Keep Node.js available for a defined rollback period. Announce the end of the Node runtime only after the telemetry/bug report and test matrix are sufficient.
 - Remove Node dependencies and scripts only after data migration, extension API compatibility, desktop, and rollback no longer need the old runtime.
