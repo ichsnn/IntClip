@@ -2,17 +2,41 @@
 
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, State, WindowEvent};
 
 struct EngineProcess {
     base_url: String,
     child: Child,
+    parent_pipe: Option<ChildStdin>,
+}
+
+impl EngineProcess {
+    fn shutdown(&mut self) {
+        // Closing stdin notifies the engine's parent watchdog to cancel active
+        // jobs (including yt-dlp subprocesses) and exit immediately.
+        drop(self.parent_pipe.take());
+        for _ in 0..10 {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for EngineProcess {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 #[derive(Default, Clone)]
@@ -28,6 +52,7 @@ fn main() {
             play_job,
             delete_job,
             show_in_folder,
+            install_ytdlp,
             quit_app
         ])
         .on_window_event(|window, event| {
@@ -267,7 +292,8 @@ fn valid_id(id: &str) -> bool {
 
 fn allowed_route(method: &str, path: &str) -> bool {
     match (method, path) {
-        ("GET", "/jobs" | "/health") | ("POST", "/qualities" | "/thumbnail" | "/download") => true,
+        ("GET", "/jobs" | "/health" | "/ip-check?proxy=0" | "/ip-check?proxy=1")
+        | ("POST", "/qualities" | "/thumbnail" | "/download") => true,
         ("POST", path) => path
             .strip_prefix("/jobs/")
             .and_then(|id| id.strip_suffix("/cancel"))
@@ -322,11 +348,152 @@ fn request(method: &str, url: &str, body: Option<Value>) -> Result<Value, String
     Ok(value)
 }
 
-fn start_engine() -> Result<EngineProcess, String> {
-    let data_dir = std::env::var_os("APPDATA")
+#[tauri::command]
+async fn install_ytdlp(app: tauri::AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = app_data_dir();
+        fs::create_dir_all(&data_dir).map_err(|e| format!("Could not create app folder: {e}"))?;
+
+        let (asset_name, download_url) = if cfg!(windows) {
+            (
+                "yt-dlp.exe",
+                "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+            )
+        } else {
+            (
+                "yt-dlp",
+                "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp",
+            )
+        };
+        let target = data_dir.join(asset_name);
+        let tmp = data_dir.join(format!("{asset_name}.{}.tmp", std::process::id()));
+
+        let client = Client::builder()
+            .timeout(Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))?;
+
+        let mut response = client
+            .get(download_url)
+            .header("User-Agent", "IntClip-Desktop")
+            .send()
+            .map_err(|e| format!("Failed to download yt-dlp: {e}"))?;
+
+        if !response.status().is_success() {
+            return Err(format!(
+                "Failed to download yt-dlp (HTTP {}).",
+                response.status().as_u16()
+            ));
+        }
+
+        let total = response.content_length().unwrap_or(0);
+        let mut file = File::create(&tmp).map_err(|e| format!("Failed creating temp file: {e}"))?;
+
+        let started = Instant::now();
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+        let mut downloaded: u64 = 0;
+        let mut buf = [0u8; 32 * 1024];
+
+        let emit_progress = |app: &tauri::AppHandle, downloaded: u64, total: u64, started: Instant| {
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+            let speed = (downloaded as f64 / elapsed) as u64;
+            let percent = if total > 0 {
+                ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let eta_seconds = if total > downloaded && speed > 0 {
+                Some(((total - downloaded) as f64 / speed as f64).ceil() as u64)
+            } else {
+                None
+            };
+            let _ = app.emit(
+                "intclip-ytdlp-progress",
+                json!({
+                    "downloaded": downloaded,
+                    "total": total,
+                    "percent": percent,
+                    "speed": speed,
+                    "etaSeconds": eta_seconds
+                }),
+            );
+        };
+
+        loop {
+            let n = response.read(&mut buf).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("Failed reading yt-dlp download: {e}")
+            })?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("Failed saving yt-dlp: {e}")
+            })?;
+            downloaded += n as u64;
+            if last_emit.elapsed() >= Duration::from_millis(120) {
+                last_emit = Instant::now();
+                emit_progress(&app, downloaded, total, started);
+            }
+        }
+        file.flush().map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("Failed flushing yt-dlp file: {e}")
+        })?;
+        drop(file);
+
+        emit_progress(&app, downloaded, total.max(downloaded), started);
+
+        if downloaded < 100_000 {
+            let _ = fs::remove_file(&tmp);
+            return Err("Downloaded yt-dlp file was unexpectedly small.".into());
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&tmp).map_err(|e| e.to_string())?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&tmp, perms).map_err(|e| e.to_string())?;
+        }
+
+        if let Err(first) = fs::rename(&tmp, &target) {
+            if target.exists() {
+                fs::remove_file(&target).map_err(|e| {
+                    let _ = fs::remove_file(&tmp);
+                    format!("Could not replace existing yt-dlp (is a download running?): {e}")
+                })?;
+                fs::rename(&tmp, &target).map_err(|e| {
+                    let _ = fs::remove_file(&tmp);
+                    format!("Could not finalize yt-dlp install: {e}")
+                })?;
+            } else {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("Could not finalize yt-dlp install: {first}"));
+            }
+        }
+
+        Ok(json!({
+            "installed": true,
+            "path": target.to_string_lossy(),
+            "sizeBytes": downloaded
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn app_data_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
-        .join("IntClip");
+        .join("IntClip")
+}
+
+fn start_engine() -> Result<EngineProcess, String> {
+    let data_dir = app_data_dir();
     let output_dir = std::env::var_os("INTCLIP_OUTPUT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -372,7 +539,8 @@ fn start_engine() -> Result<EngineProcess, String> {
         .env("INTCLIP_DATA_DIR", &data_dir)
         .env("INTCLIP_OUTPUT_DIR", &output_dir)
         .env("INTCLIP_HANDSHAKE_FILE", &handshake)
-        .stdin(Stdio::null())
+        .env("INTCLIP_WATCH_PARENT_STDIN", "1")
+        .stdin(Stdio::piped())
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
         .stderr(log);
     #[cfg(windows)]
@@ -383,6 +551,7 @@ fn start_engine() -> Result<EngineProcess, String> {
     let mut child = command
         .spawn()
         .map_err(|e| format!("Could not start {}: {e}", binary.display()))?;
+    let parent_pipe = child.stdin.take();
     for _ in 0..100 {
         if let Ok(bytes) = fs::read(&handshake) {
             if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
@@ -394,6 +563,7 @@ fn start_engine() -> Result<EngineProcess, String> {
                             value["port"].as_u64().unwrap_or(8787)
                         ),
                         child,
+                        parent_pipe,
                     });
                 }
             }
@@ -406,6 +576,7 @@ fn start_engine() -> Result<EngineProcess, String> {
         }
         thread::sleep(Duration::from_millis(100));
     }
+    drop(parent_pipe);
     let _ = child.kill();
     let _ = child.wait();
     Err("Timed out waiting for the engine handshake.".into())
@@ -414,8 +585,7 @@ fn start_engine() -> Result<EngineProcess, String> {
 fn stop_engine(state: &DesktopState) {
     if let Ok(mut engine) = state.0.lock() {
         if let Some(mut process) = engine.take() {
-            let _ = process.child.kill();
-            let _ = process.child.wait();
+            process.shutdown();
         }
     }
 }
