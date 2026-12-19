@@ -31,8 +31,13 @@ jobs:
             . -> target
             crates/intclip-desktop -> crates/intclip-desktop/target
 
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
       - name: Install Tauri CLI
-        uses: taiki-e/install-action@cargo-tauri
+        run: cargo binstall tauri-cli --version "^2" --no-confirm
 
       - name: Install FFmpeg
         shell: pwsh
