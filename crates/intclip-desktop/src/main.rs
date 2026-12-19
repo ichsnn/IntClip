@@ -3,9 +3,10 @@
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -464,27 +465,6 @@ async fn install_ytdlp(app: tauri::AppHandle) -> Result<Value, String> {
             .build()
             .map_err(|e| format!("HTTP client error: {e}"))?;
 
-        let mut response = client
-            .get(download_url)
-            .header("User-Agent", "IntClip-Desktop")
-            .send()
-            .map_err(|e| format!("Failed to download yt-dlp: {e}"))?;
-
-        if !response.status().is_success() {
-            return Err(format!(
-                "Failed to download yt-dlp (HTTP {}).",
-                response.status().as_u16()
-            ));
-        }
-
-        let total = response.content_length().unwrap_or(0);
-        let mut file = File::create(&tmp).map_err(|e| format!("Failed creating temp file: {e}"))?;
-
-        let started = Instant::now();
-        let mut last_emit = Instant::now() - Duration::from_secs(1);
-        let mut downloaded: u64 = 0;
-        let mut buf = [0u8; 32 * 1024];
-
         let emit_progress = |app: &tauri::AppHandle, downloaded: u64, total: u64, started: Instant| {
             let elapsed = started.elapsed().as_secs_f64().max(0.05);
             let speed = (downloaded as f64 / elapsed) as u64;
@@ -510,31 +490,201 @@ async fn install_ytdlp(app: tauri::AppHandle) -> Result<Value, String> {
             );
         };
 
-        loop {
-            let n = response.read(&mut buf).map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                format!("Failed reading yt-dlp download: {e}")
-            })?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n]).map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                format!("Failed saving yt-dlp: {e}")
-            })?;
-            downloaded += n as u64;
-            if last_emit.elapsed() >= Duration::from_millis(120) {
-                last_emit = Instant::now();
-                emit_progress(&app, downloaded, total, started);
-            }
-        }
-        file.flush().map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("Failed flushing yt-dlp file: {e}")
-        })?;
-        drop(file);
+        let head = client
+            .head(download_url)
+            .header("User-Agent", "IntClip-Desktop")
+            .send()
+            .ok()
+            .filter(|r| r.status().is_success());
+        let head_total = head
+            .as_ref()
+            .and_then(|r| r.content_length())
+            .unwrap_or(0);
+        let supports_range = head.as_ref().is_some_and(|r| {
+            r.headers()
+                .get("accept-ranges")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("bytes"))
+        });
 
-        emit_progress(&app, downloaded, total.max(downloaded), started);
+        let mut downloaded: u64 = 0;
+
+        if supports_range && head_total >= 2_000_000 {
+            let final_url = head.as_ref().unwrap().url().clone();
+            let workers: u64 = 4;
+            let chunk_size = head_total.div_ceil(workers);
+            let part_paths: Vec<PathBuf> = (0..workers)
+                .map(|i| data_dir.join(format!("{asset_name}.{}.part{i}", std::process::id())))
+                .collect();
+            let cleanup_parts = || {
+                for p in &part_paths {
+                    let _ = fs::remove_file(p);
+                }
+            };
+
+            let shared_downloaded = Arc::new(AtomicU64::new(0));
+            let failed = Arc::new(AtomicBool::new(false));
+            let started = Instant::now();
+            let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+
+            let results: Vec<Result<(), String>> = thread::scope(|s| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|i| {
+                        let start = i * chunk_size;
+                        let end = ((i + 1) * chunk_size - 1).min(head_total - 1);
+                        let part_path = &part_paths[i as usize];
+                        let client = &client;
+                        let final_url = &final_url;
+                        let shared_downloaded = Arc::clone(&shared_downloaded);
+                        let failed = Arc::clone(&failed);
+                        let last_emit = Arc::clone(&last_emit);
+                        let app = &app;
+                        s.spawn(move || -> Result<(), String> {
+                            if start > end {
+                                return Ok(());
+                            }
+                            let mut resp = client
+                                .get(final_url.clone())
+                                .header("User-Agent", "IntClip-Desktop")
+                                .header("Range", format!("bytes={start}-{end}"))
+                                .send()
+                                .map_err(|e| format!("Failed to download yt-dlp: {e}"))?;
+                            if resp.status().as_u16() != 206 && !resp.status().is_success() {
+                                return Err(format!(
+                                    "Failed to download yt-dlp (HTTP {}).",
+                                    resp.status().as_u16()
+                                ));
+                            }
+                            let file = File::create(part_path)
+                                .map_err(|e| format!("Failed creating temp part: {e}"))?;
+                            let mut writer = BufWriter::with_capacity(256 * 1024, file);
+                            let mut buf = [0u8; 128 * 1024];
+                            loop {
+                                if failed.load(Ordering::Relaxed) {
+                                    return Err("Download aborted.".into());
+                                }
+                                let n = resp
+                                    .read(&mut buf)
+                                    .map_err(|e| format!("Failed reading yt-dlp download: {e}"))?;
+                                if n == 0 {
+                                    break;
+                                }
+                                writer
+                                    .write_all(&buf[..n])
+                                    .map_err(|e| format!("Failed saving yt-dlp: {e}"))?;
+                                let total_now =
+                                    shared_downloaded.fetch_add(n as u64, Ordering::Relaxed)
+                                        + n as u64;
+                                if let Ok(mut guard) = last_emit.try_lock() {
+                                    if guard.elapsed() >= Duration::from_millis(120) {
+                                        *guard = Instant::now();
+                                        emit_progress(app, total_now, head_total, started);
+                                    }
+                                }
+                            }
+                            writer
+                                .flush()
+                                .map_err(|e| format!("Failed flushing yt-dlp part: {e}"))?;
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| match h.join() {
+                        Ok(res) => {
+                            if res.is_err() {
+                                failed.store(true, Ordering::Relaxed);
+                            }
+                            res
+                        }
+                        Err(_) => {
+                            failed.store(true, Ordering::Relaxed);
+                            Err("Download worker panicked.".into())
+                        }
+                    })
+                    .collect()
+            });
+
+            if let Some(err) = results.into_iter().find_map(Result::err) {
+                cleanup_parts();
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+
+            let out_file = File::create(&tmp).map_err(|e| {
+                cleanup_parts();
+                format!("Failed creating temp file: {e}")
+            })?;
+            let mut out_writer = BufWriter::with_capacity(512 * 1024, out_file);
+            for part in &part_paths {
+                let mut f = File::open(part).map_err(|e| {
+                    cleanup_parts();
+                    let _ = fs::remove_file(&tmp);
+                    format!("Failed reading yt-dlp part: {e}")
+                })?;
+                if let Err(e) = std::io::copy(&mut f, &mut out_writer) {
+                    cleanup_parts();
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("Failed assembling yt-dlp: {e}"));
+                }
+            }
+            out_writer.flush().map_err(|e| {
+                cleanup_parts();
+                let _ = fs::remove_file(&tmp);
+                format!("Failed flushing yt-dlp file: {e}")
+            })?;
+            cleanup_parts();
+            downloaded = shared_downloaded.load(Ordering::Relaxed);
+            emit_progress(&app, downloaded, head_total.max(downloaded), started);
+        } else {
+            let mut response = client
+                .get(download_url)
+                .header("User-Agent", "IntClip-Desktop")
+                .send()
+                .map_err(|e| format!("Failed to download yt-dlp: {e}"))?;
+
+            if !response.status().is_success() {
+                return Err(format!(
+                    "Failed to download yt-dlp (HTTP {}).",
+                    response.status().as_u16()
+                ));
+            }
+
+            let total = response.content_length().unwrap_or(0);
+            let file = File::create(&tmp).map_err(|e| format!("Failed creating temp file: {e}"))?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, file);
+
+            let started = Instant::now();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut buf = [0u8; 128 * 1024];
+
+            loop {
+                let n = response.read(&mut buf).map_err(|e| {
+                    let _ = fs::remove_file(&tmp);
+                    format!("Failed reading yt-dlp download: {e}")
+                })?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n]).map_err(|e| {
+                    let _ = fs::remove_file(&tmp);
+                    format!("Failed saving yt-dlp: {e}")
+                })?;
+                downloaded += n as u64;
+                if last_emit.elapsed() >= Duration::from_millis(120) {
+                    last_emit = Instant::now();
+                    emit_progress(&app, downloaded, total, started);
+                }
+            }
+            writer.flush().map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("Failed flushing yt-dlp file: {e}")
+            })?;
+            drop(writer);
+
+            emit_progress(&app, downloaded, total.max(downloaded), started);
+        }
 
         if downloaded < 100_000 {
             let _ = fs::remove_file(&tmp);
@@ -575,16 +725,22 @@ async fn install_ytdlp(app: tauri::AppHandle) -> Result<Value, String> {
     .map_err(|e| e.to_string())?
 }
 
-fn app_data_dir() -> PathBuf {
+struct StoragePaths {
+    data_dir: PathBuf,
+    output_dir: PathBuf,
+    mode: &'static str,
+    warning: Option<String>,
+}
+
+fn installed_data_dir() -> PathBuf {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
         .join("IntClip")
 }
 
-fn start_engine() -> Result<EngineProcess, String> {
-    let data_dir = app_data_dir();
-    let output_dir = std::env::var_os("INTCLIP_OUTPUT_DIR")
+fn installed_output_dir() -> PathBuf {
+    std::env::var_os("INTCLIP_OUTPUT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             std::env::var_os("USERPROFILE")
@@ -592,7 +748,74 @@ fn start_engine() -> Result<EngineProcess, String> {
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
                 .join("Downloads")
                 .join("IntClip")
+        })
+}
+
+fn dir_is_writable(dir: &PathBuf) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let probe = dir.join(format!(".write-probe-{}", std::process::id()));
+    fs::write(&probe, b"ok").map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+fn resolve_storage_paths() -> StoragePaths {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    let portable_requested = std::env::var("INTCLIP_PORTABLE").is_ok_and(|v| v == "1")
+        || exe_dir.as_ref().is_some_and(|dir| {
+            dir.join("portable.flag").is_file() || dir.join("data").is_dir()
         });
+
+    if portable_requested {
+        if let Some(dir) = exe_dir.as_ref() {
+            let portable_data = dir.join("data");
+            match dir_is_writable(&portable_data) {
+                Ok(()) => {
+                    let output_dir = std::env::var_os("INTCLIP_OUTPUT_DIR")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| dir.join("downloads"));
+                    return StoragePaths {
+                        data_dir: portable_data,
+                        output_dir,
+                        mode: "portable",
+                        warning: None,
+                    };
+                }
+                Err(err) => {
+                    let fallback_data = installed_data_dir();
+                    return StoragePaths {
+                        warning: Some(format!(
+                            "Portable data folder ({}) is not writable ({err}); using {} instead.",
+                            portable_data.display(),
+                            fallback_data.display()
+                        )),
+                        data_dir: fallback_data,
+                        output_dir: installed_output_dir(),
+                        mode: "portable-fallback",
+                    };
+                }
+            }
+        }
+    }
+
+    StoragePaths {
+        data_dir: installed_data_dir(),
+        output_dir: installed_output_dir(),
+        mode: "installed",
+        warning: None,
+    }
+}
+
+fn app_data_dir() -> PathBuf {
+    resolve_storage_paths().data_dir
+}
+
+fn start_engine() -> Result<EngineProcess, String> {
+    let storage = resolve_storage_paths();
+    let data_dir = storage.data_dir;
+    let output_dir = storage.output_dir;
     fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&output_dir).map_err(|e| e.to_string())?;
     let handshake = data_dir.join("engine-handshake.json");
@@ -628,11 +851,15 @@ fn start_engine() -> Result<EngineProcess, String> {
         )
         .env("INTCLIP_DATA_DIR", &data_dir)
         .env("INTCLIP_OUTPUT_DIR", &output_dir)
+        .env("INTCLIP_STORAGE_MODE", storage.mode)
         .env("INTCLIP_HANDSHAKE_FILE", &handshake)
         .env("INTCLIP_WATCH_PARENT_STDIN", "1")
         .stdin(Stdio::piped())
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
         .stderr(log);
+    if let Some(warning) = storage.warning.as_deref() {
+        command.env("INTCLIP_PORTABLE_WARNING", warning);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
