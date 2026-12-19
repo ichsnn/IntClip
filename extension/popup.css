@@ -76,7 +76,7 @@ h1{font-size:15.5px;margin:0;letter-spacing:-.2px}
 .thumbnail img{width:100%;height:100%;object-fit:cover;display:block}
 .thumbnail.no-thumbnail::after{content:"▶";font-size:20px;color:var(--text-faint)}
 .card-detail{display:flex;flex:1;min-width:0;flex-direction:column;gap:3px;justify-content:center}
-.video-title{font-size:12px;font-weight:650;overflow-wrap:anywhere;word-break:break-word;min-width:0}
+.video-title{font-size:12px;font-weight:650;line-height:1.35;overflow-wrap:anywhere;word-break:break-word;min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .stream-meta{font-size:10px;color:var(--text-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .stream-url{display:none}
 

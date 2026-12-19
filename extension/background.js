@@ -104,12 +104,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         streams = stored[key] || [];
         streamsByTab.set(message.tabId, streams);
       }
+      const tab = await chrome.tabs.get(message.tabId).catch(() => null)
+        || (await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []))[0]
+        || null;
+      let pageInfo = {};
+      if (tab?.url && /^https?:\/\//i.test(tab.url)) {
+        try { pageInfo = (await chrome.tabs.sendMessage(message.tabId, { type: "GET_VIDEO_INFO" })) || {}; } catch { /* Restricted tabs have no content script. */ }
+      }
       if (streams.length) {
         try {
-          const tab = await chrome.tabs.get(message.tabId);
-          let pageInfo = {};
-          try { pageInfo = await chrome.tabs.sendMessage(message.tabId, { type: "GET_VIDEO_INFO" }); } catch { /* Restricted tabs have no content script. */ }
-          for (const item of streams) item.title ||= pageInfo.title || tab.title || "HLS video";
+          for (const item of streams) item.title ||= pageInfo.title || tab?.title || "HLS video";
           if (message.forceThumbnail || (!streams[0].thumbnail && streams[0].thumbnailKind !== "unavailable")) {
             const posterUrl = pageInfo.poster && /^(https?:|data:image\/)/i.test(pageInfo.poster) ? pageInfo.poster : null;
             const thumbnail = pageInfo.videoFrame || posterUrl;
@@ -121,12 +125,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
         } catch { /* Some pages do not expose video metadata; cards may use the engine sample or a placeholder. */ }
       }
+      let resultStreams = streams;
+      if (!resultStreams.length && tab?.url && /^https?:\/\//i.test(tab.url)) {
+        const isVideoPage = Boolean(pageInfo.hasVideo || pageInfo.videoFrame || pageInfo.poster || isTabPlaying(message.tabId))
+          || /^https?:\/\/([^/]+\.)?(youtube\.com\/(watch|shorts|live)|youtu\.be\/|vimeo\.com\/\d+|twitch\.tv\/|dailymotion\.com\/video\/|tiktok\.com\/|bilibili\.com\/video\/)/i.test(tab.url);
+        if (isVideoPage) {
+          const posterUrl = pageInfo.poster && /^(https?:|data:image\/)/i.test(pageInfo.poster) ? pageInfo.poster : null;
+          resultStreams = [{
+            url: tab.url,
+            source: "Page video",
+            sourceType: "web",
+            title: pageInfo.title || tab.title || "Web video",
+            thumbnail: pageInfo.videoFrame || posterUrl || null,
+            thumbnailKind: pageInfo.videoFrame ? "frame" : posterUrl ? "poster" : "unavailable",
+            foundAt: Date.now()
+          }];
+        }
+      }
       const capturedHeaders = message.useBrowserSession === true
         ? Object.fromEntries(sessionHeadersByTab.get(message.tabId) || [])
         : {};
       sendResponse({
         playing: isTabPlaying(message.tabId),
-        streams: streams.map(item => ({ ...item, browserHeadersByOrigin: capturedHeaders }))
+        streams: resultStreams.map(item => ({ ...item, browserHeadersByOrigin: capturedHeaders }))
       });
     })();
     return true;

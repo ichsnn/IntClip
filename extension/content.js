@@ -11,6 +11,8 @@
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type !== "GET_VIDEO_INFO") return;
     const video = [...document.querySelectorAll("video")].find(v => v.currentSrc || v.src) || document.querySelector("video");
+    // Let the top frame or a frame that actually hosts a <video> answer first.
+    if (window !== window.top && !video) return;
     const title = video?.getAttribute("title") || video?.getAttribute("aria-label") || document.querySelector('meta[property="og:title"]')?.content || document.title;
     const rawPoster = video?.poster || document.querySelector('meta[property="og:image"]')?.content || null;
     let poster = null;
@@ -25,7 +27,7 @@
         videoFrame = canvas.toDataURL("image/jpeg", 0.72);
       } catch { /* Cross-origin media may prevent canvas capture; use the playlist sample instead. */ }
     }
-    sendResponse({ title, poster, videoFrame });
+    sendResponse({ hasVideo: Boolean(video), title, poster, videoFrame });
   });
 
   function attach(video) {

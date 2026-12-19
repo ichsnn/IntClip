@@ -108,7 +108,7 @@ function refreshStreams(manual = false) {
           qualityCache.set(item.url, qualityState);
           loadQualityOptions(item);
         }
-        if (streamIndex < 3 && !thumbnailCache.has(item.url) && !thumbnailRequests.has(item.url)) loadPlaylistThumbnail(item);
+        if (streamIndex < 3 && item.sourceType !== "web" && !thumbnailCache.has(item.url) && !thumbnailRequests.has(item.url)) loadPlaylistThumbnail(item);
         const select = document.createElement("select"); select.className = "quality-select";
         const choices = qualityState.loading ? [{ id: "", label: "Loading qualities…" }]
           : qualityState.qualities.length ? qualityState.qualities : [{ id: "", label: "Auto · engine default" }];
@@ -158,7 +158,11 @@ function loadQualityOptions(item) {
     if (!response.ok) throw new Error(data.error || "Could not read playlist qualities.");
     const state = qualityCache.get(url);
     if (!state) return;
-    state.loading = false; state.qualities = data.qualities || []; state.selectedId = data.selectedId;
+    state.loading = false;
+    state.qualities = data.qualities || [];
+    state.selectedId = data.selectedId;
+    if (data.sourceType) state.sourceType = data.sourceType;
+    if (data.thumbnail && !thumbnailCache.has(url)) thumbnailCache.set(url, data.thumbnail);
   })().catch(error => {
     const state = qualityCache.get(url);
     if (state) { state.loading = false; state.error = error.message; state.qualities = [{ id: "", label: "Auto · engine default" }]; }
@@ -248,6 +252,7 @@ async function startDownload(item, button) {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         url: item.url,
+        sourceType: qualityCache.get(item.url)?.sourceType || item.sourceType,
         concurrency: Number(settings.workerCount) || 8,
         outputName: item.title || "HLS video",
         qualityId: qualityCache.get(item.url)?.selected ?? qualityCache.get(item.url)?.selectedId,
@@ -341,7 +346,7 @@ function showToast(jobs) {
 function makeJobCard(job, history = false) {
   const row = document.createElement("article"); row.className = "job-card";
   const detail = document.createElement("div"); detail.className = "job-top";
-  const name = document.createElement("strong"); name.className = "video-title"; name.textContent = job.fileName || "HLS video";
+  const name = document.createElement("strong"); name.className = "video-title"; name.textContent = job.fileName || "HLS video"; name.title = name.textContent;
   const phase = document.createElement("span"); phase.className = "job-phase";
   phase.textContent = history ? "completed" : job.status.replaceAll("_", " ");
   detail.append(name, phase);
