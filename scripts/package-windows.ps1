@@ -66,6 +66,14 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::CreateFromDirectory($PortableStage, $PortableZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
 Write-Host "    Created $PortableZip"
 
+$ExtensionDir = Join-Path $RepoRoot "extension"
+$ExtensionZip = Join-Path $DistDir "IntClip-extension.zip"
+if (Test-Path $ExtensionZip) { Remove-Item -Force $ExtensionZip }
+if (Test-Path $ExtensionDir) {
+  [System.IO.Compression.ZipFile]::CreateFromDirectory($ExtensionDir, $ExtensionZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+  Write-Host "    Created $ExtensionZip"
+}
+
 if (-not $SkipInstaller) {
   $hasTauriCli = $false
   try {
@@ -84,7 +92,34 @@ if (-not $SkipInstaller) {
     } finally {
       Pop-Location
     }
+    $NsisDir = Join-Path $DesktopCrate "target\release\bundle\nsis"
+    if (Test-Path $NsisDir) {
+      Get-ChildItem -Path $NsisDir -Filter "*.exe" -File | ForEach-Object {
+        Copy-Item $_.FullName (Join-Path $DistDir $_.Name) -Force
+        Write-Host "    Copied installer $($_.Name)"
+      }
+    }
   } else {
     Write-Host "==> Skipping NSIS installer (cargo-tauri not installed; run: cargo install tauri-cli --version ^2)"
   }
 }
+
+$ChecksumsPath = Join-Path $DistDir "SHA256SUMS.txt"
+$Artifacts = Get-ChildItem -Path $DistDir -File | Where-Object { $_.Extension -in ".zip", ".exe" } | Sort-Object Name
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+try {
+  $Lines = foreach ($item in $Artifacts) {
+    $stream = [System.IO.File]::OpenRead($item.FullName)
+    try {
+      $hashBytes = $sha256.ComputeHash($stream)
+    } finally {
+      $stream.Dispose()
+    }
+    $hash = ([System.BitConverter]::ToString($hashBytes) -replace "-", "").ToLowerInvariant()
+    "$hash  $($item.Name)"
+  }
+} finally {
+  $sha256.Dispose()
+}
+Set-Content -Path $ChecksumsPath -Value $Lines -Encoding UTF8
+Write-Host "    Created $ChecksumsPath"

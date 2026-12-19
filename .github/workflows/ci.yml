@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-windows:
+    name: Test & build (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            crates/intclip-desktop -> crates/intclip-desktop/target
+
+      - name: Install FFmpeg
+        shell: pwsh
+        run: |
+          choco install ffmpeg -y --no-progress
+          "$env:ChocolateyInstall\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Check JavaScript syntax
+        shell: pwsh
+        run: |
+          node --check extension/background.js
+          node --check extension/content.js
+          node --check extension/popup.js
+          node --check crates/intclip-desktop/frontend/app.js
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Check Tauri desktop crate
+        run: cargo check --manifest-path crates/intclip-desktop/Cargo.toml
+
+      - name: Build Windows portable package
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -SkipTests -SkipInstaller
+
+      - name: Upload CI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: intclip-windows-ci
+          path: |
+            dist/IntClip-portable-windows-x64.zip
+            dist/IntClip-extension.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
