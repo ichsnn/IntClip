@@ -6,7 +6,7 @@
 </head>
 <body><main>
   <header>
-    <div class="logo">IC</div>
+    <div class="logo" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M5.5 3.6c0-.8.87-1.3 1.56-.88l7.06 4.4c.65.4.65 1.36 0 1.76l-7.06 4.4c-.69.43-1.56-.07-1.56-.88V3.6z" fill="currentColor" transform="translate(-1.5 0)"/></svg></div>
     <div class="brand"><h1>IntClip</h1><p id="subtitle">Detected streams on this tab</p></div>
     <button id="refreshStreams" class="icon-button" title="Refresh streams" aria-label="Refresh"><span id="refreshIcon" aria-hidden="true">↻</span></button>
   </header>
@@ -20,8 +20,8 @@
   </section>
 
   <section id="historyView" class="hidden">
-    <div class="history-heading">
-      <button id="historyBack" class="back-button">‹</button>
+    <div class="view-head">
+      <button id="historyBack" class="back-button" aria-label="Back">‹</button>
       <div><strong>Download history</strong><span id="historyCount">0 completed</span></div>
       <button id="clearHistory" class="remove-button">Clear history</button>
     </div>
@@ -29,15 +29,17 @@
   </section>
 
   <section id="settingsView" class="hidden">
-    <div class="settings-title"><button id="backHome" class="back-button">‹</button><div><strong>Download settings</strong><span>Choose how downloads connect</span></div></div>
-    <label for="workers">Parallel workers</label>
-    <select id="workers"><option>4</option><option selected>8</option><option>12</option><option>16</option><option>24</option><option>32</option></select>
-    <label for="route">Network connection</label>
-    <select id="route"><option value="direct">Direct connection</option><option value="proxy">Use engine proxy (fail closed)</option></select>
-    <label class="session-option"><input id="useBrowserSession" type="checkbox"> Use browser session for protected streams</label>
-    <p class="settings-note">When enabled, IntClip temporarily captures media request headers from the playing video frame and forwards them only to matching origins. Values stay in memory and are not saved or logged. Turn it on before playback or restart playback to capture them.</p>
-    <div class="ipbox"><div><span class="muted">Engine egress IP</span><strong id="ip">Not checked</strong></div><button id="checkIp" class="small">Check IP</button></div>
-    <p class="settings-note">Proxy credentials stay in the Node.js engine environment. Proxy mode requires HLS_PROXY_URL to be configured.</p>
+    <div class="view-head"><button id="backHome" class="back-button" aria-label="Back">‹</button><div><strong>Download settings</strong><span>Choose how downloads connect</span></div></div>
+    <div class="settings-card">
+      <label for="workers">Parallel workers</label>
+      <select id="workers"><option>4</option><option selected>8</option><option>12</option><option>16</option><option>24</option><option>32</option></select>
+      <label for="route">Network connection</label>
+      <select id="route"><option value="direct">Direct connection</option><option value="proxy">Use engine proxy (fail closed)</option></select>
+      <label class="session-option"><input id="useBrowserSession" type="checkbox"> Use browser session for protected streams</label>
+      <p class="settings-note">When enabled, IntClip temporarily captures media request headers from the playing video frame and forwards them only to matching origins. Values stay in memory and are not saved or logged. Turn it on before playback or restart playback to capture them.</p>
+      <div class="ipbox"><div><span class="muted">Engine egress IP</span><strong id="ip">Not checked</strong></div><button id="checkIp" class="small">Check IP</button></div>
+      <p class="settings-note">Proxy credentials stay in the Node.js engine environment. Proxy mode requires HLS_PROXY_URL to be configured.</p>
+    </div>
   </section>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"><span id="toastText"></span><button id="toastHistory">History</button></div>

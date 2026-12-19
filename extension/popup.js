@@ -6,6 +6,7 @@ let toastTimer = null;
 let streamRefreshPromise = null;
 const DEFAULTS = { workerCount: 8, networkRoute: "proxy", useBrowserSession: false };
 const FALLBACK_KEY = "hlsDownloaderState";
+const DL_ICON = `<svg class="btn-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m6 11 6 6 6-6"/><path d="M4 21h16"/></svg>`;
 const qualityCache = new Map();
 const qualityRequests = new Map();
 const thumbnailCache = new Map();
@@ -120,7 +121,7 @@ function refreshStreams(manual = false) {
         select.addEventListener("change", () => { qualityState.selected = select.value; });
         detail.append(title, meta, select, url);
         const action = document.createElement("button"); action.className = "download-button";
-        action.textContent = launching.has(item.url) ? "Starting…" : "↓ Download";
+        action.innerHTML = launching.has(item.url) ? "Starting…" : `${DL_ICON}<span>Download</span>`;
         action.disabled = launching.has(item.url);
         action.addEventListener("click", () => startDownload(item, action));
         row.append(thumbnail, detail, action); list.append(row);
@@ -269,7 +270,7 @@ async function startDownload(item, button) {
     $("footerStatus").textContent = error.message;
   } finally {
     launching.delete(item.url);
-    button.disabled = false; button.textContent = "↓ Download";
+    button.disabled = false; button.innerHTML = `${DL_ICON}<span>Download</span>`;
   }
 }
 
@@ -358,7 +359,7 @@ function makeJobCard(job, history = false) {
   if (job.error) { const error = document.createElement("p"); error.className = "job-error"; error.textContent = job.error; row.append(error); }
   const actions = document.createElement("div"); actions.className = "job-actions";
   if (job.status === "completed" && job.fileAvailable) {
-    const save = document.createElement("button"); save.className = "download-button"; save.textContent = "Save MP4";
+    const save = document.createElement("button"); save.className = "download-button"; save.innerHTML = `${DL_ICON}<span>Save MP4</span>`;
     save.addEventListener("click", () => chrome.downloads.download({ url: `${API}/jobs/${job.id}/file`, filename: job.fileName, saveAs: true })); actions.append(save);
   } else if (["queued", "downloading_playlist", "downloading_segments", "merging", "remuxing", "running"].includes(job.status)) {
     const cancel = document.createElement("button"); cancel.className = "cancel-button"; cancel.textContent = "Cancel";
