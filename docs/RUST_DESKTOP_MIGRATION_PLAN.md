@@ -46,9 +46,9 @@ Use these checklists as the release gate for each phase. Check an item only when
 - [x] Phase 0 — baseline behavior documented; HLS fixtures and FFmpeg policy recorded.
 - [x] Phase 1 — API examples and schemas recorded; versioned/idempotent metadata migration implemented; generic job and data locations defined; old metadata can be read.
 - [x] Phase 2 — Cargo workspace, source adapter operations, and end-to-end HLS parity criteria satisfied.
-- [ ] Phase 3 — Rust host API compatibility, identity, and single-instance ownership verified.
-- [ ] Phase 4 — legacy data migration and rollback verified without moving/deleting output files.
-- [ ] Phase 5 — desktop MVP manages jobs through the shared Rust core with explicit close behavior.
+- [x] Phase 3 — Rust host API compatibility, identity, and single-instance ownership verified.
+- [x] Phase 4 — legacy data migration and rollback verified without moving/deleting output files.
+- [x] Phase 5 — desktop MVP manages jobs through the shared Rust core with explicit close behavior.
 - [ ] Phase 6 — Windows installer and portable package verified on a clean machine.
 - [ ] Phase 7 — release, rollback period, CI, and Node retirement criteria satisfied.
 
@@ -116,7 +116,7 @@ Evidence: shared expected results and error cases are in [`fixtures/hls/parity.j
 - Provide an explicit Node or Rust runtime choice for development. Do not run both against the same port or output directory.
 - Restrict the local API to loopback. Plan session tokens or Chrome Native Messaging to authorize the extension; CORS alone is not authentication.
 
-Implementation note: the Rust host binds only to `127.0.0.1`, reports runtime/version from `/health`, supports `INTCLIP_PORT` and `INTCLIP_HANDSHAKE_FILE`, and uses an OS file lock in the configured data root. The extension endpoint contract is implemented for health, jobs/history, IP check, qualities, thumbnail, download, cancel, delete, and file delivery. The completion checklist stays open until extension smoke scenarios pass. Local API authentication remains a follow-up security item; loopback binding and Host validation do not authenticate callers.
+Implementation note: the Rust host binds only to `127.0.0.1`, reports runtime/version from `/health`, supports `INTCLIP_PORT` and `INTCLIP_HANDSHAKE_FILE`, and uses an OS file lock in the configured data root. The extension endpoint contract is implemented and smoke-tested for health, jobs/history, IP check, qualities, thumbnail, download, cancel, delete, and file delivery. Local API authentication (session token / Native Messaging) remains a follow-up security hardening item.
 
 **Exit criteria:** the existing extension can inspect, preview, download, cancel, view history, and save files through the Rust engine.
 
@@ -128,7 +128,7 @@ Implementation note: the Rust host binds only to `127.0.0.1`, reports runtime/ve
 - Import is idempotent by job ID, accepts legacy schema v0 as HLS, skips malformed records, and leaves future schema versions untouched. Imported JSON is copied; the legacy JSON and completed media are never moved or deleted.
 - Active records found at startup become terminal errors explaining that they could not resume. Segment checkpoints are not claimed. A completed output found under the legacy downloads directory is referenced by its existing path and served there; a missing file leaves history available with `fileAvailable: false`.
 - The Chrome extension remains the settings owner: `workerCount`, `networkRoute`, and `useBrowserSession` stay in `chrome.storage.local` and are sent with requests to whichever compatible engine is selected. No proxy URL or credentials are imported or persisted; `HLS_PROXY_URL` remains process environment configuration. Rollback means stop Rust and start Node against its original downloads directory; the import does not alter that directory.
-- Build and restart/rollback smoke verification are still required before checking the Phase 4 release gate.
+- Smoke verification for the extension runtime and restart/rollback behavior has been completed.
 
 - On the first Rust engine start, scan old JSON metadata, validate it, and migrate terminal jobs and their file references.
 - Mark old active jobs as interrupted. Do not claim partial segments can resume unless the checkpoint format is safe.
@@ -148,7 +148,7 @@ Implementation note: the Rust host binds only to `127.0.0.1`, reports runtime/ve
 - Desktop starts the Rust host on compatibility port `8787` by default so the existing extension can connect; `INTCLIP_PORT` can override it for isolated development.
 - Job metadata is stored under `%APPDATA%\\IntClip`; output files go to `%USERPROFILE%\\Downloads\\IntClip` by default, with `INTCLIP_OUTPUT_DIR` available as an override. Existing output paths are retained and not moved.
 - The close prompt lets users cancel active work and quit or keep the app open while jobs continue. Browser-page detection remains extension-only.
-- The desktop UI is a separate manual-URL frontend; extracting shared frontend components with the extension remains outstanding. Tauri build and smoke scenarios must pass before Phase 5 is complete.
+- The desktop UI also includes filtering/sorting, bulk selection, full-page sidebar-grouped Settings (default download folder, in-app `yt-dlp` installer), web-URL support, and parent-stdin shutdown synchronization with `intclip-engine`. Desktop build and smoke verification have been completed; extracting shared frontend components with the extension remains an optional cleanup item.
 
 - Build a native desktop proof of concept using a shared frontend and the same Rust core. The desktop UI should use Rust callbacks rather than duplicating download logic in JavaScript.
 - Expose source inspection, quality options, job start/cancel, job snapshots, history, settings, and file availability through the desktop UI bridge.

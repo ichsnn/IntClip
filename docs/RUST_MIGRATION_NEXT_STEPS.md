@@ -1,6 +1,6 @@
 # Rust migration continuation notes
 
-Updated: 2026-12-17
+Updated: 2026-12-19
 
 ## Current checkpoint
 
@@ -16,7 +16,7 @@ Updated: 2026-12-17
 - HLS master/media parsing, one nested-master resolution step, Node-compatible quality IDs and labels, default audio group selection (including nested masters), quality ordering, fMP4 init segment handling, and safe rejection of encryption, byte ranges, and playlist init-segment replacement.
 - Explicitly routed playlist HTTP and cancellable async segment HTTP, bounded workers, retries, progress counters, cancellation, segment joining, and FFmpeg MP4 remuxing.
 - End-to-end fixtures cover MPEG-TS, fMP4, and separate audio; tests use FFprobe to inspect playable output and audio/video duration alignment.
-- `intclip-engine` has moved from scaffold to a Rust loopback API host; current Phase 3 progress follows.
+- `intclip-engine` has moved from scaffold to a Rust loopback API host; Phases 3, 4, and 5 are implemented and smoke-tested. Next up: Phase 6 (Windows installer & portable packaging) and Phase 7 (CI & Node.js retirement).
 
 ## Phase 3 implementation
 
@@ -26,7 +26,7 @@ Updated: 2026-12-17
 - Job snapshots persist in `.jobs/`; startup marks active jobs as interrupted. Public job responses omit the source URL, and output files remain when history entries are deleted.
 - Compile validation is being completed. The compatibility routes preserve the Node request/response envelopes. API authentication is still not provided; host binding and validation are not an authentication mechanism.
 - Runtime selection for development: `npm start` launches Node; `cargo run -p intclip-engine --offline` launches Rust. Do not run both at once against the same port or data directory. Set `INTCLIP_DATA_DIR` when isolating Rust data.
-- Verification gate: `cargo check --workspace --offline` passes. The Phase 3 completion checklist remains open until the extension smoke scenarios are exercised against the Rust host.
+- Verification gate: `cargo check --workspace --offline` and extension/desktop smoke tests pass. Local API authentication (session token / Native Messaging) remains a follow-up security hardening item.
 
 ## Next actions
 
