@@ -8,44 +8,367 @@
   <script src="app.js" defer></script>
 </head>
 <body>
-  <div class="app">
-    <header class="toolbar">
-      <div class="app-brand"><span class="logo" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16"><path fill="currentColor" d="M4.5 3.6c0-.8.87-1.3 1.56-.88l7.06 4.4c.65.4.65 1.36 0 1.76l-7.06 4.4c-.69.43-1.56-.07-1.56-.88z"/></svg></span><strong>IntClip</strong></div>
-      <span class="toolbar-divider" aria-hidden="true"></span>
-      <h1>Downloads</h1>
-      <div class="toolbar-actions">
+  <div id="app" class="app">
+    <div class="main-shell">
+      <header id="toolbar" class="toolbar">
         <label class="search">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <circle cx="10.5" cy="10.5" r="6.5"/>
+            <path d="m16 16 5 5"/>
+          </svg>
           <input id="search" type="search" placeholder="Search file names…" aria-label="Search file names">
         </label>
-        <button id="refresh" class="icon-button" type="button" title="Refresh downloads" aria-label="Refresh downloads">↻</button>
-      </div>
-    </header>
-    <main class="workspace">
-      <section class="list-pane" aria-label="Downloads and history">
-        <div class="list-header" aria-hidden="true"><span>File name</span><span>Status</span><span>Size</span><span>Actions</span></div>
+        <div class="toolbar-controls">
+          <div class="select-wrap" title="Filter by status">
+            <svg class="select-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>
+            </svg>
+            <select id="status-filter" aria-label="Filter downloads by status">
+              <option value="all">All statuses</option>
+              <option value="completed">Completed</option>
+              <option value="uncompleted">Uncompleted</option>
+              <option value="failed">Failed</option>
+              <option value="missing">Missing</option>
+              <option value="other">Other</option>
+            </select>
+            <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 9 6 6 6-6"/>
+            </svg>
+          </div>
+          <div class="select-wrap" title="Sort downloads">
+            <svg class="select-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m3 16 4 4 4-4"/>
+              <path d="M7 20V4"/>
+              <path d="m21 8-4-4-4 4"/>
+              <path d="M17 4v16"/>
+            </svg>
+            <select id="sort-by" aria-label="Sort downloads">
+              <option value="newest">Newest first</option>
+              <option value="oldest">Oldest first</option>
+              <option value="name-asc">Name (A–Z)</option>
+              <option value="name-desc">Name (Z–A)</option>
+              <option value="size-desc">Size (largest)</option>
+              <option value="size-asc">Size (smallest)</option>
+              <option value="status">Status</option>
+            </select>
+            <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 9 6 6 6-6"/>
+            </svg>
+          </div>
+          <button id="refresh" class="icon-button" type="button" title="Refresh downloads" aria-label="Refresh downloads">
+            <svg class="refresh-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/>
+              <path d="M21 3v5h-5"/>
+            </svg>
+          </button>
+          <button id="settings-open" class="icon-button" type="button" title="Settings" aria-label="Settings">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+            </svg>
+          </button>
+          <button id="add-open" class="primary add-button" type="button" title="Add download from URL" aria-label="Add download">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true">
+              <path d="M12 5v14M5 12h14"/>
+            </svg>
+            <span class="add-label">Add</span>
+          </button>
+        </div>
+      </header>
+
+      <main id="downloads-view" class="list-pane" aria-label="Downloads and history">
+        <div id="list-header" class="list-header">
+          <div class="check-cell">
+            <input id="select-all" class="item-check" type="checkbox" aria-label="Select all visible downloads" title="Select all visible downloads">
+          </div>
+          <span>File name</span>
+          <span>Status</span>
+          <span class="col-size">Size</span>
+          <span class="col-actions">Actions</span>
+        </div>
         <div id="jobs" class="job-list"></div>
-        <p id="empty" class="empty">No downloads yet.</p>
-      </section>
-      <aside class="details" aria-label="Download details">
-        <div class="details-heading"><h2>Details</h2><button id="close-details" class="icon-button" type="button" aria-label="Close details" title="Close details" hidden>×</button></div>
-        <p id="details-empty" class="details-empty">Select a download to view its information.</p>
-        <div id="detail-content" hidden>
-          <div id="detail-thumbnail" class="detail-thumbnail"><span aria-hidden="true">▶</span></div>
-          <h3 id="detail-name"></h3>
-          <span id="detail-status" class="status"></span>
-          <progress id="detail-progress" max="100" value="0"></progress>
-          <dl id="detail-fields"></dl>
-          <p id="detail-error" class="error" hidden></p>
-          <div class="detail-actions">
-            <button id="show-folder" type="button" hidden>Show in folder</button>
-            <button id="cancel-job" class="cancel" type="button" hidden>Cancel download</button>
+        <div id="empty" class="empty-state" hidden>
+          <div class="empty-icon" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+          </div>
+          <p id="empty-title" class="empty-title">No downloads yet</p>
+          <p id="empty-hint" class="empty-hint">Videos you download from the IntClip browser extension will appear here.</p>
+          <button id="reset-filters" class="empty-reset" type="button" hidden>Clear filters</button>
+        </div>
+      </main>
+
+      <div id="bulk-bar" class="bulk-bar" role="region" aria-label="Bulk actions" hidden>
+        <span id="bulk-count" class="bulk-count"></span>
+        <div class="bulk-actions">
+          <button id="bulk-cancel" class="cancel-btn" type="button" hidden>Cancel active</button>
+          <button id="bulk-delete" class="danger-outline" type="button" hidden>Delete</button>
+          <button id="bulk-clear" class="subtle-btn" type="button">Clear</button>
+        </div>
+      </div>
+
+      <section id="settings-view" class="settings-view" aria-labelledby="settings-title" hidden>
+        <header class="settings-header">
+          <button id="settings-back" class="back-btn" type="button" aria-label="Back to downloads">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m15 18-6-6 6-6"/>
+            </svg>
+            <span>Downloads</span>
+          </button>
+          <span class="toolbar-divider" aria-hidden="true"></span>
+          <h1 id="settings-title">Settings</h1>
+          <button id="settings-reset" class="subtle-btn settings-reset-btn" type="button">Reset defaults</button>
+        </header>
+
+        <div class="settings-scroll">
+          <div class="settings-container">
+            <div class="settings-section">
+              <h2 class="settings-section-title">Downloads</h2>
+              <div class="form-grid">
+                <div class="form-field">
+                  <label for="setting-workers">Default workers</label>
+                  <div class="select-wrap full-width">
+                    <select id="setting-workers">
+                      <option value="2">2</option>
+                      <option value="4">4</option>
+                      <option value="8">8</option>
+                      <option value="12">12</option>
+                      <option value="16">16</option>
+                      <option value="24">24</option>
+                      <option value="32">32</option>
+                    </select>
+                    <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m6 9 6 6 6-6"/>
+                    </svg>
+                  </div>
+                </div>
+                <div class="form-field">
+                  <label for="setting-route">Default network</label>
+                  <div class="select-wrap full-width">
+                    <select id="setting-route">
+                      <option value="direct">Direct connection</option>
+                      <option value="proxy">Engine proxy</option>
+                    </select>
+                    <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m6 9 6 6 6-6"/>
+                    </svg>
+                  </div>
+                </div>
+              </div>
+
+              <label class="checkbox-label">
+                <input id="setting-remember-filters" type="checkbox">
+                <span>Remember last status filter and sort order</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="setting-auto-select" type="checkbox">
+                <span>Open Details panel when starting a new download</span>
+              </label>
+            </div>
+
+            <div class="settings-section">
+              <h2 class="settings-section-title">Network &amp; Engine</h2>
+              <div class="ip-check-row">
+                <div class="ip-check-meta">
+                  <span class="ip-check-label">Engine egress IP</span>
+                  <strong id="setting-ip" class="ip-check-value">Not checked</strong>
+                </div>
+                <button id="setting-check-ip" type="button">Check IP</button>
+              </div>
+
+              <dl class="settings-info">
+                <div class="settings-info-row">
+                  <dt>Engine</dt>
+                  <dd id="setting-engine-info">Connecting…</dd>
+                </div>
+                <div class="settings-info-row">
+                  <dt>Proxy (HLS_PROXY_URL)</dt>
+                  <dd><span id="setting-proxy-status" class="diag-pill">Unknown</span></dd>
+                </div>
+                <div class="settings-info-row">
+                  <dt>yt-dlp</dt>
+                  <dd class="ytdlp-control">
+                    <span id="setting-ytdlp-status" class="diag-pill">Unknown</span>
+                    <button id="setting-install-ytdlp" class="compact-btn" type="button">Install</button>
+                  </dd>
+                </div>
+              </dl>
+
+              <p id="setting-ytdlp-note" class="info-banner" hidden>
+                Install <code>yt-dlp</code> into the IntClip app folder to enable YouTube and 1,000+ other video websites.
+              </p>
+              <div id="setting-ytdlp-progress-box" class="ytdlp-progress-box" hidden>
+                <div class="progress-meta">
+                  <span id="setting-ytdlp-stats">Connecting…</span>
+                  <strong id="setting-ytdlp-pct">0%</strong>
+                </div>
+                <progress id="setting-ytdlp-progress" max="100" value="0"></progress>
+              </div>
+              <p id="setting-ytdlp-feedback" class="ytdlp-feedback" role="status" hidden></p>
+              <p class="settings-note">Proxy credentials stay in the engine environment. Proxy mode fails closed when <code>HLS_PROXY_URL</code> is not configured.</p>
+            </div>
           </div>
         </div>
-      </aside>
-    </main>
-    <footer class="statusbar"><span id="engine-status" class="engine-status" role="status">Connecting</span><span id="list-count"></span><span id="message" role="status"></span></footer>
+      </section>
+
+      <footer class="statusbar">
+        <span id="engine-status" class="engine-status" role="status">Connecting…</span>
+        <span id="list-count" class="list-count"></span>
+        <span id="message" role="status"></span>
+      </footer>
+    </div>
+
+    <aside id="details" class="details" aria-label="Download details" aria-hidden="true" inert>
+      <div class="details-inner">
+        <div class="details-heading">
+          <h2>Details</h2>
+          <button id="close-details" class="icon-button" type="button" aria-label="Close details" title="Close details (Esc)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M18 6 6 18M6 6l12 12"/>
+            </svg>
+          </button>
+        </div>
+        <div id="detail-content" class="details-scroll" hidden>
+          <div id="detail-thumbnail" class="detail-thumbnail"><span aria-hidden="true">▶</span></div>
+          <div class="detail-title-block">
+            <h3 id="detail-name"></h3>
+            <span id="detail-status" class="status-pill"></span>
+          </div>
+          <div class="detail-progress-card">
+            <div class="progress-meta">
+              <span id="detail-progress-label">Progress</span>
+              <strong id="detail-progress-value">0%</strong>
+            </div>
+            <progress id="detail-progress" max="100" value="0"></progress>
+          </div>
+          <dl id="detail-fields" class="detail-fields"></dl>
+          <p id="detail-error" class="error-banner" hidden></p>
+        </div>
+        <div id="detail-actions" class="detail-actions" hidden>
+          <button id="detail-play" class="primary" type="button" hidden>
+            <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+              <path fill="currentColor" d="M4.5 3.6c0-.8.87-1.3 1.56-.88l7.06 4.4c.65.4.65 1.36 0 1.76l-7.06 4.4c-.69.43-1.56-.07-1.56-.88z"/>
+            </svg>
+            Play
+          </button>
+          <button id="show-folder" type="button" hidden>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+            </svg>
+            Folder
+          </button>
+          <button id="detail-delete" class="icon-button delete-btn" type="button" title="Delete download" aria-label="Delete download" hidden>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/>
+            </svg>
+          </button>
+          <button id="cancel-job" class="cancel-btn" type="button" hidden>Cancel download</button>
+        </div>
+      </div>
+    </aside>
   </div>
+
+  <dialog id="add-dialog" class="add-dialog" aria-labelledby="add-title">
+    <div class="dialog-header">
+      <h2 id="add-title">Add download</h2>
+      <button id="add-close" class="icon-button dialog-close" type="button" aria-label="Close dialog" title="Close">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M18 6 6 18M6 6l12 12"/>
+        </svg>
+      </button>
+    </div>
+
+    <form id="add-fetch-form" class="add-url-row" novalidate>
+      <label class="sr-only" for="add-url">Stream URL</label>
+      <input id="add-url" class="text-input" type="url" placeholder="Paste video or HLS URL (YouTube, web, .m3u8)…" autocomplete="off" spellcheck="false" required>
+      <button id="add-fetch" type="submit">Fetch</button>
+    </form>
+
+    <p id="add-ytdlp-hint" class="info-banner" hidden>
+      For YouTube and other sites, open <strong>Settings</strong> and install <code>yt-dlp</code>. Direct <code>.m3u8</code> links and simple embed pages work without it.
+    </p>
+
+    <div id="add-loading" class="add-loading" role="status" hidden>
+      <span class="loading-spinner" aria-hidden="true"></span>
+      <span>Fetching stream information…</span>
+    </div>
+
+    <p id="add-error" class="error-banner" role="alert" hidden></p>
+
+    <div id="add-preview" class="add-preview" hidden>
+      <div class="add-stream-card">
+        <div id="add-thumbnail" class="add-thumbnail"><span aria-hidden="true">▶</span></div>
+        <div class="add-stream-meta">
+          <span id="add-host" class="add-host"></span>
+          <span id="add-quality-summary" class="add-quality-summary"></span>
+        </div>
+      </div>
+
+      <div class="form-field">
+        <label for="add-name">File name</label>
+        <input id="add-name" class="text-input" type="text" placeholder="hls-video" autocomplete="off">
+      </div>
+
+      <div class="form-field">
+        <label for="add-quality">Quality</label>
+        <div class="select-wrap full-width">
+          <select id="add-quality"></select>
+          <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m6 9 6 6 6-6"/>
+          </svg>
+        </div>
+      </div>
+
+      <div class="form-grid">
+        <div class="form-field">
+          <label for="add-route">Network</label>
+          <div class="select-wrap full-width">
+            <select id="add-route">
+              <option value="direct">Direct</option>
+              <option value="proxy">Proxy</option>
+            </select>
+            <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 9 6 6 6-6"/>
+            </svg>
+          </div>
+        </div>
+        <div class="form-field">
+          <label for="add-workers">Workers</label>
+          <div class="select-wrap full-width">
+            <select id="add-workers">
+              <option value="2">2</option>
+              <option value="4">4</option>
+              <option value="8" selected>8</option>
+              <option value="12">12</option>
+              <option value="16">16</option>
+              <option value="24">24</option>
+              <option value="32">32</option>
+            </select>
+            <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 9 6 6 6-6"/>
+            </svg>
+          </div>
+        </div>
+      </div>
+      <p id="add-route-hint" class="field-hint" hidden></p>
+    </div>
+
+    <div class="controls">
+      <button id="add-cancel" type="button">Cancel</button>
+      <button id="add-start" class="primary" type="button" disabled>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3v12"/>
+          <path d="m6 11 6 6 6-6"/>
+          <path d="M4 21h16"/>
+        </svg>
+        <span id="add-start-label">Download</span>
+      </button>
+    </div>
+  </dialog>
+
   <dialog id="close-dialog">
     <h2>Close IntClip?</h2>
     <p>Downloads are active. Keep the app open or cancel them before quitting.</p>
@@ -54,12 +377,16 @@
       <button id="quit" class="danger" type="button">Cancel downloads &amp; quit</button>
     </div>
   </dialog>
+
   <dialog id="delete-dialog" aria-labelledby="delete-title">
     <h2 id="delete-title">Delete download?</h2>
-    <p id="delete-name"></p>
-    <p>Remove this entry from download history.</p>
-    <label id="delete-file-option"><input id="delete-file" type="checkbox"> Also delete the video file from disk</label>
-    <p id="delete-error" class="error" role="alert" hidden></p>
+    <p id="delete-name" class="dialog-filename"></p>
+    <p id="delete-description">Remove this entry from download history.</p>
+    <label id="delete-file-option" class="checkbox-label">
+      <input id="delete-file" type="checkbox">
+      <span id="delete-file-label">Also delete the video file from disk</span>
+    </label>
+    <p id="delete-error" class="error-banner" role="alert" hidden></p>
     <div class="controls">
       <button id="delete-dismiss" type="button">Cancel</button>
       <button id="delete-confirm" class="danger" type="button">Delete</button>

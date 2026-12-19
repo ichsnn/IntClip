@@ -1,13 +1,33 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const byId = id => document.getElementById(id);
+const SETTINGS_KEY = "intclipDesktopSettings";
+const FILTER_KEY = "intclipDesktopFilters";
+const DEFAULT_SETTINGS = {
+  workerCount: 8,
+  defaultRoute: "direct",
+  rememberFilters: true,
+  autoSelectNew: true
+};
+
 let online = false;
+let proxyConfigured = false;
+let ytdlpAvailable = null;
+let installingYtdlp = false;
+let engineHealth = null;
 let engineUrl = "";
+let settings = loadSettings();
 let jobs = [];
 let polling = false;
 let closing = false;
 let selectedId = null;
-let deleteId = null;
+let settingsOpen = false;
+let deleteIds = [];
+let lastCheckedId = null;
+let addFetchSeq = 0;
+let addStream = null;
+let addNameEdited = false;
+const checkedIds = new Set();
 const rows = new Map();
 const thumbnails = new Map();
 const thumbnailQueue = [];
@@ -15,7 +35,14 @@ let thumbnailWorkers = 0;
 
 const call = (method, path, body = null) =>
   invoke("engine_request", { method, path, body });
-const message = text => { byId("message").textContent = String(text); };
+
+const message = text => {
+  const node = byId("message");
+  const value = String(text || "");
+  node.textContent = value;
+  node.title = value;
+};
+
 const active = job => !["completed", "error", "cancelled"].includes(job.status);
 
 function element(tag, text, className) {
@@ -31,6 +58,125 @@ function formatSize(value) {
   const units = ["B", "KB", "MB", "GB", "TB"];
   while (n >= 1024 && unit < units.length - 1) { n /= 1024; unit++; }
   return `${n.toFixed(unit ? 1 : 0)} ${units[unit]}`;
+}
+
+function formatDateShort(iso) {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+}
+
+function formatStatus(status) {
+  return String(status || "unknown").replaceAll("_", " ");
+}
+
+function jobCategory(job) {
+  if (job.status === "completed") return job.fileAvailable ? "completed" : "missing";
+  if (job.status === "error") return "failed";
+  if (active(job)) return "uncompleted";
+  return "other";
+}
+
+function displayStatus(job) {
+  return jobCategory(job) === "missing" ? "missing" : job.status;
+}
+
+function jobSize(job) {
+  const value = job.fileSize ?? job.output?.sizeBytes;
+  const num = Number(value);
+  return value != null && Number.isFinite(num) ? num : null;
+}
+
+const statusRank = { uncompleted: 0, completed: 1, missing: 2, failed: 3, other: 4 };
+const statusOptionLabels = [
+  ["all", "All statuses"],
+  ["completed", "Completed"],
+  ["uncompleted", "Uncompleted"],
+  ["failed", "Failed"],
+  ["missing", "Missing"],
+  ["other", "Other"]
+];
+
+function jobTime(job) {
+  const value = job.createdAt;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function compareJobs(a, b, mode) {
+  const nameA = a.fileName || "Download";
+  const nameB = b.fileName || "Download";
+  const timeA = jobTime(a);
+  const timeB = jobTime(b);
+  switch (mode) {
+    case "oldest":
+      return timeA - timeB;
+    case "name-asc":
+      return nameA.localeCompare(nameB, undefined, { numeric: true, sensitivity: "base" });
+    case "name-desc":
+      return nameB.localeCompare(nameA, undefined, { numeric: true, sensitivity: "base" });
+    case "size-desc": {
+      const sA = jobSize(a), sB = jobSize(b);
+      if (sA == null && sB == null) return timeB - timeA;
+      if (sA == null) return 1;
+      if (sB == null) return -1;
+      return sB - sA || timeB - timeA;
+    }
+    case "size-asc": {
+      const sA = jobSize(a), sB = jobSize(b);
+      if (sA == null && sB == null) return timeB - timeA;
+      if (sA == null) return 1;
+      if (sB == null) return -1;
+      return sA - sB || timeB - timeA;
+    }
+    case "status": {
+      const rA = statusRank[jobCategory(a)] ?? 9;
+      const rB = statusRank[jobCategory(b)] ?? 9;
+      return rA - rB || timeB - timeA;
+    }
+    case "newest":
+    default:
+      return timeB - timeA;
+  }
+}
+
+function updateFilterCounts() {
+  const counts = { all: jobs.length, completed: 0, uncompleted: 0, failed: 0, missing: 0, other: 0 };
+  for (const job of jobs) counts[jobCategory(job)]++;
+  const select = byId("status-filter");
+  for (const [value, label] of statusOptionLabels) {
+    const option = select.querySelector(`option[value="${value}"]`);
+    if (!option) continue;
+    const next = jobs.length ? `${label} (${counts[value]})` : label;
+    if (option.textContent !== next) option.textContent = next;
+  }
+}
+
+function pluralFiles(count) {
+  return `${count} ${count === 1 ? "file" : "files"}`;
+}
+
+function buildRowSubtitle(job) {
+  if (active(job)) {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 0)));
+    const parts = [`${pct}%`];
+    if (job.speedBytesPerSec > 0) parts.push(`${formatSize(job.speedBytesPerSec)}/s`);
+    if (job.totalSegments > 0) parts.push(`${job.completedSegments || 0}/${job.totalSegments} segs`);
+    return { text: parts.join(" · "), isError: false };
+  }
+  if (job.status === "error" && job.error) {
+    return { text: job.error, isError: true };
+  }
+  if (jobCategory(job) === "missing") {
+    return { text: "File not found on disk", isError: false };
+  }
+  const parts = [];
+  if (job.qualityLabel) parts.push(job.qualityLabel);
+  const date = formatDateShort(job.createdAt);
+  if (date) parts.push(date);
+  return { text: parts.join(" · "), isError: false };
 }
 
 function paintThumbnail(box, id) {
@@ -81,8 +227,9 @@ function selectJob(id) {
   selectedId = id;
   renderSelection();
   for (const [key, row] of rows) {
-    row.dataset.selected = String(key === id);
-    row.querySelector(".file-cell").setAttribute("aria-pressed", String(key === id));
+    const selected = key === id;
+    row.dataset.selected = String(selected);
+    row.querySelector(".file-cell").setAttribute("aria-pressed", String(selected));
   }
 }
 
@@ -100,14 +247,14 @@ function rowAction(kind, label, handler) {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("width", "16");
-  svg.setAttribute("height", "16");
+  svg.setAttribute("width", "15");
+  svg.setAttribute("height", "15");
   svg.setAttribute("aria-hidden", "true");
   const path = document.createElementNS(ns, "path");
   path.setAttribute("d", iconPaths[kind]);
   path.setAttribute("fill", kind === "play" ? "currentColor" : "none");
   path.setAttribute("stroke", "currentColor");
-  path.setAttribute("stroke-width", "1.7");
+  path.setAttribute("stroke-width", "1.75");
   path.setAttribute("stroke-linecap", "round");
   path.setAttribute("stroke-linejoin", "round");
   svg.append(path);
@@ -118,23 +265,98 @@ function rowAction(kind, label, handler) {
   return button;
 }
 
-function openDelete(id) {
-  const job = jobs.find(item => item.id === id);
-  if (!job || active(job)) return;
-  deleteId = id;
-  byId("delete-name").textContent = job.fileName || "Download";
-  byId("delete-file-option").hidden = !job.fileAvailable;
+function openDelete(ids) {
+  const list = Array.isArray(ids) ? ids : [ids];
+  const targets = list
+    .map(id => jobs.find(item => item.id === id))
+    .filter(job => job && !active(job));
+  if (!targets.length) return;
+  deleteIds = targets.map(job => job.id);
+  const availableCount = targets.filter(job => job.fileAvailable).length;
+  if (targets.length === 1) {
+    byId("delete-title").textContent = "Delete download?";
+    byId("delete-name").textContent = targets[0].fileName || "Download";
+    byId("delete-description").textContent = "Remove this entry from download history.";
+    byId("delete-file-label").textContent = "Also delete the video file from disk";
+    byId("delete-confirm").textContent = "Delete";
+  } else {
+    byId("delete-title").textContent = `Delete ${targets.length} downloads?`;
+    byId("delete-name").textContent = targets
+      .slice(0, 3)
+      .map(job => job.fileName || "Download")
+      .join("\n") + (targets.length > 3 ? `\n…and ${targets.length - 3} more` : "");
+    byId("delete-description").textContent = "Remove these entries from download history.";
+    byId("delete-file-label").textContent = availableCount === targets.length
+      ? `Also delete ${availableCount} video files from disk`
+      : `Also delete available video files from disk (${availableCount} of ${targets.length})`;
+    byId("delete-confirm").textContent = `Delete ${targets.length}`;
+  }
+  byId("delete-file-option").hidden = availableCount === 0;
   byId("delete-file").checked = false;
   byId("delete-error").hidden = true;
   byId("delete-dialog").showModal();
 }
 
+function getVisibleIds() {
+  const visibleIds = [];
+  for (const row of byId("jobs").children) {
+    if (!row.hidden && row.dataset.id) visibleIds.push(row.dataset.id);
+  }
+  return visibleIds;
+}
+
+function syncSelectionUI() {
+  const visibleIds = getVisibleIds();
+  const visibleChecked = visibleIds.filter(id => checkedIds.has(id)).length;
+  const selectAll = byId("select-all");
+  selectAll.disabled = visibleIds.length === 0;
+  selectAll.checked = visibleIds.length > 0 && visibleChecked === visibleIds.length;
+  selectAll.indeterminate = visibleChecked > 0 && visibleChecked < visibleIds.length;
+
+  for (const [id, row] of rows) {
+    const isChecked = checkedIds.has(id);
+    row.dataset.checked = String(isChecked);
+    const box = row.querySelector(".item-check");
+    if (box) box.checked = isChecked;
+  }
+
+  const totalChecked = checkedIds.size;
+  const bulkBar = byId("bulk-bar");
+  bulkBar.hidden = settingsOpen || totalChecked === 0;
+  if (totalChecked === 0) return;
+
+  const hiddenChecked = totalChecked - visibleChecked;
+  byId("bulk-count").textContent = hiddenChecked > 0
+    ? `${totalChecked} selected (${hiddenChecked} hidden)`
+    : `${totalChecked} selected`;
+
+  const selectedJobs = [...checkedIds]
+    .map(id => jobs.find(item => item.id === id))
+    .filter(Boolean);
+  const activeCount = selectedJobs.filter(active).length;
+  const deletableCount = selectedJobs.length - activeCount;
+
+  const cancelBtn = byId("bulk-cancel");
+  cancelBtn.hidden = activeCount === 0;
+  cancelBtn.textContent = activeCount === 1 ? "Cancel (1)" : `Cancel (${activeCount})`;
+
+  const deleteBtn = byId("bulk-delete");
+  deleteBtn.hidden = deletableCount === 0;
+  deleteBtn.textContent = deletableCount === 1 ? "Delete (1)" : `Delete (${deletableCount})`;
+}
+
 function renderSelection() {
-  const job = jobs.find(item => item.id === selectedId);
-  byId("detail-content").hidden = !job;
-  byId("details-empty").hidden = !!job;
-  byId("close-details").hidden = !job;
+  const job = settingsOpen ? null : jobs.find(item => item.id === selectedId);
+  const panel = byId("details");
+  const isOpen = !!job;
+  panel.classList.toggle("open", isOpen);
+  panel.setAttribute("aria-hidden", String(!isOpen));
+  if (isOpen) panel.removeAttribute("inert");
+  else panel.setAttribute("inert", "");
+  byId("detail-content").hidden = !isOpen;
+  byId("detail-actions").hidden = !isOpen;
   if (!job) return;
+
   const box = byId("detail-thumbnail");
   if (box.dataset.id !== job.id) {
     box.replaceChildren(element("span", "▶"));
@@ -143,35 +365,55 @@ function renderSelection() {
   }
   paintThumbnail(box, job.id);
   queueThumbnail(job);
+
   byId("detail-name").textContent = job.fileName || "Download";
+  const viewStatus = displayStatus(job);
   const status = byId("detail-status");
-  status.textContent = job.status;
-  status.dataset.status = job.status;
-  byId("detail-progress").value = Math.max(0, Math.min(100, Number(job.progress) || 0));
+  status.textContent = formatStatus(viewStatus);
+  status.dataset.status = viewStatus;
+  status.dataset.active = String(active(job));
+
+  const pct = Math.max(0, Math.min(100, Number(job.progress) || 0));
+  const progress = byId("detail-progress");
+  progress.value = pct;
+  progress.dataset.status = viewStatus;
+  byId("detail-progress-value").textContent = `${Math.round(pct)}%`;
+  byId("detail-progress-label").textContent = viewStatus === "missing"
+    ? "File missing"
+    : job.status === "completed" ? "Completed" : "Progress";
+
   const date = job.createdAt ? new Date(job.createdAt).toLocaleString() : "—";
   const fields = [
-    ["Added", date], ["Progress", `${Number(job.progress) || 0}%`],
+    ["Added", date],
     ["Size", formatSize(job.fileSize ?? job.output?.sizeBytes)],
     ["Downloaded", formatSize(job.downloadedBytes)],
-    ["Speed", `${formatSize(job.speedBytesPerSec || 0)}/s`],
-    ["Segments", `${job.completedSegments || 0} / ${job.totalSegments || 0}`],
-    ["Quality", job.qualityLabel || "—"], ["Connection", job.route || "—"],
-    ["Location", job.output?.path || "—"]
+    ["Speed", active(job) ? `${formatSize(job.speedBytesPerSec || 0)}/s` : "—"],
+    ["Segments", job.sourceType === "web" && !job.totalSegments ? "—" : `${job.completedSegments || 0} / ${job.totalSegments || 0}`],
+    ["Quality", job.qualityLabel || "—"],
+    ["Connection", job.route || "—"],
+    ["Location", job.output?.path || "—", "path-value"]
   ];
-  byId("detail-fields").replaceChildren(...fields.map(([label, value]) => {
+  byId("detail-fields").replaceChildren(...fields.map(([label, value, cls]) => {
     const line = element("div", undefined, "field-line");
-    line.append(element("dt", label), element("dd", value));
+    line.append(element("dt", label), element("dd", value, cls));
     return line;
   }));
+
   byId("detail-error").hidden = !job.error;
   byId("detail-error").textContent = job.error || "";
+
+  const isActive = active(job);
+  byId("detail-play").hidden = !job.fileAvailable;
   byId("show-folder").hidden = !job.fileAvailable;
-  byId("cancel-job").hidden = !active(job);
+  byId("detail-delete").hidden = isActive;
+  byId("cancel-job").hidden = !isActive;
 }
 
 function renderJobs() {
   const container = byId("jobs");
   const query = byId("search").value.trim().toLocaleLowerCase();
+  const statusFilter = byId("status-filter").value;
+  const sortMode = byId("sort-by").value;
   const ids = new Set(jobs.map(job => job.id));
   for (const [id, row] of rows) {
     if (!ids.has(id)) {
@@ -179,55 +421,154 @@ function renderJobs() {
       row.remove();
       rows.delete(id);
       thumbnails.delete(id);
+      checkedIds.delete(id);
     }
   }
+  if (lastCheckedId && !ids.has(lastCheckedId)) lastCheckedId = null;
+  updateFilterCounts();
+  const orderedJobs = [...jobs].sort((a, b) => compareJobs(a, b, sortMode));
   let visible = 0;
-  jobs.forEach((job, index) => {
+  orderedJobs.forEach((job, index) => {
     let row = rows.get(job.id);
     if (!row) {
       row = element("div", undefined, "job-row");
       row.dataset.id = job.id;
+
+      const checkCell = element("div", undefined, "check-cell");
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.className = "item-check";
+      check.addEventListener("click", event => {
+        event.stopPropagation();
+        const visibleIds = getVisibleIds();
+        if (event.shiftKey && lastCheckedId && visibleIds.includes(lastCheckedId)) {
+          const from = visibleIds.indexOf(lastCheckedId);
+          const to = visibleIds.indexOf(job.id);
+          const [start, end] = from < to ? [from, to] : [to, from];
+          for (let i = start; i <= end; i++) {
+            if (check.checked) checkedIds.add(visibleIds[i]);
+            else checkedIds.delete(visibleIds[i]);
+          }
+        } else {
+          if (check.checked) checkedIds.add(job.id);
+          else checkedIds.delete(job.id);
+        }
+        lastCheckedId = job.id;
+        syncSelectionUI();
+      });
+      checkCell.addEventListener("click", event => event.stopPropagation());
+      checkCell.append(check);
+
       const cell = element("button", undefined, "file-cell");
       cell.type = "button";
       const thumb = element("span", undefined, "thumbnail");
       thumb.append(element("span", "▶"));
-      cell.append(thumb, element("span", "", "file-name"));
+      const meta = element("div", undefined, "file-meta");
+      const name = element("span", "", "file-name");
+      const sub = element("span", "", "file-sub");
+      const prog = document.createElement("progress");
+      prog.className = "row-progress";
+      prog.max = 100;
+      prog.value = 0;
+      prog.hidden = true;
+      meta.append(name, sub, prog);
+      cell.append(thumb, meta);
+
+      const statusCell = element("div", undefined, "status-cell");
+      const pill = element("span", "", "status-pill");
+      statusCell.append(pill);
+
+      const size = element("span", "", "size");
+
       const actions = element("div", undefined, "row-actions");
       actions.append(
         rowAction("play", "Play video", () => invoke("play_job", { id: job.id })),
         rowAction("folder", "Show in folder", () => invoke("show_in_folder", { id: job.id })),
         rowAction("delete", "Delete download", () => openDelete(job.id))
       );
-      row.append(cell, element("span", "", "status"), element("span", "", "size"), actions);
+
+      row.append(checkCell, cell, statusCell, size, actions);
       actions.addEventListener("click", event => event.stopPropagation());
-      row.addEventListener("click", () => selectJob(job.id));
+      row.addEventListener("click", () => selectJob(selectedId === job.id ? null : job.id));
       rows.set(job.id, row);
       thumbnailObserver.observe(row);
     }
     if (container.children[index] !== row) container.insertBefore(row, container.children[index] || null);
+
+    const isActive = active(job);
+    const fileName = job.fileName || "Download";
     row.dataset.status = job.status;
     row.dataset.selected = String(selectedId === job.id);
     row.querySelector(".file-cell").setAttribute("aria-pressed", String(selectedId === job.id));
+
     const buttons = row.querySelectorAll(".row-action");
     buttons[0].disabled = buttons[1].disabled = !job.fileAvailable;
-    buttons[2].disabled = active(job);
-    row.querySelector(".file-name").textContent = job.fileName || "Download";
-    row.querySelector(".status").textContent = (job.status || "").replaceAll("_", " ");
+    buttons[2].disabled = isActive;
+
+    const nameEl = row.querySelector(".file-name");
+    nameEl.textContent = fileName;
+    nameEl.title = fileName;
+
+    row.querySelector(".item-check").setAttribute("aria-label", `Select ${fileName}`);
+
+    const sub = buildRowSubtitle(job);
+    const subEl = row.querySelector(".file-sub");
+    subEl.textContent = sub.text;
+    subEl.hidden = !sub.text;
+    subEl.classList.toggle("error-text", sub.isError);
+
+    const progEl = row.querySelector(".row-progress");
+    progEl.hidden = !isActive;
+    if (isActive) progEl.value = Math.max(0, Math.min(100, Number(job.progress) || 0));
+
+    const viewStatus = displayStatus(job);
+    const pill = row.querySelector(".status-pill");
+    pill.textContent = formatStatus(viewStatus);
+    pill.dataset.status = viewStatus;
+    pill.dataset.active = String(isActive);
+
     row.querySelector(".size").textContent = formatSize(job.fileSize ?? job.output?.sizeBytes);
     paintThumbnail(row.querySelector(".thumbnail"), job.id);
-    row.hidden = !(job.fileName || "Download").toLocaleLowerCase().includes(query);
+
+    const matchesQuery = fileName.toLocaleLowerCase().includes(query);
+    const matchesStatus = statusFilter === "all" || jobCategory(job) === statusFilter;
+    row.hidden = !(matchesQuery && matchesStatus);
     if (!row.hidden) visible++;
   });
+
   if (selectedId && (!ids.has(selectedId) || rows.get(selectedId)?.hidden)) selectJob(null);
   else renderSelection();
+  syncSelectionUI();
+
+  const hasFilter = !!query || statusFilter !== "all";
+  byId("list-header").hidden = visible === 0;
   byId("empty").hidden = visible > 0;
-  byId("empty").textContent = query ? "No matching file names." : "No downloads yet.";
-  byId("list-count").textContent = query ? `${visible} of ${jobs.length} files` : `${jobs.length} files`;
+  byId("reset-filters").hidden = !hasFilter;
+  if (hasFilter) {
+    const label = statusOptionLabels.find(([v]) => v === statusFilter)?.[1] || statusFilter;
+    byId("empty-title").textContent = statusFilter !== "all"
+      ? `No ${label.toLocaleLowerCase()} downloads`
+      : "No matching downloads";
+    byId("empty-hint").textContent = query && statusFilter !== "all"
+      ? "Try a different search keyword or status filter."
+      : query
+        ? "Try searching with a different keyword."
+        : "Change the status filter to view other downloads.";
+  } else {
+    byId("empty-title").textContent = "No downloads yet";
+    byId("empty-hint").textContent = "Videos you download from the IntClip browser extension will appear here.";
+  }
+
+  byId("list-count").textContent = hasFilter
+    ? `${visible} of ${pluralFiles(jobs.length)}`
+    : pluralFiles(jobs.length);
 }
 
-async function refreshJobs() {
+async function refreshJobs(manual = false) {
   if (!online || polling) return;
   polling = true;
+  const refreshBtn = byId("refresh");
+  if (manual) refreshBtn.classList.add("spinning");
   try {
     const data = await call("GET", "/jobs");
     byId("engine-status").textContent = "Engine connected";
@@ -239,34 +580,598 @@ async function refreshJobs() {
     byId("engine-status").textContent = "Engine unavailable";
     byId("engine-status").classList.remove("online");
     message(error);
-  } finally { polling = false; }
+  } finally {
+    polling = false;
+    if (manual) setTimeout(() => refreshBtn.classList.remove("spinning"), 350);
+  }
 }
 
-
-byId("refresh").addEventListener("click", refreshJobs);
-byId("search").addEventListener("input", renderJobs);
-byId("delete-dismiss").addEventListener("click", () => byId("delete-dialog").close());
-byId("delete-dialog").addEventListener("close", () => { deleteId = null; });
-byId("delete-confirm").addEventListener("click", async () => {
-  const id = deleteId;
-  if (!id) return;
-  byId("delete-confirm").disabled = true;
+function suggestFileName(rawUrl) {
   try {
-    await invoke("delete_job", { id, deleteFile: byId("delete-file").checked });
+    const parsed = new URL(rawUrl);
+    const segment = decodeURIComponent(parsed.pathname.split("/").filter(Boolean).pop() || "");
+    const base = segment.replace(/\.(m3u8|mp4|ts|m4s)$/i, "").trim();
+    if (base && !/^(index|master|playlist|manifest|stream|video)$/i.test(base)) {
+      return base.replace(/[_-]+/g, " ").trim();
+    }
+    return parsed.hostname.replace(/^www\./, "") || "hls-video";
+  } catch {
+    return "hls-video";
+  }
+}
+
+function validateStreamUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, error: "Please enter a valid HTTP or HTTPS URL." };
+  }
+  if (!["http:", "https:"].includes(parsed.protocol)) {
+    return { ok: false, error: "Only HTTP and HTTPS URLs are supported." };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "URLs with embedded credentials are not supported." };
+  }
+  return { ok: true, parsed };
+}
+
+function updateAddRouteHint() {
+  const hint = byId("add-route-hint");
+  const useProxy = byId("add-route").value === "proxy";
+  const show = useProxy && !proxyConfigured;
+  hint.hidden = !show;
+  hint.textContent = show ? "Proxy is not configured on the engine. Switch to Direct if fetching fails." : "";
+}
+
+function loadSettings() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
+    const workerCount = [2, 4, 8, 12, 16, 24, 32].includes(Number(raw.workerCount))
+      ? Number(raw.workerCount)
+      : DEFAULT_SETTINGS.workerCount;
+    const defaultRoute = raw.defaultRoute === "proxy" ? "proxy" : "direct";
+    const rememberFilters = raw.rememberFilters !== false;
+    const autoSelectNew = raw.autoSelectNew !== false;
+    return { workerCount, defaultRoute, rememberFilters, autoSelectNew };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+function saveSettings() {
+  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* ignore */ }
+}
+
+function loadSavedFilters() {
+  if (!settings.rememberFilters) return;
+  try {
+    const raw = JSON.parse(localStorage.getItem(FILTER_KEY) || "{}");
+    if (typeof raw.status === "string" && byId("status-filter").querySelector(`option[value="${raw.status}"]`)) {
+      byId("status-filter").value = raw.status;
+    }
+    if (typeof raw.sort === "string" && byId("sort-by").querySelector(`option[value="${raw.sort}"]`)) {
+      byId("sort-by").value = raw.sort;
+    }
+  } catch { /* ignore */ }
+}
+
+function saveFilters() {
+  if (!settings.rememberFilters) {
+    try { localStorage.removeItem(FILTER_KEY); } catch { /* ignore */ }
+    return;
+  }
+  try {
+    localStorage.setItem(FILTER_KEY, JSON.stringify({
+      status: byId("status-filter").value,
+      sort: byId("sort-by").value
+    }));
+  } catch { /* ignore */ }
+}
+
+function setDiagPill(el, text, variant) {
+  el.textContent = text;
+  el.classList.remove("ok", "warn");
+  if (variant) el.classList.add(variant);
+}
+
+function syncSettingsUI() {
+  byId("setting-workers").value = String(settings.workerCount);
+  byId("setting-route").value = settings.defaultRoute;
+  byId("setting-remember-filters").checked = settings.rememberFilters;
+  byId("setting-auto-select").checked = settings.autoSelectNew;
+
+  if (online && engineHealth) {
+    const name = engineHealth.engine || "IntClip Rust Engine";
+    const version = engineHealth.version ? ` v${engineHealth.version}` : "";
+    byId("setting-engine-info").textContent = `${name}${version}`;
+    byId("setting-engine-info").title = engineUrl;
+  } else if (online) {
+    byId("setting-engine-info").textContent = "Connected";
+  } else {
+    byId("setting-engine-info").textContent = "Offline";
+  }
+
+  if (online) {
+    setDiagPill(
+      byId("setting-proxy-status"),
+      proxyConfigured ? "Configured" : "Not configured",
+      proxyConfigured ? "ok" : "warn"
+    );
+    setDiagPill(
+      byId("setting-ytdlp-status"),
+      ytdlpAvailable ? "Available" : "Not installed",
+      ytdlpAvailable ? "ok" : "warn"
+    );
+  } else {
+    setDiagPill(byId("setting-proxy-status"), "Unknown", null);
+    setDiagPill(byId("setting-ytdlp-status"), "Unknown", null);
+  }
+  const installBtn = byId("setting-install-ytdlp");
+  if (!installingYtdlp) {
+    installBtn.disabled = false;
+    installBtn.textContent = ytdlpAvailable ? "Update" : "Install";
+    installBtn.classList.toggle("primary", ytdlpAvailable === false);
+  }
+  byId("setting-ytdlp-note").hidden = ytdlpAvailable !== false;
+}
+
+function formatEta(seconds) {
+  if (seconds == null || !Number.isFinite(Number(seconds))) return "";
+  const total = Math.max(0, Math.round(Number(seconds)));
+  if (total < 60) return `~${total}s left`;
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `~${m}m ${s}s left`;
+}
+
+function updateYtdlpProgress(payload) {
+  const box = byId("setting-ytdlp-progress-box");
+  if (!installingYtdlp || !payload) return;
+  box.hidden = false;
+  const downloaded = Number(payload.downloaded) || 0;
+  const total = Number(payload.total) || 0;
+  const speed = Number(payload.speed) || 0;
+  const pct = total > 0 ? Math.max(0, Math.min(100, Math.round(Number(payload.percent) || 0))) : 0;
+
+  const progress = byId("setting-ytdlp-progress");
+  if (total > 0) {
+    progress.max = 100;
+    progress.value = pct;
+    byId("setting-ytdlp-pct").textContent = `${pct}%`;
+  } else {
+    progress.removeAttribute("value");
+    byId("setting-ytdlp-pct").textContent = formatSize(downloaded);
+  }
+
+  const parts = [];
+  parts.push(total > 0 ? `${formatSize(downloaded)} / ${formatSize(total)}` : formatSize(downloaded));
+  if (speed > 0) parts.push(`${formatSize(speed)}/s`);
+  const eta = formatEta(payload.etaSeconds);
+  if (eta) parts.push(eta);
+  byId("setting-ytdlp-stats").textContent = parts.join(" · ");
+}
+
+async function installYtdlp() {
+  if (installingYtdlp) return;
+  installingYtdlp = true;
+  const btn = byId("setting-install-ytdlp");
+  const feedback = byId("setting-ytdlp-feedback");
+  const progressBox = byId("setting-ytdlp-progress-box");
+  btn.disabled = true;
+  btn.textContent = "Installing…";
+  feedback.classList.remove("ok", "error");
+  feedback.hidden = true;
+  byId("setting-ytdlp-progress").value = 0;
+  byId("setting-ytdlp-pct").textContent = "0%";
+  byId("setting-ytdlp-stats").textContent = "Connecting to GitHub releases…";
+  progressBox.hidden = false;
+  try {
+    const res = await invoke("install_ytdlp");
+    if (online) {
+      try {
+        const health = await call("GET", "/health");
+        engineHealth = health;
+        proxyConfigured = health?.proxyConfigured === true;
+        ytdlpAvailable = health?.ytdlpAvailable === true;
+      } catch {
+        ytdlpAvailable = true;
+      }
+    } else {
+      ytdlpAvailable = true;
+    }
+    const sizeText = res?.sizeBytes ? ` (${formatSize(res.sizeBytes)})` : "";
+    feedback.classList.add("ok");
+    feedback.textContent = `yt-dlp installed successfully${sizeText}. Ready to fetch YouTube and web URLs.`;
+    feedback.hidden = false;
+    byId("add-ytdlp-hint").hidden = true;
+  } catch (error) {
+    feedback.classList.add("error");
+    feedback.textContent = String(error);
+    feedback.hidden = false;
+  } finally {
+    installingYtdlp = false;
+    progressBox.hidden = true;
+    syncSettingsUI();
+  }
+}
+
+async function openSettingsView() {
+  settingsOpen = true;
+  byId("toolbar").hidden = true;
+  byId("downloads-view").hidden = true;
+  byId("bulk-bar").hidden = true;
+  byId("settings-view").hidden = false;
+  renderSelection();
+  if (online) {
+    try {
+      const health = await call("GET", "/health");
+      engineHealth = health;
+      proxyConfigured = health?.proxyConfigured === true;
+      ytdlpAvailable = health?.ytdlpAvailable === true;
+    } catch { /* keep previous state */ }
+  }
+  syncSettingsUI();
+  if (!installingYtdlp) byId("setting-ytdlp-feedback").hidden = true;
+}
+
+function closeSettingsView() {
+  if (!settingsOpen) return;
+  settingsOpen = false;
+  byId("settings-view").hidden = true;
+  byId("toolbar").hidden = false;
+  byId("downloads-view").hidden = false;
+  syncSelectionUI();
+  renderSelection();
+}
+
+async function checkEngineIp() {
+  const ipEl = byId("setting-ip");
+  const btn = byId("setting-check-ip");
+  if (!online) {
+    ipEl.textContent = "Engine offline";
+    return;
+  }
+  btn.disabled = true;
+  ipEl.textContent = "Checking…";
+  try {
+    const proxy = byId("setting-route").value === "proxy" ? "1" : "0";
+    const data = await call("GET", `/ip-check?proxy=${proxy}`);
+    ipEl.textContent = `${data.egressIp} (${data.route})`;
+  } catch (error) {
+    ipEl.textContent = String(error);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function resetAddDialog() {
+  addFetchSeq++;
+  addStream = null;
+  addNameEdited = false;
+  byId("add-url").value = "";
+  byId("add-name").value = "";
+  byId("add-quality").replaceChildren();
+  byId("add-thumbnail").replaceChildren(element("span", "▶"));
+  byId("add-host").textContent = "";
+  byId("add-quality-summary").textContent = "";
+  byId("add-loading").hidden = true;
+  byId("add-preview").hidden = true;
+  byId("add-error").hidden = true;
+  byId("add-error").textContent = "";
+  byId("add-fetch").disabled = false;
+  byId("add-fetch").textContent = "Fetch";
+  byId("add-start").disabled = true;
+  byId("add-start-label").textContent = "Download";
+  byId("add-route").value = settings.defaultRoute;
+  byId("add-workers").value = String(settings.workerCount);
+  updateAddRouteHint();
+}
+
+function formatDuration(seconds) {
+  const total = Math.floor(Number(seconds) || 0);
+  if (total <= 0) return "";
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  return h > 0
+    ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
+    : `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function openAddDialog() {
+  resetAddDialog();
+  byId("add-ytdlp-hint").hidden = ytdlpAvailable !== false;
+  byId("add-dialog").showModal();
+  byId("add-url").focus();
+}
+
+async function fetchStreamInfo() {
+  const url = byId("add-url").value.trim();
+  const check = validateStreamUrl(url);
+  if (!check.ok) {
+    byId("add-error").textContent = check.error;
+    byId("add-error").hidden = false;
+    byId("add-preview").hidden = true;
+    byId("add-start").disabled = true;
+    return;
+  }
+  if (!online) {
+    byId("add-error").textContent = "Engine is offline. Wait for it to connect and try again.";
+    byId("add-error").hidden = false;
+    return;
+  }
+
+  const seq = ++addFetchSeq;
+  const useProxy = byId("add-route").value === "proxy";
+  addStream = null;
+  byId("add-error").hidden = true;
+  byId("add-preview").hidden = true;
+  byId("add-loading").hidden = false;
+  byId("add-fetch").disabled = true;
+  byId("add-fetch").textContent = "Fetching…";
+  byId("add-start").disabled = true;
+
+  try {
+    const data = (await call("POST", "/qualities", { url, useProxy })) || {};
+    if (seq !== addFetchSeq) return;
+
+    const sourceType = data.sourceType === "web" ? "web" : "hls";
+    const resolvedUrl = typeof data.resolvedUrl === "string" && data.resolvedUrl ? data.resolvedUrl : url;
+    let thumbData = typeof data.thumbnail === "string" && data.thumbnail.startsWith("data:image/")
+      ? data.thumbnail
+      : null;
+
+    if (!thumbData && sourceType === "hls") {
+      try {
+        const thumbRes = await call("POST", "/thumbnail", { url: resolvedUrl, useProxy });
+        if (seq !== addFetchSeq) return;
+        if (typeof thumbRes?.thumbnail === "string" && thumbRes.thumbnail.startsWith("data:image/")) {
+          thumbData = thumbRes.thumbnail;
+        }
+      } catch { /* Preview is optional. */ }
+    }
+
+    const qualities = Array.isArray(data.qualities) && data.qualities.length
+      ? data.qualities
+      : [{ id: sourceType === "web" ? "web-best" : "source", label: "Auto · engine default" }];
+    const defaultQualityId = data.selectedId != null ? String(data.selectedId) : String(qualities[0].id ?? "");
+
+    const thumbBox = byId("add-thumbnail");
+    if (thumbData) {
+      const img = element("img");
+      img.alt = "Stream preview";
+      img.src = thumbData;
+      thumbBox.replaceChildren(img);
+    } else {
+      thumbBox.replaceChildren(element("span", "▶"));
+    }
+
+    const select = byId("add-quality");
+    select.replaceChildren(...qualities.map(q => {
+      const opt = element("option", q.label || q.id || "Auto");
+      opt.value = q.id == null ? "" : String(q.id);
+      return opt;
+    }));
+    select.value = defaultQualityId;
+    select.disabled = qualities.length < 2;
+
+    if (!addNameEdited || !byId("add-name").value.trim()) {
+      byId("add-name").value = (typeof data.title === "string" && data.title.trim())
+        ? data.title.trim()
+        : suggestFileName(url);
+      addNameEdited = false;
+    }
+
+    byId("add-host").textContent = data.extractor
+      ? `${data.extractor} · ${check.parsed.hostname}`
+      : check.parsed.hostname;
+    const summaryParts = [];
+    const duration = formatDuration(data.durationSecs);
+    if (duration) summaryParts.push(duration);
+    summaryParts.push(
+      qualities.length === 1
+        ? qualities[0].label || "Source playlist"
+        : `${qualities.length} qualities available`
+    );
+    byId("add-quality-summary").textContent = summaryParts.join(" · ");
+
+    addStream = { url, resolvedUrl, sourceType, host: check.parsed.hostname };
+    byId("add-preview").hidden = false;
+    byId("add-start").disabled = false;
+    updateAddRouteHint();
+  } catch (error) {
+    if (seq !== addFetchSeq) return;
+    byId("add-error").textContent = String(error);
+    byId("add-error").hidden = false;
+  } finally {
+    if (seq === addFetchSeq) {
+      byId("add-loading").hidden = true;
+      byId("add-fetch").disabled = false;
+      byId("add-fetch").textContent = "Fetch";
+    }
+  }
+}
+
+async function submitAddDownload() {
+  if (!addStream) return;
+  const startBtn = byId("add-start");
+  const url = addStream.resolvedUrl || byId("add-url").value.trim();
+  const outputName = byId("add-name").value.trim() || suggestFileName(url);
+  const qualityId = byId("add-quality").value || undefined;
+  const useProxy = byId("add-route").value === "proxy";
+  const concurrency = Number(byId("add-workers").value) || 8;
+
+  startBtn.disabled = true;
+  byId("add-start-label").textContent = "Starting…";
+  byId("add-error").hidden = true;
+  try {
+    const result = await call("POST", "/download", {
+      url,
+      sourceType: addStream.sourceType,
+      concurrency,
+      outputName,
+      qualityId,
+      useProxy
+    });
+    byId("add-dialog").close();
+    await refreshJobs();
+    if (result?.id && settings.autoSelectNew) selectJob(result.id);
+  } catch (error) {
+    byId("add-error").textContent = String(error);
+    byId("add-error").hidden = false;
+    startBtn.disabled = false;
+    byId("add-start-label").textContent = "Download";
+  }
+}
+
+byId("refresh").addEventListener("click", () => refreshJobs(true));
+byId("settings-open").addEventListener("click", openSettingsView);
+byId("settings-back").addEventListener("click", closeSettingsView);
+byId("setting-workers").addEventListener("change", event => {
+  settings.workerCount = Number(event.target.value) || DEFAULT_SETTINGS.workerCount;
+  saveSettings();
+});
+byId("setting-route").addEventListener("change", event => {
+  settings.defaultRoute = event.target.value === "proxy" ? "proxy" : "direct";
+  byId("setting-ip").textContent = "Not checked";
+  saveSettings();
+});
+byId("setting-remember-filters").addEventListener("change", event => {
+  settings.rememberFilters = event.target.checked;
+  saveSettings();
+  saveFilters();
+});
+byId("setting-auto-select").addEventListener("change", event => {
+  settings.autoSelectNew = event.target.checked;
+  saveSettings();
+});
+byId("setting-check-ip").addEventListener("click", checkEngineIp);
+byId("setting-install-ytdlp").addEventListener("click", installYtdlp);
+byId("settings-reset").addEventListener("click", () => {
+  settings = { ...DEFAULT_SETTINGS };
+  saveSettings();
+  saveFilters();
+  byId("setting-ip").textContent = "Not checked";
+  syncSettingsUI();
+});
+byId("add-open").addEventListener("click", openAddDialog);
+byId("add-close").addEventListener("click", () => byId("add-dialog").close());
+byId("add-cancel").addEventListener("click", () => byId("add-dialog").close());
+byId("add-dialog").addEventListener("close", resetAddDialog);
+byId("add-fetch-form").addEventListener("submit", event => {
+  event.preventDefault();
+  fetchStreamInfo();
+});
+byId("add-url").addEventListener("input", () => {
+  if (addStream && byId("add-url").value.trim() !== addStream.url) {
+    addFetchSeq++;
+    addStream = null;
+    byId("add-preview").hidden = true;
+    byId("add-start").disabled = true;
+  }
+  byId("add-error").hidden = true;
+});
+byId("add-name").addEventListener("input", () => { addNameEdited = true; });
+byId("add-route").addEventListener("change", () => {
+  updateAddRouteHint();
+  if (byId("add-url").value.trim() && (addStream || !byId("add-error").hidden)) {
+    fetchStreamInfo();
+  }
+});
+byId("add-start").addEventListener("click", submitAddDownload);
+byId("search").addEventListener("input", renderJobs);
+byId("status-filter").addEventListener("change", () => {
+  saveFilters();
+  renderJobs();
+});
+byId("sort-by").addEventListener("change", () => {
+  saveFilters();
+  renderJobs();
+});
+byId("reset-filters").addEventListener("click", () => {
+  byId("search").value = "";
+  byId("status-filter").value = "all";
+  saveFilters();
+  renderJobs();
+});
+byId("select-all").addEventListener("change", event => {
+  const checked = event.target.checked;
+  for (const id of getVisibleIds()) {
+    if (checked) checkedIds.add(id);
+    else checkedIds.delete(id);
+  }
+  lastCheckedId = null;
+  syncSelectionUI();
+});
+byId("bulk-clear").addEventListener("click", () => {
+  checkedIds.clear();
+  lastCheckedId = null;
+  syncSelectionUI();
+});
+byId("bulk-delete").addEventListener("click", () => {
+  openDelete([...checkedIds]);
+});
+byId("bulk-cancel").addEventListener("click", async () => {
+  const targets = [...checkedIds]
+    .map(id => jobs.find(item => item.id === id))
+    .filter(job => job && active(job));
+  if (!targets.length) return;
+  const btn = byId("bulk-cancel");
+  btn.disabled = true;
+  const errors = [];
+  for (const job of targets) {
+    try { await call("POST", `/jobs/${job.id}/cancel`, {}); }
+    catch (error) { errors.push(String(error)); }
+  }
+  btn.disabled = false;
+  if (errors.length) message(errors[0]);
+  await refreshJobs();
+});
+byId("delete-dismiss").addEventListener("click", () => byId("delete-dialog").close());
+byId("delete-dialog").addEventListener("close", () => { deleteIds = []; });
+byId("delete-confirm").addEventListener("click", async () => {
+  const ids = [...deleteIds];
+  if (!ids.length) return;
+  const deleteFile = byId("delete-file").checked;
+  byId("delete-confirm").disabled = true;
+  const errors = [];
+  for (const id of ids) {
+    try {
+      await invoke("delete_job", { id, deleteFile });
+      checkedIds.delete(id);
+    } catch (error) {
+      errors.push(String(error));
+    }
+  }
+  byId("delete-confirm").disabled = false;
+  if (errors.length) {
+    byId("delete-error").textContent = errors.length === 1
+      ? errors[0]
+      : `${errors.length} failed: ${errors[0]}`;
+    byId("delete-error").hidden = false;
+    await refreshJobs();
+  } else {
     byId("delete-dialog").close();
     await refreshJobs();
-  } catch (error) {
-    byId("delete-error").textContent = String(error);
-    byId("delete-error").hidden = false;
   }
-  finally { byId("delete-confirm").disabled = false; }
 });
+
 byId("close-details").addEventListener("click", () => selectJob(null));
+byId("detail-play").addEventListener("click", async () => {
+  const id = selectedId;
+  if (!id) return;
+  try { await invoke("play_job", { id }); }
+  catch (error) { message(error); }
+});
 byId("show-folder").addEventListener("click", async () => {
   const id = selectedId;
   if (!id) return;
   try { await invoke("show_in_folder", { id }); }
   catch (error) { message(error); }
+});
+byId("detail-delete").addEventListener("click", () => {
+  if (selectedId) openDelete(selectedId);
 });
 byId("cancel-job").addEventListener("click", async () => {
   const id = selectedId;
@@ -278,6 +1183,14 @@ byId("cancel-job").addEventListener("click", async () => {
   } catch (error) { message(error); }
   finally { byId("cancel-job").disabled = false; }
 });
+
+document.addEventListener("keydown", event => {
+  if (event.key !== "Escape") return;
+  if (byId("delete-dialog").open || byId("close-dialog").open || byId("add-dialog").open) return;
+  if (settingsOpen) closeSettingsView();
+  else if (selectedId) selectJob(null);
+});
+
 byId("stay").addEventListener("click", () => byId("close-dialog").close());
 byId("quit").addEventListener("click", () => quit(true));
 
@@ -303,6 +1216,11 @@ async function quit(cancel) {
 }
 
 async function initialize() {
+  loadSavedFilters();
+  syncSettingsUI();
+  await listen("intclip-ytdlp-progress", event => {
+    updateYtdlpProgress(event.payload);
+  });
   await listen("intclip-close-requested", async () => {
     if (closing || byId("close-dialog").open) return;
     await refreshJobs();
@@ -316,6 +1234,13 @@ async function initialize() {
     byId("engine-status").textContent = "Engine connected";
     byId("engine-status").title = url;
     byId("engine-status").classList.add("online");
+    try {
+      const health = await call("GET", "/health");
+      engineHealth = health;
+      proxyConfigured = health?.proxyConfigured === true;
+      ytdlpAvailable = health?.ytdlpAvailable === true;
+    } catch { engineHealth = null; proxyConfigured = false; ytdlpAvailable = null; }
+    syncSettingsUI();
     await refreshJobs();
     setInterval(refreshJobs, 1000);
   } catch (error) {
