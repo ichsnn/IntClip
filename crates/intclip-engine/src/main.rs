@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ENGINE_NAME: &str = "IntClip Rust Engine";
@@ -22,8 +22,16 @@ type Cancels = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
 struct App {
     jobs: Jobs,
     cancels: Cancels,
+    data_dir: PathBuf,
     job_dir: PathBuf,
-    output_dir: PathBuf,
+    default_output_dir: PathBuf,
+    output_dir: RwLock<PathBuf>,
+}
+
+impl App {
+    fn output_dir(&self) -> PathBuf {
+        self.output_dir.read().unwrap().clone()
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -33,9 +41,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = std::env::var_os("INTCLIP_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?.join("downloads"));
-    let output_dir = std::env::var_os("INTCLIP_OUTPUT_DIR")
+    let default_output_dir = std::env::var_os("INTCLIP_OUTPUT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| data_dir.clone());
+    let output_dir = load_configured_output_dir(&data_dir).unwrap_or_else(|| default_output_dir.clone());
     let job_dir = data_dir.join(".jobs");
     fs::create_dir_all(&job_dir)?;
     fs::create_dir_all(&data_dir)?;
@@ -53,7 +62,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let legacy_dir = std::env::var_os("INTCLIP_LEGACY_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?.join("downloads"));
-    let app = Arc::new(load_app(job_dir, output_dir, &legacy_dir)?);
+    let app = Arc::new(load_app(
+        data_dir.clone(),
+        job_dir,
+        default_output_dir,
+        output_dir,
+        &legacy_dir,
+    )?);
     if std::env::var("INTCLIP_WATCH_PARENT_STDIN").is_ok_and(|v| v == "1") {
         let cancels = Arc::clone(&app.cancels);
         std::thread::spawn(move || {
@@ -90,7 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::write(path, json!({"host":"127.0.0.1","port":actual_port,"runtime":"rust","version":ENGINE_VERSION}).to_string())?;
     }
     println!("[engine] {ENGINE_NAME} {ENGINE_VERSION} listening at http://127.0.0.1:{actual_port}");
-    println!("[engine] output directory: {}", app.output_dir.display());
+    println!("[engine] output directory: {}", app.output_dir().display());
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
@@ -108,7 +123,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn load_app(
+    data_dir: PathBuf,
     job_dir: PathBuf,
+    default_output_dir: PathBuf,
     output_dir: PathBuf,
     legacy_dir: &Path,
 ) -> Result<App, Box<dyn std::error::Error>> {
@@ -117,9 +134,34 @@ fn load_app(
     Ok(App {
         jobs: Arc::new(Mutex::new(jobs)),
         cancels: Arc::new(Mutex::new(HashMap::new())),
+        data_dir,
         job_dir,
-        output_dir,
+        default_output_dir,
+        output_dir: RwLock::new(output_dir),
     })
+}
+
+fn config_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("config.json")
+}
+
+fn load_configured_output_dir(data_dir: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(config_path(data_dir)).ok()?;
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    let dir = parsed["outputDir"].as_str()?.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(dir))
+}
+
+fn save_configured_output_dir(data_dir: &Path, output_dir: Option<&Path>) -> std::io::Result<()> {
+    let path = config_path(data_dir);
+    let value = match output_dir {
+        Some(dir) => json!({ "outputDir": dir.to_string_lossy() }),
+        None => json!({ "outputDir": Value::Null }),
+    };
+    fs::write(path, value.to_string())
 }
 
 fn restore_records(
@@ -287,16 +329,31 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
                 "engine": ENGINE_NAME,
                 "version": ENGINE_VERSION,
                 "proxyConfigured": std::env::var("HLS_PROXY_URL").is_ok(),
-                "ytdlpAvailable": web::find_ytdlp().is_some()
+                "ytdlpAvailable": web::find_ytdlp().is_some(),
+                "outputDir": app.output_dir().to_string_lossy()
             }),
         );
     }
+    if method == "GET" && path == "/settings" {
+        return response(
+            &mut stream,
+            200,
+            json!({
+                "outputDir": app.output_dir().to_string_lossy(),
+                "defaultOutputDir": app.default_output_dir.to_string_lossy()
+            }),
+        );
+    }
+    if method == "POST" && path == "/settings" {
+        return update_settings(&mut stream, &payload, &app);
+    }
     if method == "GET" && path == "/jobs" {
+        let output_dir = app.output_dir();
         let mut list: Vec<_> = app.jobs.lock().unwrap().values().cloned().collect();
         list.sort_by_key(|j| std::cmp::Reverse(j["createdAt"].as_u64().unwrap_or(0)));
         let list: Vec<_> = list
             .into_iter()
-            .map(|j| public_job(&j, &app.output_dir))
+            .map(|j| public_job(&j, &output_dir))
             .collect();
         return response(&mut stream, 200, json!({"jobs":list}));
     }
@@ -333,9 +390,10 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
             }
         }
         if method == "GET" {
+            let output_dir = app.output_dir();
             let job = app.jobs.lock().unwrap().get(id).cloned();
             return match job {
-                Some(j) => response(&mut stream, 200, public_job(&j, &app.output_dir)),
+                Some(j) => response(&mut stream, 200, public_job(&j, &output_dir)),
                 None => response(&mut stream, 404, json!({"error":"Job tidak ditemukan."})),
             };
         }
@@ -698,7 +756,14 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
         }
         drop(j);
         println!("[job {id}] egress check passed; resolving playlist");
-        let out = app.output_dir.join(format!(
+        let target_output_dir = p["outputDir"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| app.output_dir());
+        let _ = fs::create_dir_all(&target_output_dir);
+        let out = target_output_dir.join(format!(
             "{id}-{}.mp4",
             safe_name(p["outputName"].as_str().unwrap_or("hls-video"))
         ));
@@ -771,7 +836,7 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
         }
         let req = DownloadRequest {
             playlist_url: p["url"].as_str().unwrap_or_default().into(),
-            output_dir: app.output_dir.clone(),
+            output_dir: target_output_dir.clone(),
             file_name: out.file_name().unwrap().to_string_lossy().into_owned(),
             selected_quality_id: p["qualityId"].as_str().map(str::to_owned),
             ffmpeg_path: None,
@@ -897,7 +962,52 @@ fn cancel_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     j["finishedAt"] = json!(now());
     persist(&a.job_dir, j).ok();
     println!("[job {id}] cancellation requested");
-    response(s, 200, public_job(j, &a.output_dir))
+    response(s, 200, public_job(j, &a.output_dir()))
+}
+fn update_settings(s: &mut TcpStream, p: &Value, a: &App) -> std::io::Result<()> {
+    let next_dir = match &p["outputDir"] {
+        Value::Null => None,
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        }
+        _ => {
+            return response(
+                s,
+                400,
+                json!({"error":"outputDir must be a folder path string or null."}),
+            );
+        }
+    };
+    let resolved = next_dir.clone().unwrap_or_else(|| a.default_output_dir.clone());
+    if let Err(err) = fs::create_dir_all(&resolved) {
+        return response(
+            s,
+            400,
+            json!({"error":format!("Cannot create or access folder: {err}")}),
+        );
+    }
+    if let Err(err) = save_configured_output_dir(&a.data_dir, next_dir.as_deref()) {
+        return response(
+            s,
+            500,
+            json!({"error":format!("Failed saving engine settings: {err}")}),
+        );
+    }
+    *a.output_dir.write().unwrap() = resolved.clone();
+    println!("[engine] output directory updated: {}", resolved.display());
+    response(
+        s,
+        200,
+        json!({
+            "outputDir": resolved.to_string_lossy(),
+            "defaultOutputDir": a.default_output_dir.to_string_lossy()
+        }),
+    )
 }
 fn delete_job(s: &mut TcpStream, id: &str, a: &App, delete_file: bool) -> std::io::Result<()> {
     let mut jobs = a.jobs.lock().unwrap();
@@ -916,7 +1026,8 @@ fn delete_job(s: &mut TcpStream, id: &str, a: &App, delete_file: bool) -> std::i
     }
     let should_delete_file = delete_file && j["status"] == "completed";
     if should_delete_file {
-        let output_path = job_output_path(j, &a.output_dir);
+        let output_dir = a.output_dir();
+        let output_path = job_output_path(j, &output_dir);
         if let Some(output_path) = output_path.filter(|path| path.is_file()) {
             if let Err(error) = fs::remove_file(output_path) {
                 return response(
@@ -948,7 +1059,8 @@ fn serve_file(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
         return response(s, 404, json!({"error":"File belum tersedia."}));
     }
     let filename = j["fileName"].as_str().unwrap_or("video.mp4");
-    let Some(path) = job_output_path(j, &a.output_dir) else {
+    let output_dir = a.output_dir();
+    let Some(path) = job_output_path(j, &output_dir) else {
         return response(s, 404, json!({"error":"File tidak ditemukan."}));
     };
     let Ok(mut f) = File::open(&path) else {
