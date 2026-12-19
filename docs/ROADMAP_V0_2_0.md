@@ -64,10 +64,10 @@ Eliminate the biggest onboarding barrier for new Windows users by letting IntCli
   - Unify the first-run onboarding dialog into **Setup Media Tools** covering required FFmpeg (when missing) and optional `yt-dlp`.
 
 ### Verification Checklist
-- [ ] Unit tests covering resolution precedence (`env` → `managed` → `path` → `missing`).
-- [ ] Verify `ffmpeg_path` is passed to `intclip-hls` and `--ffmpeg-location` is passed to `yt-dlp`.
-- [ ] End-to-end test installing FFmpeg when absent from `PATH` and remuxing a sample HLS stream to MP4.
-- [ ] Portable mode test confirming binaries land inside `.\data\bin\` (or fall back cleanly when read-only).
+- [x] Unit tests covering resolution precedence (`env` → `managed` → `path` → `missing`).
+- [x] Verify `ffmpeg_path` is passed to `intclip-hls` and `--ffmpeg-location` is passed to `yt-dlp`.
+- [x] End-to-end test installing FFmpeg when absent from `PATH` and remuxing a sample HLS stream to MP4.
+- [x] Portable mode test confirming binaries land inside `.\data\bin\` (or fall back cleanly when read-only).
 
 ---
 

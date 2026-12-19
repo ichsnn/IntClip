@@ -468,6 +468,11 @@ impl HlsAdapter {
         let ffmpeg = std::env::var_os("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".into());
         let ffmpeg = request.ffmpeg_path.as_deref().unwrap_or(Path::new(&ffmpeg));
         let mut command = Command::new(ffmpeg);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
         command.args(["-hide_banner", "-loglevel", "error", "-y"]);
         for (_, path) in &joined {
             command.arg("-i").arg(path);
@@ -514,6 +519,107 @@ impl HlsAdapter {
             downloaded_bytes: downloaded_bytes.load(Ordering::Relaxed),
             selected_quality_label: quality_label,
         })
+    }
+    pub fn preview_with_ffmpeg(
+        &self,
+        playlist: &str,
+        context: &OperationContext,
+        ffmpeg_path: Option<&Path>,
+    ) -> Result<Option<String>, HlsError> {
+        context.validate().map_err(HlsError::Core)?;
+        let client = make_client(context)?;
+        let master_url = validate_source_url(playlist)?;
+        let text = fetch_text(&client, playlist, &HashMap::new())?;
+        let mut media_text = text;
+        let mut media_url = master_url;
+        for _ in 0..2 {
+            let Inspection::Master { qualities, .. } = parse_playlist(&media_text)? else {
+                break;
+            };
+            let quality = qualities.first().ok_or(HlsError::MissingVariantUri)?;
+            let url = resolve_url(&media_url, &quality.uri)?;
+            media_url =
+                reqwest::Url::parse(&url).map_err(|error| HlsError::Network(error.to_string()))?;
+            media_text = fetch_text(&client, &url, &HashMap::new())?;
+        }
+        let Inspection::Media(media) = parse_playlist(&media_text)? else {
+            return Err(HlsError::InvalidPlaylist);
+        };
+        let segment = media.segments.first().ok_or(HlsError::MissingSegmentUri)?;
+        let mut sample = fetch_bytes(&client, &resolve_url(&media_url, &segment.uri)?)?;
+        let is_fmp4 = media.init_segment.is_some();
+        if let Some(init_uri) = media.init_segment {
+            let init = fetch_bytes(&client, &resolve_url(&media_url, &init_uri)?)?;
+            let mut combined = init;
+            combined.append(&mut sample);
+            sample = combined;
+        }
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let work_dir =
+            std::env::temp_dir().join(format!("intclip-preview-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&work_dir).map_err(io_error)?;
+        let sample_path = work_dir.join(if is_fmp4 { "sample.mp4" } else { "sample.ts" });
+        let result = (|| {
+            fs::write(&sample_path, sample).map_err(io_error)?;
+            let seek = segment
+                .duration_seconds
+                .map(|duration| duration.min(2.0).max(0.0) / 2.0)
+                .unwrap_or(1.0);
+            let fallback_ffmpeg =
+                std::env::var_os("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".into());
+            let ffmpeg = ffmpeg_path.unwrap_or_else(|| Path::new(&fallback_ffmpeg));
+            let mut command = Command::new(ffmpeg);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x08000000);
+            }
+            let output = command
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(&sample_path)
+                .arg("-ss")
+                .arg(seek.to_string())
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-an",
+                    "-vf",
+                    "scale=480:-2,format=yuvj420p",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "pipe:1",
+                ])
+                .output()
+                .map_err(|error| {
+                    HlsError::Ffmpeg(format!(
+                        "Tidak dapat membuat thumbnail video: {}",
+                        ffmpeg_start_message(error)
+                    ))
+                })?;
+            if !output.status.success() || output.stdout.is_empty() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let detail = if stderr.is_empty() {
+                    "frame tidak tersedia"
+                } else {
+                    stderr.trim()
+                };
+                return Err(HlsError::Ffmpeg(format!(
+                    "Tidak dapat membuat thumbnail video: {}",
+                    tail_chars(detail, 500)
+                )));
+            }
+            Ok(Some(format!(
+                "data:image/jpeg;base64,{}",
+                base64_encode(&output.stdout)
+            )))
+        })();
+        let _ = fs::remove_dir_all(&work_dir);
+        result
     }
 }
 
@@ -789,92 +895,7 @@ impl SourceAdapter for HlsAdapter {
         playlist: &str,
         context: &OperationContext,
     ) -> Result<Option<String>, HlsError> {
-        context.validate().map_err(HlsError::Core)?;
-        let client = make_client(context)?;
-        let master_url = validate_source_url(playlist)?;
-        let text = fetch_text(&client, playlist, &HashMap::new())?;
-        let mut media_text = text;
-        let mut media_url = master_url;
-        for _ in 0..2 {
-            let Inspection::Master { qualities, .. } = parse_playlist(&media_text)? else {
-                break;
-            };
-            let quality = qualities.first().ok_or(HlsError::MissingVariantUri)?;
-            let url = resolve_url(&media_url, &quality.uri)?;
-            media_url =
-                reqwest::Url::parse(&url).map_err(|error| HlsError::Network(error.to_string()))?;
-            media_text = fetch_text(&client, &url, &HashMap::new())?;
-        }
-        let Inspection::Media(media) = parse_playlist(&media_text)? else {
-            return Err(HlsError::InvalidPlaylist);
-        };
-        let segment = media.segments.first().ok_or(HlsError::MissingSegmentUri)?;
-        let mut sample = fetch_bytes(&client, &resolve_url(&media_url, &segment.uri)?)?;
-        let is_fmp4 = media.init_segment.is_some();
-        if let Some(init_uri) = media.init_segment {
-            let init = fetch_bytes(&client, &resolve_url(&media_url, &init_uri)?)?;
-            let mut combined = init;
-            combined.append(&mut sample);
-            sample = combined;
-        }
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let work_dir =
-            std::env::temp_dir().join(format!("intclip-preview-{}-{nonce}", std::process::id()));
-        fs::create_dir_all(&work_dir).map_err(io_error)?;
-        let sample_path = work_dir.join(if is_fmp4 { "sample.mp4" } else { "sample.ts" });
-        let result = (|| {
-            fs::write(&sample_path, sample).map_err(io_error)?;
-            let seek = segment
-                .duration_seconds
-                .map(|duration| duration.min(2.0).max(0.0) / 2.0)
-                .unwrap_or(1.0);
-            let ffmpeg = std::env::var_os("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".into());
-            let output = Command::new(ffmpeg)
-                .args(["-hide_banner", "-loglevel", "error", "-i"])
-                .arg(&sample_path)
-                .arg("-ss")
-                .arg(seek.to_string())
-                .args([
-                    "-frames:v",
-                    "1",
-                    "-an",
-                    "-vf",
-                    "scale=480:-2,format=yuvj420p",
-                    "-f",
-                    "image2pipe",
-                    "-vcodec",
-                    "mjpeg",
-                    "pipe:1",
-                ])
-                .output()
-                .map_err(|error| {
-                    HlsError::Ffmpeg(format!(
-                        "Tidak dapat membuat thumbnail video: {}",
-                        ffmpeg_start_message(error)
-                    ))
-                })?;
-            if !output.status.success() || output.stdout.is_empty() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let detail = if stderr.is_empty() {
-                    "frame tidak tersedia"
-                } else {
-                    stderr.trim()
-                };
-                return Err(HlsError::Ffmpeg(format!(
-                    "Tidak dapat membuat thumbnail video: {}",
-                    tail_chars(detail, 500)
-                )));
-            }
-            Ok(Some(format!(
-                "data:image/jpeg;base64,{}",
-                base64_encode(&output.stdout)
-            )))
-        })();
-        let _ = fs::remove_dir_all(&work_dir);
-        result
+        self.preview_with_ffmpeg(playlist, context, None)
     }
 
     fn download(

@@ -4,7 +4,7 @@ use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,6 +45,10 @@ impl Drop for EngineProcess {
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_UPDATE_REPO: &str = "ichsnn/IntClip";
+const DEFAULT_BTBN_FFMPEG_URL: &str =
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
+const GYAN_FFMPEG_RELEASE_API: &str =
+    "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest";
 
 #[derive(Default, Clone)]
 struct DesktopState(Arc<Mutex<Option<EngineProcess>>>);
@@ -60,6 +64,7 @@ fn main() {
             delete_job,
             show_in_folder,
             install_ytdlp,
+            install_ffmpeg,
             check_app_update,
             install_app_update,
             open_external_url,
@@ -145,7 +150,7 @@ async fn job_thumbnail(state: State<'_, DesktopState>, id: String) -> Result<Vec
         let path = job["output"]["path"]
             .as_str()
             .ok_or("Output path is unavailable.")?;
-        let ffmpeg = std::env::var_os("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".into());
+        let ffmpeg = resolve_ffmpeg_bin();
         let mut command = Command::new(ffmpeg);
         command
             .args([
@@ -556,6 +561,295 @@ async fn open_download_folder(
     .map_err(|e| e.to_string())?
 }
 
+fn emit_tool_progress(
+    app: &tauri::AppHandle,
+    event_name: &str,
+    phase: &str,
+    downloaded: u64,
+    total: u64,
+    speed: u64,
+    eta_seconds: Option<u64>,
+) {
+    let percent = if total > 0 {
+        ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let _ = app.emit(
+        event_name,
+        json!({
+            "phase": phase,
+            "downloaded": downloaded,
+            "total": total,
+            "percent": percent,
+            "speed": speed,
+            "etaSeconds": eta_seconds
+        }),
+    );
+}
+
+fn progress_metrics(downloaded: u64, total: u64, started: Instant) -> (u64, Option<u64>) {
+    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+    let speed = (downloaded as f64 / elapsed) as u64;
+    let eta_seconds = if total > downloaded && speed > 0 {
+        Some(((total - downloaded) as f64 / speed as f64).ceil() as u64)
+    } else {
+        None
+    };
+    (speed, eta_seconds)
+}
+
+fn download_file_with_progress(
+    client: &Client,
+    download_url: &str,
+    tmp_path: &Path,
+    part_dir: &Path,
+    part_prefix: &str,
+    label: &str,
+    on_progress: &(impl Fn(u64, u64, u64, Option<u64>) + Send + Sync),
+) -> Result<u64, String> {
+    let head = client
+        .head(download_url)
+        .header("User-Agent", "IntClip-Desktop")
+        .send()
+        .ok()
+        .filter(|r| r.status().is_success());
+    let head_total = head
+        .as_ref()
+        .and_then(|r| {
+            r.headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .or_else(|| r.content_length())
+        })
+        .unwrap_or(0);
+    let supports_range = head.as_ref().is_some_and(|r| {
+        r.headers()
+            .get("accept-ranges")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("bytes"))
+    });
+
+    let mut try_parallel = supports_range && head_total >= 2_000_000;
+    if try_parallel {
+        let final_url = head.as_ref().unwrap().url().clone();
+        let workers: u64 = 4;
+        let chunk_size = head_total.div_ceil(workers);
+        let part_paths: Vec<PathBuf> = (0..workers)
+            .map(|i| part_dir.join(format!("{part_prefix}.{}.part{i}", std::process::id())))
+            .collect();
+        let cleanup_parts = || {
+            for p in &part_paths {
+                let _ = fs::remove_file(p);
+            }
+        };
+
+        let shared_downloaded = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let fallback_single = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+
+        let results: Vec<Result<(), String>> = thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|i| {
+                    let start = i * chunk_size;
+                    let end = ((i + 1) * chunk_size - 1).min(head_total - 1);
+                    let part_path = &part_paths[i as usize];
+                    let client = &client;
+                    let final_url = &final_url;
+                    let shared_downloaded = Arc::clone(&shared_downloaded);
+                    let failed = Arc::clone(&failed);
+                    let fallback_single = Arc::clone(&fallback_single);
+                    let last_emit = Arc::clone(&last_emit);
+                    s.spawn(move || -> Result<(), String> {
+                        if start > end {
+                            return Ok(());
+                        }
+                        let mut resp = client
+                            .get(final_url.clone())
+                            .header("User-Agent", "IntClip-Desktop")
+                            .header("Range", format!("bytes={start}-{end}"))
+                            .send()
+                            .map_err(|e| format!("Failed to download {label}: {e}"))?;
+                        if resp.status().as_u16() == 200 {
+                            fallback_single.store(true, Ordering::Relaxed);
+                            failed.store(true, Ordering::Relaxed);
+                            return Err("Server ignored Range header.".into());
+                        }
+                        if resp.status().as_u16() != 206 {
+                            return Err(format!(
+                                "Failed to download {label} (HTTP {}).",
+                                resp.status().as_u16()
+                            ));
+                        }
+                        let file = File::create(part_path)
+                            .map_err(|e| format!("Failed creating temp part: {e}"))?;
+                        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+                        let mut buf = [0u8; 128 * 1024];
+                        loop {
+                            if failed.load(Ordering::Relaxed) {
+                                return Err("Download aborted.".into());
+                            }
+                            let n = resp
+                                .read(&mut buf)
+                                .map_err(|e| format!("Failed reading {label} download: {e}"))?;
+                            if n == 0 {
+                                break;
+                            }
+                            writer
+                                .write_all(&buf[..n])
+                                .map_err(|e| format!("Failed saving {label}: {e}"))?;
+                            let total_now =
+                                shared_downloaded.fetch_add(n as u64, Ordering::Relaxed)
+                                    + n as u64;
+                            if let Ok(mut guard) = last_emit.try_lock() {
+                                if guard.elapsed() >= Duration::from_millis(120) {
+                                    *guard = Instant::now();
+                                    let (speed, eta) = progress_metrics(total_now, head_total, started);
+                                    on_progress(total_now, head_total, speed, eta);
+                                }
+                            }
+                        }
+                        writer
+                            .flush()
+                            .map_err(|e| format!("Failed flushing {label} part: {e}"))?;
+                        Ok(())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(res) => {
+                        if res.is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                        }
+                        res
+                    }
+                    Err(_) => {
+                        failed.store(true, Ordering::Relaxed);
+                        Err("Download worker panicked.".into())
+                    }
+                })
+                .collect()
+        });
+
+        if fallback_single.load(Ordering::Relaxed) {
+            cleanup_parts();
+            let _ = fs::remove_file(tmp_path);
+            try_parallel = false;
+        } else if let Some(err) = results.into_iter().find_map(Result::err) {
+            cleanup_parts();
+            let _ = fs::remove_file(tmp_path);
+            return Err(err);
+        }
+
+        if try_parallel {
+            let out_file = File::create(tmp_path).map_err(|e| {
+                cleanup_parts();
+                format!("Failed creating temp file: {e}")
+            })?;
+            let mut out_writer = BufWriter::with_capacity(512 * 1024, out_file);
+            for part in &part_paths {
+                let mut f = File::open(part).map_err(|e| {
+                    cleanup_parts();
+                    let _ = fs::remove_file(tmp_path);
+                    format!("Failed reading {label} part: {e}")
+                })?;
+                if let Err(e) = std::io::copy(&mut f, &mut out_writer) {
+                    cleanup_parts();
+                    let _ = fs::remove_file(tmp_path);
+                    return Err(format!("Failed assembling {label}: {e}"));
+                }
+            }
+            out_writer.flush().map_err(|e| {
+                cleanup_parts();
+                let _ = fs::remove_file(tmp_path);
+                format!("Failed flushing {label} file: {e}")
+            })?;
+            cleanup_parts();
+            let downloaded = shared_downloaded.load(Ordering::Relaxed);
+            let total = head_total.max(downloaded);
+            let (speed, eta) = progress_metrics(downloaded, total, started);
+            on_progress(downloaded, total, speed, eta);
+            return Ok(downloaded);
+        }
+    }
+
+    let mut response = client
+        .get(download_url)
+        .header("User-Agent", "IntClip-Desktop")
+        .send()
+        .map_err(|e| format!("Failed to download {label}: {e}"))?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "Failed to download {label} (HTTP {}).",
+            response.status().as_u16()
+        ));
+    }
+
+    let total = response.content_length().unwrap_or(0);
+    let file = File::create(tmp_path).map_err(|e| format!("Failed creating temp file: {e}"))?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+
+    let started = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut buf = [0u8; 128 * 1024];
+    let mut downloaded: u64 = 0;
+
+    loop {
+        let n = response.read(&mut buf).map_err(|e| {
+            let _ = fs::remove_file(tmp_path);
+            format!("Failed reading {label} download: {e}")
+        })?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).map_err(|e| {
+            let _ = fs::remove_file(tmp_path);
+            format!("Failed saving {label}: {e}")
+        })?;
+        downloaded += n as u64;
+        if last_emit.elapsed() >= Duration::from_millis(120) {
+            last_emit = Instant::now();
+            let (speed, eta) = progress_metrics(downloaded, total, started);
+            on_progress(downloaded, total, speed, eta);
+        }
+    }
+    writer.flush().map_err(|e| {
+        let _ = fs::remove_file(tmp_path);
+        format!("Failed flushing {label} file: {e}")
+    })?;
+    drop(writer);
+
+    let final_total = total.max(downloaded);
+    let (speed, eta) = progress_metrics(downloaded, final_total, started);
+    on_progress(downloaded, final_total, speed, eta);
+    Ok(downloaded)
+}
+
+fn replace_file(src: &Path, dst: &Path, label: &str) -> Result<(), String> {
+    if let Err(first) = fs::rename(src, dst) {
+        if dst.exists() {
+            fs::remove_file(dst).map_err(|e| {
+                let _ = fs::remove_file(src);
+                format!("Could not replace existing {label} (is a download running?): {e}")
+            })?;
+            fs::rename(src, dst).map_err(|e| {
+                let _ = fs::remove_file(src);
+                format!("Could not finalize {label} install: {e}")
+            })?;
+        } else {
+            let _ = fs::remove_file(src);
+            return Err(format!("Could not finalize {label} install: {first}"));
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn install_ytdlp(app: tauri::AppHandle) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -582,226 +876,17 @@ async fn install_ytdlp(app: tauri::AppHandle) -> Result<Value, String> {
             .build()
             .map_err(|e| format!("HTTP client error: {e}"))?;
 
-        let emit_progress = |app: &tauri::AppHandle, downloaded: u64, total: u64, started: Instant| {
-            let elapsed = started.elapsed().as_secs_f64().max(0.05);
-            let speed = (downloaded as f64 / elapsed) as u64;
-            let percent = if total > 0 {
-                ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
-            } else {
-                0.0
-            };
-            let eta_seconds = if total > downloaded && speed > 0 {
-                Some(((total - downloaded) as f64 / speed as f64).ceil() as u64)
-            } else {
-                None
-            };
-            let _ = app.emit(
-                "intclip-ytdlp-progress",
-                json!({
-                    "downloaded": downloaded,
-                    "total": total,
-                    "percent": percent,
-                    "speed": speed,
-                    "etaSeconds": eta_seconds
-                }),
-            );
-        };
-
-        let head = client
-            .head(download_url)
-            .header("User-Agent", "IntClip-Desktop")
-            .send()
-            .ok()
-            .filter(|r| r.status().is_success());
-        let head_total = head
-            .as_ref()
-            .and_then(|r| r.content_length())
-            .unwrap_or(0);
-        let supports_range = head.as_ref().is_some_and(|r| {
-            r.headers()
-                .get("accept-ranges")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.eq_ignore_ascii_case("bytes"))
-        });
-
-        let mut downloaded: u64 = 0;
-
-        if supports_range && head_total >= 2_000_000 {
-            let final_url = head.as_ref().unwrap().url().clone();
-            let workers: u64 = 4;
-            let chunk_size = head_total.div_ceil(workers);
-            let part_paths: Vec<PathBuf> = (0..workers)
-                .map(|i| data_dir.join(format!("{asset_name}.{}.part{i}", std::process::id())))
-                .collect();
-            let cleanup_parts = || {
-                for p in &part_paths {
-                    let _ = fs::remove_file(p);
-                }
-            };
-
-            let shared_downloaded = Arc::new(AtomicU64::new(0));
-            let failed = Arc::new(AtomicBool::new(false));
-            let started = Instant::now();
-            let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
-
-            let results: Vec<Result<(), String>> = thread::scope(|s| {
-                let handles: Vec<_> = (0..workers)
-                    .map(|i| {
-                        let start = i * chunk_size;
-                        let end = ((i + 1) * chunk_size - 1).min(head_total - 1);
-                        let part_path = &part_paths[i as usize];
-                        let client = &client;
-                        let final_url = &final_url;
-                        let shared_downloaded = Arc::clone(&shared_downloaded);
-                        let failed = Arc::clone(&failed);
-                        let last_emit = Arc::clone(&last_emit);
-                        let app = &app;
-                        s.spawn(move || -> Result<(), String> {
-                            if start > end {
-                                return Ok(());
-                            }
-                            let mut resp = client
-                                .get(final_url.clone())
-                                .header("User-Agent", "IntClip-Desktop")
-                                .header("Range", format!("bytes={start}-{end}"))
-                                .send()
-                                .map_err(|e| format!("Failed to download yt-dlp: {e}"))?;
-                            if resp.status().as_u16() != 206 && !resp.status().is_success() {
-                                return Err(format!(
-                                    "Failed to download yt-dlp (HTTP {}).",
-                                    resp.status().as_u16()
-                                ));
-                            }
-                            let file = File::create(part_path)
-                                .map_err(|e| format!("Failed creating temp part: {e}"))?;
-                            let mut writer = BufWriter::with_capacity(256 * 1024, file);
-                            let mut buf = [0u8; 128 * 1024];
-                            loop {
-                                if failed.load(Ordering::Relaxed) {
-                                    return Err("Download aborted.".into());
-                                }
-                                let n = resp
-                                    .read(&mut buf)
-                                    .map_err(|e| format!("Failed reading yt-dlp download: {e}"))?;
-                                if n == 0 {
-                                    break;
-                                }
-                                writer
-                                    .write_all(&buf[..n])
-                                    .map_err(|e| format!("Failed saving yt-dlp: {e}"))?;
-                                let total_now =
-                                    shared_downloaded.fetch_add(n as u64, Ordering::Relaxed)
-                                        + n as u64;
-                                if let Ok(mut guard) = last_emit.try_lock() {
-                                    if guard.elapsed() >= Duration::from_millis(120) {
-                                        *guard = Instant::now();
-                                        emit_progress(app, total_now, head_total, started);
-                                    }
-                                }
-                            }
-                            writer
-                                .flush()
-                                .map_err(|e| format!("Failed flushing yt-dlp part: {e}"))?;
-                            Ok(())
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| match h.join() {
-                        Ok(res) => {
-                            if res.is_err() {
-                                failed.store(true, Ordering::Relaxed);
-                            }
-                            res
-                        }
-                        Err(_) => {
-                            failed.store(true, Ordering::Relaxed);
-                            Err("Download worker panicked.".into())
-                        }
-                    })
-                    .collect()
-            });
-
-            if let Some(err) = results.into_iter().find_map(Result::err) {
-                cleanup_parts();
-                let _ = fs::remove_file(&tmp);
-                return Err(err);
-            }
-
-            let out_file = File::create(&tmp).map_err(|e| {
-                cleanup_parts();
-                format!("Failed creating temp file: {e}")
-            })?;
-            let mut out_writer = BufWriter::with_capacity(512 * 1024, out_file);
-            for part in &part_paths {
-                let mut f = File::open(part).map_err(|e| {
-                    cleanup_parts();
-                    let _ = fs::remove_file(&tmp);
-                    format!("Failed reading yt-dlp part: {e}")
-                })?;
-                if let Err(e) = std::io::copy(&mut f, &mut out_writer) {
-                    cleanup_parts();
-                    let _ = fs::remove_file(&tmp);
-                    return Err(format!("Failed assembling yt-dlp: {e}"));
-                }
-            }
-            out_writer.flush().map_err(|e| {
-                cleanup_parts();
-                let _ = fs::remove_file(&tmp);
-                format!("Failed flushing yt-dlp file: {e}")
-            })?;
-            cleanup_parts();
-            downloaded = shared_downloaded.load(Ordering::Relaxed);
-            emit_progress(&app, downloaded, head_total.max(downloaded), started);
-        } else {
-            let mut response = client
-                .get(download_url)
-                .header("User-Agent", "IntClip-Desktop")
-                .send()
-                .map_err(|e| format!("Failed to download yt-dlp: {e}"))?;
-
-            if !response.status().is_success() {
-                return Err(format!(
-                    "Failed to download yt-dlp (HTTP {}).",
-                    response.status().as_u16()
-                ));
-            }
-
-            let total = response.content_length().unwrap_or(0);
-            let file = File::create(&tmp).map_err(|e| format!("Failed creating temp file: {e}"))?;
-            let mut writer = BufWriter::with_capacity(256 * 1024, file);
-
-            let started = Instant::now();
-            let mut last_emit = Instant::now() - Duration::from_secs(1);
-            let mut buf = [0u8; 128 * 1024];
-
-            loop {
-                let n = response.read(&mut buf).map_err(|e| {
-                    let _ = fs::remove_file(&tmp);
-                    format!("Failed reading yt-dlp download: {e}")
-                })?;
-                if n == 0 {
-                    break;
-                }
-                writer.write_all(&buf[..n]).map_err(|e| {
-                    let _ = fs::remove_file(&tmp);
-                    format!("Failed saving yt-dlp: {e}")
-                })?;
-                downloaded += n as u64;
-                if last_emit.elapsed() >= Duration::from_millis(120) {
-                    last_emit = Instant::now();
-                    emit_progress(&app, downloaded, total, started);
-                }
-            }
-            writer.flush().map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                format!("Failed flushing yt-dlp file: {e}")
-            })?;
-            drop(writer);
-
-            emit_progress(&app, downloaded, total.max(downloaded), started);
-        }
+        let downloaded = download_file_with_progress(
+            &client,
+            download_url,
+            &tmp,
+            &data_dir,
+            asset_name,
+            "yt-dlp",
+            &|dl, total, speed, eta| {
+                emit_tool_progress(&app, "intclip-ytdlp-progress", "downloading", dl, total, speed, eta);
+            },
+        )?;
 
         if downloaded < 100_000 {
             let _ = fs::remove_file(&tmp);
@@ -816,21 +901,7 @@ async fn install_ytdlp(app: tauri::AppHandle) -> Result<Value, String> {
             fs::set_permissions(&tmp, perms).map_err(|e| e.to_string())?;
         }
 
-        if let Err(first) = fs::rename(&tmp, &target) {
-            if target.exists() {
-                fs::remove_file(&target).map_err(|e| {
-                    let _ = fs::remove_file(&tmp);
-                    format!("Could not replace existing yt-dlp (is a download running?): {e}")
-                })?;
-                fs::rename(&tmp, &target).map_err(|e| {
-                    let _ = fs::remove_file(&tmp);
-                    format!("Could not finalize yt-dlp install: {e}")
-                })?;
-            } else {
-                let _ = fs::remove_file(&tmp);
-                return Err(format!("Could not finalize yt-dlp install: {first}"));
-            }
-        }
+        replace_file(&tmp, &target, "yt-dlp")?;
 
         Ok(json!({
             "installed": true,
@@ -842,6 +913,250 @@ async fn install_ytdlp(app: tauri::AppHandle) -> Result<Value, String> {
     .map_err(|e| e.to_string())?
 }
 
+fn resolve_ffmpeg_zip_url(client: &Client) -> String {
+    let resp = client
+        .get(GYAN_FFMPEG_RELEASE_API)
+        .timeout(Duration::from_secs(15))
+        .header("User-Agent", format!("IntClip-Desktop/{APP_VERSION}"))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .ok()
+        .filter(|r| r.status().is_success());
+    if let Some(resp) = resp {
+        if let Ok(data) = resp.json::<Value>() {
+            if let Some(assets) = data["assets"].as_array() {
+                for asset in assets {
+                    let name = asset["name"].as_str().unwrap_or("");
+                    let lower = name.to_ascii_lowercase();
+                    let url = asset["browser_download_url"].as_str().unwrap_or("");
+                    if lower.ends_with("essentials_build.zip") && is_allowed_release_url(url) {
+                        return url.to_owned();
+                    }
+                }
+            }
+        }
+    }
+    DEFAULT_BTBN_FFMPEG_URL.to_owned()
+}
+
+#[cfg(windows)]
+fn extract_ffmpeg_from_zip(
+    zip_path: &Path,
+    ffmpeg_out: &Path,
+    ffprobe_out: &Path,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [System.IO.Compression.ZipFile]::OpenRead($env:INTCLIP_FFMPEG_ZIP)
+try {
+  $foundFfmpeg = $false
+  $foundFfprobe = $false
+  foreach ($entry in $zip.Entries) {
+    $leaf = $entry.Name.ToLowerInvariant()
+    if ($leaf -eq 'ffmpeg.exe' -and -not $foundFfmpeg) {
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $env:INTCLIP_FFMPEG_OUT, $true)
+      $foundFfmpeg = $true
+    } elseif ($leaf -eq 'ffprobe.exe' -and -not $foundFfprobe) {
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $env:INTCLIP_FFPROBE_OUT, $true)
+      $foundFfprobe = $true
+    }
+    if ($foundFfmpeg -and $foundFfprobe) { break }
+  }
+  if (-not $foundFfmpeg) { throw 'ffmpeg.exe was not found in the downloaded archive.' }
+  if (-not $foundFfprobe) { throw 'ffprobe.exe was not found in the downloaded archive.' }
+} finally {
+  $zip.Dispose()
+}
+"#;
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", script])
+        .env("INTCLIP_FFMPEG_ZIP", zip_path)
+        .env("INTCLIP_FFMPEG_OUT", ffmpeg_out)
+        .env("INTCLIP_FFPROBE_OUT", ffprobe_out)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(0x08000000)
+        .output()
+        .map_err(|e| format!("Could not extract FFmpeg archive: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            "Failed extracting FFmpeg binaries from archive.".into()
+        } else {
+            stderr
+        });
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_ffmpeg_binary(path: &Path) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let output = Command::new(path)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(0x08000000)
+        .output()
+        .map_err(|e| format!("Could not verify {}: {e}", path.display()))?;
+    if !output.status.success() {
+        return Err(format!("Verification failed for {}.", path.display()));
+    }
+    let first_line = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    Ok(first_line)
+}
+
+#[tauri::command]
+async fn install_ffmpeg(app: tauri::AppHandle) -> Result<Value, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("In-app FFmpeg installation is currently supported on Windows only.".into())
+    }
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            let data_dir = app_data_dir();
+            let bin_dir = managed_bin_dir(&data_dir);
+            fs::create_dir_all(&bin_dir)
+                .map_err(|e| format!("Could not create managed bin folder: {e}"))?;
+
+            let pid = std::process::id();
+            let zip_tmp = bin_dir.join(format!("ffmpeg.{pid}.zip.tmp"));
+            let ffmpeg_stage = bin_dir.join(format!("ffmpeg.{pid}.exe.tmp"));
+            let ffprobe_stage = bin_dir.join(format!("ffprobe.{pid}.exe.tmp"));
+            let ffmpeg_target = bin_dir.join("ffmpeg.exe");
+            let ffprobe_target = bin_dir.join("ffprobe.exe");
+
+            let cleanup_temp = || {
+                let _ = fs::remove_file(&zip_tmp);
+                let _ = fs::remove_file(&ffmpeg_stage);
+                let _ = fs::remove_file(&ffprobe_stage);
+            };
+
+            let client = Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(600))
+                .redirect(reqwest::redirect::Policy::limited(10))
+                .build()
+                .map_err(|e| format!("HTTP client error: {e}"))?;
+
+            let download_url = resolve_ffmpeg_zip_url(&client);
+            let downloaded = download_file_with_progress(
+                &client,
+                &download_url,
+                &zip_tmp,
+                &bin_dir,
+                "ffmpeg-zip",
+                "FFmpeg",
+                &|dl, total, speed, eta| {
+                    emit_tool_progress(
+                        &app,
+                        "intclip-ffmpeg-progress",
+                        "downloading",
+                        dl,
+                        total,
+                        speed,
+                        eta,
+                    );
+                },
+            )?;
+
+            if downloaded < 1_000_000 {
+                cleanup_temp();
+                return Err("Downloaded FFmpeg archive was unexpectedly small.".into());
+            }
+
+            emit_tool_progress(&app, "intclip-ffmpeg-progress", "extracting", 0, 0, 0, None);
+            let extract_res = extract_ffmpeg_from_zip(&zip_tmp, &ffmpeg_stage, &ffprobe_stage);
+            let _ = fs::remove_file(&zip_tmp);
+            if let Err(err) = extract_res {
+                cleanup_temp();
+                return Err(err);
+            }
+
+            emit_tool_progress(&app, "intclip-ffmpeg-progress", "verifying", 0, 0, 0, None);
+            let version_line = match verify_ffmpeg_binary(&ffmpeg_stage) {
+                Ok(v) => v,
+                Err(err) => {
+                    cleanup_temp();
+                    return Err(err);
+                }
+            };
+            if let Err(err) = verify_ffmpeg_binary(&ffprobe_stage) {
+                cleanup_temp();
+                return Err(err);
+            }
+
+            if let Err(err) = replace_file(&ffmpeg_stage, &ffmpeg_target, "ffmpeg.exe") {
+                cleanup_temp();
+                return Err(err);
+            }
+            if let Err(err) = replace_file(&ffprobe_stage, &ffprobe_target, "ffprobe.exe") {
+                let _ = fs::remove_file(&ffprobe_stage);
+                return Err(err);
+            }
+
+            let installed_size = fs::metadata(&ffmpeg_target).map(|m| m.len()).unwrap_or(0)
+                + fs::metadata(&ffprobe_target).map(|m| m.len()).unwrap_or(0);
+
+            Ok(json!({
+                "installed": true,
+                "ffmpegPath": ffmpeg_target.to_string_lossy(),
+                "ffprobePath": ffprobe_target.to_string_lossy(),
+                "binDir": bin_dir.to_string_lossy(),
+                "version": version_line,
+                "sizeBytes": installed_size,
+                "downloadBytes": downloaded
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+}
+
+fn managed_bin_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("bin")
+}
+
+fn resolve_ffmpeg_bin() -> PathBuf {
+    if let Some(env_val) = std::env::var_os("FFMPEG_PATH") {
+        let p = PathBuf::from(env_val);
+        if p.is_file() {
+            return p;
+        }
+    }
+    let data_dir = app_data_dir();
+    let names: &[&str] = if cfg!(windows) {
+        &["ffmpeg.exe", "ffmpeg"]
+    } else {
+        &["ffmpeg"]
+    };
+    let bin_dir = managed_bin_dir(&data_dir);
+    for name in names {
+        let candidate = bin_dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    for name in names {
+        let candidate = data_dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("ffmpeg")
+}
+
 struct StoragePaths {
     data_dir: PathBuf,
     output_dir: PathBuf,
@@ -849,26 +1164,15 @@ struct StoragePaths {
     warning: Option<String>,
 }
 
-fn installed_data_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
-        .join("IntClip")
+fn installed_data_dir_from(appdata_dir: PathBuf) -> PathBuf {
+    appdata_dir.join("IntClip")
 }
 
-fn installed_output_dir() -> PathBuf {
-    std::env::var_os("INTCLIP_OUTPUT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
-                .join("Downloads")
-                .join("IntClip")
-        })
+fn installed_output_dir_from(output_env: Option<PathBuf>, userprofile_dir: PathBuf) -> PathBuf {
+    output_env.unwrap_or_else(|| userprofile_dir.join("Downloads").join("IntClip"))
 }
 
-fn dir_is_writable(dir: &PathBuf) -> Result<(), String> {
+fn dir_is_writable(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let probe = dir.join(format!(".write-probe-{}", std::process::id()));
     fs::write(&probe, b"ok").map_err(|e| e.to_string())?;
@@ -876,23 +1180,24 @@ fn dir_is_writable(dir: &PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_storage_paths() -> StoragePaths {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(PathBuf::from));
-    let portable_requested = std::env::var("INTCLIP_PORTABLE").is_ok_and(|v| v == "1")
-        || exe_dir.as_ref().is_some_and(|dir| {
+fn resolve_storage_paths_with(
+    exe_dir: Option<&Path>,
+    portable_env: bool,
+    appdata_dir: PathBuf,
+    output_env: Option<PathBuf>,
+    userprofile_dir: PathBuf,
+) -> StoragePaths {
+    let portable_requested = portable_env
+        || exe_dir.is_some_and(|dir| {
             dir.join("portable.flag").is_file() || dir.join("data").is_dir()
         });
 
     if portable_requested {
-        if let Some(dir) = exe_dir.as_ref() {
+        if let Some(dir) = exe_dir {
             let portable_data = dir.join("data");
             match dir_is_writable(&portable_data) {
                 Ok(()) => {
-                    let output_dir = std::env::var_os("INTCLIP_OUTPUT_DIR")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| dir.join("downloads"));
+                    let output_dir = output_env.unwrap_or_else(|| dir.join("downloads"));
                     return StoragePaths {
                         data_dir: portable_data,
                         output_dir,
@@ -901,7 +1206,7 @@ fn resolve_storage_paths() -> StoragePaths {
                     };
                 }
                 Err(err) => {
-                    let fallback_data = installed_data_dir();
+                    let fallback_data = installed_data_dir_from(appdata_dir);
                     return StoragePaths {
                         warning: Some(format!(
                             "Portable data folder ({}) is not writable ({err}); using {} instead.",
@@ -909,7 +1214,7 @@ fn resolve_storage_paths() -> StoragePaths {
                             fallback_data.display()
                         )),
                         data_dir: fallback_data,
-                        output_dir: installed_output_dir(),
+                        output_dir: installed_output_dir_from(output_env, userprofile_dir),
                         mode: "portable-fallback",
                     };
                 }
@@ -918,11 +1223,32 @@ fn resolve_storage_paths() -> StoragePaths {
     }
 
     StoragePaths {
-        data_dir: installed_data_dir(),
-        output_dir: installed_output_dir(),
+        data_dir: installed_data_dir_from(appdata_dir),
+        output_dir: installed_output_dir_from(output_env, userprofile_dir),
         mode: "installed",
         warning: None,
     }
+}
+
+fn resolve_storage_paths() -> StoragePaths {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    let portable_env = std::env::var("INTCLIP_PORTABLE").is_ok_and(|v| v == "1");
+    let appdata_dir = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let output_env = std::env::var_os("INTCLIP_OUTPUT_DIR").map(PathBuf::from);
+    let userprofile_dir = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    resolve_storage_paths_with(
+        exe_dir.as_deref(),
+        portable_env,
+        appdata_dir,
+        output_env,
+        userprofile_dir,
+    )
 }
 
 fn app_data_dir() -> PathBuf {
@@ -1428,5 +1754,264 @@ mod tests {
         assert!(sanitize_asset_name("../evil.exe").is_err());
         assert!(sanitize_asset_name("dir/file.zip").is_err());
         assert!(sanitize_asset_name("script.ps1").is_err());
+    }
+
+    fn temp_desktop_dir(label: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "intclip-desktop-{label}-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn storage_paths_portable_and_readonly_fallback() {
+        let root = temp_desktop_dir("portable");
+        let appdata = root.join("appdata");
+        let userprofile = root.join("profile");
+
+        // Writable portable directory.
+        let portable_exe = root.join("portable-ok");
+        fs::create_dir_all(&portable_exe).unwrap();
+        fs::write(portable_exe.join("portable.flag"), b"1").unwrap();
+        let ok_paths = resolve_storage_paths_with(
+            Some(&portable_exe),
+            false,
+            appdata.clone(),
+            None,
+            userprofile.clone(),
+        );
+        assert_eq!(ok_paths.mode, "portable");
+        assert!(ok_paths.warning.is_none());
+        assert_eq!(ok_paths.data_dir, portable_exe.join("data"));
+        assert_eq!(
+            managed_bin_dir(&ok_paths.data_dir),
+            portable_exe.join("data").join("bin")
+        );
+
+        // Unwritable portable directory (regular file named `data` blocks dir creation).
+        let portable_ro = root.join("portable-ro");
+        fs::create_dir_all(&portable_ro).unwrap();
+        fs::write(portable_ro.join("portable.flag"), b"1").unwrap();
+        fs::write(portable_ro.join("data"), b"blocker").unwrap();
+        let fb_paths = resolve_storage_paths_with(
+            Some(&portable_ro),
+            false,
+            appdata.clone(),
+            None,
+            userprofile,
+        );
+        assert_eq!(fb_paths.mode, "portable-fallback");
+        assert!(fb_paths.warning.is_some());
+        assert_eq!(fb_paths.data_dir, appdata.join("IntClip"));
+        assert_eq!(
+            managed_bin_dir(&fb_paths.data_dir),
+            appdata.join("IntClip").join("bin")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    fn find_on_path(name: &str) -> Option<PathBuf> {
+        let paths = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn downloads_zip_in_parallel_extracts_only_ffmpeg_and_ffprobe_and_verifies() {
+        use std::net::TcpListener;
+        use std::os::windows::process::CommandExt;
+
+        let root = temp_desktop_dir("ffmpeg-zip-e2e");
+        let stage = root.join("stage");
+        let stage_bin = stage.join("ffmpeg-test").join("bin");
+        let stage_doc = stage.join("ffmpeg-test").join("doc");
+        fs::create_dir_all(&stage_bin).unwrap();
+        fs::create_dir_all(&stage_doc).unwrap();
+
+        let real_ffmpeg = find_on_path("ffmpeg.exe");
+        let real_ffprobe = find_on_path("ffprobe.exe");
+        let have_real_bins = real_ffmpeg.is_some() && real_ffprobe.is_some();
+
+        if let (Some(ffmpeg_src), Some(ffprobe_src)) = (&real_ffmpeg, &real_ffprobe) {
+            fs::copy(ffmpeg_src, stage_bin.join("ffmpeg.exe")).unwrap();
+            fs::copy(ffprobe_src, stage_bin.join("ffprobe.exe")).unwrap();
+        } else {
+            // Ensure archive is >= 2 MiB so parallel Range download path runs even without FFmpeg installed.
+            let dummy = vec![0x5Au8; 1_200_000];
+            fs::write(stage_bin.join("ffmpeg.exe"), &dummy).unwrap();
+            fs::write(stage_bin.join("ffprobe.exe"), &dummy).unwrap();
+        }
+        fs::write(stage_bin.join("ffplay.exe"), b"should-not-extract").unwrap();
+        fs::write(stage_doc.join("readme.txt"), b"docs should not extract").unwrap();
+
+        let zip_path = root.join("ffmpeg-test.zip");
+        let zip_script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory($env:SRC_DIR, $env:ZIP_PATH, [System.IO.Compression.CompressionLevel]::NoCompression, $false)
+"#;
+        let status = Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", zip_script])
+            .env("SRC_DIR", &stage)
+            .env("ZIP_PATH", &zip_path)
+            .creation_flags(0x08000000)
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed creating test zip");
+
+        let payload = Arc::new(fs::read(&zip_path).unwrap());
+        assert!(
+            payload.len() >= 2_000_000,
+            "expected zip >= 2 MB for parallel range download, got {}",
+            payload.len()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_payload = Arc::clone(&payload);
+        let range_hits = Arc::new(AtomicU64::new(0));
+        let range_hits_srv = Arc::clone(&range_hits);
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop_server);
+        listener.set_nonblocking(true).unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !stop_srv.load(Ordering::Relaxed) && Instant::now() < deadline {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let data = Arc::clone(&server_payload);
+                let hits = Arc::clone(&range_hits_srv);
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf) else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("HEAD ") {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        return;
+                    }
+                    let range_hdr = req.lines().find_map(|l| {
+                        l.split_once(':')
+                            .filter(|(k, _)| k.eq_ignore_ascii_case("range"))
+                            .map(|(_, v)| v.trim().to_owned())
+                    });
+                    if let Some(range) = range_hdr.and_then(|r| r.strip_prefix("bytes=").map(str::to_owned)) {
+                        if let Some((s, e)) = range.split_once('-') {
+                            if let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>()) {
+                                let end = end.min(data.len() - 1);
+                                let slice = &data[start..=end];
+                                hits.fetch_add(1, Ordering::Relaxed);
+                                let header = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                    slice.len(),
+                                    data.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes());
+                                let _ = stream.write_all(slice);
+                                let _ = stream.flush();
+                                return;
+                            }
+                        }
+                    }
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&data);
+                    let _ = stream.flush();
+                });
+            }
+        });
+
+        let data_dir = root.join("data");
+        let bin_dir = managed_bin_dir(&data_dir);
+        fs::create_dir_all(&bin_dir).unwrap();
+        let dl_zip = bin_dir.join("ffmpeg.test.zip.tmp");
+        let ffmpeg_stage = bin_dir.join("ffmpeg.test.exe.tmp");
+        let ffprobe_stage = bin_dir.join("ffprobe.test.exe.tmp");
+        let ffmpeg_target = bin_dir.join("ffmpeg.exe");
+        let ffprobe_target = bin_dir.join("ffprobe.exe");
+
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap();
+        let url = format!("http://{addr}/ffmpeg.zip");
+        let saw_progress = AtomicBool::new(false);
+        let downloaded = download_file_with_progress(
+            &client,
+            &url,
+            &dl_zip,
+            &bin_dir,
+            "ffmpeg-zip-test",
+            "FFmpeg",
+            &|dl, total, _speed, _eta| {
+                if dl > 0 && total > 0 {
+                    saw_progress.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap();
+
+        stop_server.store(true, Ordering::Relaxed);
+        let _ = server.join();
+
+        assert_eq!(downloaded, payload.len() as u64);
+        assert!(range_hits.load(Ordering::Relaxed) >= 4, "expected 4 parallel range requests");
+        assert!(saw_progress.load(Ordering::Relaxed));
+
+        extract_ffmpeg_from_zip(&dl_zip, &ffmpeg_stage, &ffprobe_stage).unwrap();
+        fs::remove_file(&dl_zip).unwrap();
+
+        if have_real_bins {
+            let ver = verify_ffmpeg_binary(&ffmpeg_stage).unwrap();
+            assert!(ver.to_ascii_lowercase().contains("ffmpeg version"), "unexpected version: {ver}");
+            verify_ffmpeg_binary(&ffprobe_stage).unwrap();
+        }
+
+        replace_file(&ffmpeg_stage, &ffmpeg_target, "ffmpeg.exe").unwrap();
+        replace_file(&ffprobe_stage, &ffprobe_target, "ffprobe.exe").unwrap();
+
+        assert!(ffmpeg_target.is_file());
+        assert!(ffprobe_target.is_file());
+        assert!(!bin_dir.join("ffplay.exe").exists());
+        assert!(!bin_dir.join("doc").exists());
+
+        let leftovers: Vec<_> = fs::read_dir(&bin_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp") || n.contains(".part"))
+            .collect();
+        assert!(leftovers.is_empty(), "unexpected leftover files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

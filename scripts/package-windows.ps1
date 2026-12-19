@@ -54,7 +54,7 @@ IntClip Portable (Windows x64)
 - Job metadata, engine logs, settings, and yt-dlp.exe are stored in .\data\.
 - Default downloads are saved in .\downloads\ (can be changed in Settings -> Downloads).
 - If .\data\ is not writable (for example inside Program Files), IntClip falls back to %APPDATA%\IntClip and shows a notice in Settings.
-- FFmpeg requirement: IntClip requires ffmpeg.exe on PATH (or set FFMPEG_PATH). Install via: winget install Gyan.FFmpeg
+- FFmpeg: Install directly in-app via Settings -> Engine & Tools (stored in .\data\bin\), or provide ffmpeg.exe on PATH / set FFMPEG_PATH.
 "@
 Set-Content -Path (Join-Path $PortableStage "README-PORTABLE.txt") -Value $PortableReadme -Encoding UTF8
 

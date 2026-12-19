@@ -620,3 +620,67 @@ fn follows_nested_master_and_uses_its_default_audio_rendition() {
     assert_playable_mp4(&result.path, true);
     let _ = std::fs::remove_dir_all(output_dir);
 }
+
+fn find_system_ffmpeg() -> Option<std::path::PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    let names: &[&str] = if cfg!(windows) {
+        &["ffmpeg.exe", "ffmpeg"]
+    } else {
+        &["ffmpeg"]
+    };
+    for dir in std::env::split_paths(&paths) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn remuxes_hls_with_explicit_managed_ffmpeg_path() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let Some(system_ffmpeg) = find_system_ffmpeg() else {
+        eprintln!("skipping managed ffmpeg remux test: ffmpeg binary path not found in PATH");
+        return;
+    };
+    let root = output_dir();
+    let managed_bin_dir = root.join("data").join("bin");
+    let media_out_dir = root.join("downloads");
+    std::fs::create_dir_all(&managed_bin_dir).unwrap();
+    let exe_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    let managed_ffmpeg = managed_bin_dir.join(exe_name);
+    std::fs::copy(&system_ffmpeg, &managed_ffmpeg).unwrap();
+
+    let (base_url, server) = serve_routes(
+        HashMap::from([
+            (
+                "/media.m3u8",
+                ("application/vnd.apple.mpegurl", MEDIA_PLAYLIST.as_bytes()),
+            ),
+            ("/segment.ts", ("video/mp2t", VIDEO_SEGMENT)),
+        ]),
+        2,
+    );
+    let req = DownloadRequest {
+        playlist_url: format!("{base_url}/media.m3u8"),
+        output_dir: media_out_dir,
+        file_name: "managed-ffmpeg.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: Some(managed_ffmpeg),
+    };
+    let result = HlsAdapter
+        .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
+        .unwrap();
+    assert_eq!(server.join().unwrap(), 2);
+    assert_playable_mp4(&result.path, false);
+    let _ = std::fs::remove_dir_all(root);
+}

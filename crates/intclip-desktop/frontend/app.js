@@ -3,7 +3,6 @@ const { listen } = window.__TAURI__.event;
 const byId = id => document.getElementById(id);
 const SETTINGS_KEY = "intclipDesktopSettings";
 const FILTER_KEY = "intclipDesktopFilters";
-const ONBOARDING_YTDLP_KEY = "intclipYtdlpPromptDismissed";
 const DEFAULT_SETTINGS = {
   workerCount: 8,
   defaultRoute: "direct",
@@ -16,7 +15,9 @@ let online = false;
 let proxyConfigured = false;
 let ytdlpAvailable = null;
 let ffmpegAvailable = null;
+let ffmpegSource = "missing";
 let installingYtdlp = false;
+let installingFfmpeg = false;
 let checkingUpdate = false;
 let installingUpdate = false;
 let updateInfo = null;
@@ -719,6 +720,29 @@ function setDirFeedback(text, variant) {
   el.hidden = false;
 }
 
+function ffmpegStatusLabel() {
+  if (!ffmpegAvailable) return "Missing";
+  switch (ffmpegSource) {
+    case "managed": return "Available (Managed)";
+    case "env": return "Available (FFMPEG_PATH)";
+    case "path": return "Available (System PATH)";
+    default: return "Available";
+  }
+}
+
+async function refreshHealth() {
+  if (!online) return null;
+  const health = await call("GET", "/health");
+  engineHealth = health;
+  proxyConfigured = health?.proxyConfigured === true;
+  ytdlpAvailable = health?.ytdlpAvailable === true;
+  ffmpegAvailable = health?.ffmpegAvailable === true;
+  ffmpegSource = typeof health?.ffmpegSource === "string"
+    ? health.ffmpegSource
+    : (ffmpegAvailable ? "path" : "missing");
+  return health;
+}
+
 function syncSettingsUI() {
   byId("setting-workers").value = String(settings.workerCount);
   byId("setting-route").value = settings.defaultRoute;
@@ -773,7 +797,7 @@ function syncSettingsUI() {
     );
     setDiagPill(
       byId("setting-ffmpeg-status"),
-      ffmpegAvailable ? "Available" : "Missing",
+      ffmpegStatusLabel(),
       ffmpegAvailable ? "ok" : "warn"
     );
     setDiagPill(
@@ -785,6 +809,14 @@ function syncSettingsUI() {
     setDiagPill(byId("setting-proxy-status"), "Unknown", null);
     setDiagPill(byId("setting-ffmpeg-status"), "Unknown", null);
     setDiagPill(byId("setting-ytdlp-status"), "Unknown", null);
+  }
+  const installFfmpegBtn = byId("setting-install-ffmpeg");
+  if (!installingFfmpeg) {
+    installFfmpegBtn.disabled = false;
+    installFfmpegBtn.textContent = ffmpegAvailable === false
+      ? "Install FFmpeg"
+      : (ffmpegSource === "managed" ? "Reinstall" : "Install managed");
+    installFfmpegBtn.classList.toggle("primary", ffmpegAvailable === false);
   }
   byId("setting-ffmpeg-note").hidden = ffmpegAvailable !== false;
   const installBtn = byId("setting-install-ytdlp");
@@ -805,16 +837,28 @@ function formatEta(seconds) {
   return `~${m}m ${s}s left`;
 }
 
-function applyYtdlpProgressTo(prefix, payload) {
+function applyToolProgressTo(prefix, payload) {
   const box = byId(`${prefix}-progress-box`);
   if (!box) return;
   box.hidden = false;
+  const progress = byId(`${prefix}-progress`);
+  if (payload.phase === "extracting") {
+    progress.removeAttribute("value");
+    byId(`${prefix}-pct`).textContent = "…";
+    byId(`${prefix}-stats`).textContent = "Extracting ffmpeg.exe and ffprobe.exe…";
+    return;
+  }
+  if (payload.phase === "verifying") {
+    progress.removeAttribute("value");
+    byId(`${prefix}-pct`).textContent = "…";
+    byId(`${prefix}-stats`).textContent = "Verifying FFmpeg…";
+    return;
+  }
   const downloaded = Number(payload.downloaded) || 0;
   const total = Number(payload.total) || 0;
   const speed = Number(payload.speed) || 0;
   const pct = total > 0 ? Math.max(0, Math.min(100, Math.round(Number(payload.percent) || 0))) : 0;
 
-  const progress = byId(`${prefix}-progress`);
   if (total > 0) {
     progress.max = 100;
     progress.value = pct;
@@ -832,50 +876,172 @@ function applyYtdlpProgressTo(prefix, payload) {
   byId(`${prefix}-stats`).textContent = parts.join(" · ");
 }
 
+function updateFfmpegProgress(payload) {
+  if (!installingFfmpeg || !payload) return;
+  applyToolProgressTo("setting-ffmpeg", payload);
+  if (byId("tools-onboarding-dialog").open) {
+    applyToolProgressTo("onboarding-ffmpeg", payload);
+  }
+}
+
 function updateYtdlpProgress(payload) {
   if (!installingYtdlp || !payload) return;
-  applyYtdlpProgressTo("setting-ytdlp", payload);
-  if (byId("ytdlp-onboarding-dialog").open) {
-    applyYtdlpProgressTo("onboarding-ytdlp", payload);
+  applyToolProgressTo("setting-ytdlp", payload);
+  if (byId("tools-onboarding-dialog").open) {
+    applyToolProgressTo("onboarding-ytdlp", payload);
   }
 }
 
-function dismissYtdlpOnboarding() {
-  try { localStorage.setItem(ONBOARDING_YTDLP_KEY, "1"); } catch { /* ignore */ }
-  const dialog = byId("ytdlp-onboarding-dialog");
-  if (dialog.open) dialog.close();
+function hasMissingRequiredTools() {
+  return ffmpegAvailable === false || ytdlpAvailable === false;
 }
 
-function maybeShowYtdlpOnboarding() {
-  if (!online || ytdlpAvailable !== false) return;
-  try {
-    if (localStorage.getItem(ONBOARDING_YTDLP_KEY) === "1") return;
-  } catch { /* ignore */ }
-  if (
-    settingsOpen
-    || byId("add-dialog").open
-    || byId("delete-dialog").open
-    || byId("close-dialog").open
-  ) {
-    return;
+function syncToolsOnboardingUI() {
+  const dialog = byId("tools-onboarding-dialog");
+  if (!dialog) return;
+  const busy = installingFfmpeg || installingYtdlp;
+  const missingFfmpeg = ffmpegAvailable === false;
+  const missingYtdlp = ytdlpAvailable === false;
+  const missingAny = missingFfmpeg || missingYtdlp;
+
+  setDiagPill(
+    byId("onboarding-ffmpeg-status"),
+    ffmpegAvailable ? ffmpegStatusLabel() : "Missing",
+    ffmpegAvailable ? "ok" : "warn"
+  );
+  setDiagPill(
+    byId("onboarding-ytdlp-status"),
+    ytdlpAvailable ? "Available" : "Not installed",
+    ytdlpAvailable ? "ok" : "warn"
+  );
+
+  const ffmpegBtn = byId("onboarding-ffmpeg-install");
+  if (!installingFfmpeg) {
+    ffmpegBtn.disabled = busy || !missingFfmpeg;
+    ffmpegBtn.textContent = missingFfmpeg ? "Install" : "Installed";
   }
-  const dialog = byId("ytdlp-onboarding-dialog");
+  const ytdlpBtn = byId("onboarding-ytdlp-install");
+  if (!installingYtdlp) {
+    ytdlpBtn.disabled = busy || !missingYtdlp;
+    ytdlpBtn.textContent = missingYtdlp ? "Install" : "Installed";
+  }
+
+  const closeBtn = byId("onboarding-tools-close");
+  closeBtn.hidden = busy || missingAny;
+  closeBtn.disabled = busy || missingAny;
+
+  const recheckBtn = byId("onboarding-tools-recheck");
+  recheckBtn.hidden = !missingAny;
+  recheckBtn.disabled = busy;
+
+  const actionBtn = byId("onboarding-tools-action");
+  if (busy) {
+    actionBtn.disabled = true;
+    actionBtn.textContent = installingFfmpeg ? "Installing FFmpeg…" : "Installing yt-dlp…";
+  } else if (missingFfmpeg && missingYtdlp) {
+    actionBtn.disabled = false;
+    actionBtn.textContent = "Install both";
+    actionBtn.dataset.mode = "both";
+  } else if (missingFfmpeg) {
+    actionBtn.disabled = false;
+    actionBtn.textContent = "Install FFmpeg";
+    actionBtn.dataset.mode = "ffmpeg";
+  } else if (missingYtdlp) {
+    actionBtn.disabled = false;
+    actionBtn.textContent = "Install yt-dlp";
+    actionBtn.dataset.mode = "ytdlp";
+  } else {
+    actionBtn.disabled = false;
+    actionBtn.textContent = "Done";
+    actionBtn.dataset.mode = "done";
+  }
+}
+
+function maybeShowToolsOnboarding() {
+  if (!online || !hasMissingRequiredTools()) return;
+  if (byId("close-dialog").open) return;
+  const dialog = byId("tools-onboarding-dialog");
   if (!dialog.open) {
+    byId("onboarding-ffmpeg-progress-box").hidden = true;
+    byId("onboarding-ffmpeg-feedback").hidden = true;
     byId("onboarding-ytdlp-progress-box").hidden = true;
     byId("onboarding-ytdlp-feedback").hidden = true;
-    byId("onboarding-ytdlp-skip").hidden = false;
-    byId("onboarding-ytdlp-skip").disabled = false;
-    byId("onboarding-ytdlp-close").disabled = false;
-    const installBtn = byId("onboarding-ytdlp-install");
-    installBtn.disabled = false;
-    installBtn.textContent = "Install yt-dlp";
-    installBtn.dataset.done = "";
+    syncToolsOnboardingUI();
     dialog.showModal();
   }
 }
 
+async function recheckMediaTools() {
+  if (installingFfmpeg || installingYtdlp) return;
+  const btn = byId("onboarding-tools-recheck");
+  btn.disabled = true;
+  btn.textContent = "Checking…";
+  try {
+    await refreshHealth();
+  } catch { /* keep previous state */ } finally {
+    btn.textContent = "Re-check";
+    syncSettingsUI();
+    syncToolsOnboardingUI();
+  }
+}
+
+async function installFfmpeg(source = "settings") {
+  if (installingFfmpeg) return false;
+  installingFfmpeg = true;
+  const isOnboarding = source === "onboarding";
+  const prefix = isOnboarding ? "onboarding-ffmpeg" : "setting-ffmpeg";
+  const btn = byId(isOnboarding ? "onboarding-ffmpeg-install" : "setting-install-ffmpeg");
+  const feedback = byId(`${prefix}-feedback`);
+  const progressBox = byId(`${prefix}-progress-box`);
+  btn.disabled = true;
+  btn.textContent = "Installing…";
+  feedback.classList.remove("ok", "error");
+  feedback.hidden = true;
+  byId(`${prefix}-progress`).value = 0;
+  byId(`${prefix}-pct`).textContent = "0%";
+  byId(`${prefix}-stats`).textContent = "Resolving FFmpeg release…";
+  progressBox.hidden = false;
+  if (isOnboarding) syncToolsOnboardingUI();
+  let ok = false;
+  try {
+    const res = await invoke("install_ffmpeg");
+    if (online) {
+      try {
+        await refreshHealth();
+      } catch {
+        ffmpegAvailable = true;
+        ffmpegSource = "managed";
+      }
+    } else {
+      ffmpegAvailable = true;
+      ffmpegSource = "managed";
+    }
+    const sizeText = res?.sizeBytes ? ` (${formatSize(res.sizeBytes)})` : "";
+    feedback.classList.add("ok");
+    feedback.textContent = `FFmpeg installed successfully${sizeText}. MP4 remuxing and thumbnails are ready.`;
+    feedback.hidden = false;
+    byId("add-ffmpeg-hint").hidden = true;
+    // Retry any previously failed video thumbnails now that FFmpeg is installed.
+    for (const [id, value] of thumbnails) {
+      if (value === false) thumbnails.delete(id);
+    }
+    renderJobs();
+    ok = true;
+  } catch (error) {
+    feedback.classList.add("error");
+    feedback.textContent = String(error);
+    feedback.hidden = false;
+  } finally {
+    installingFfmpeg = false;
+    progressBox.hidden = true;
+    syncSettingsUI();
+    if (byId("tools-onboarding-dialog").open) syncToolsOnboardingUI();
+  }
+  return ok;
+}
+
 async function installYtdlp(source = "settings") {
-  if (installingYtdlp) return;
+  if (installingYtdlp) return false;
   installingYtdlp = true;
   const isOnboarding = source === "onboarding";
   const prefix = isOnboarding ? "onboarding-ytdlp" : "setting-ytdlp";
@@ -884,25 +1050,19 @@ async function installYtdlp(source = "settings") {
   const progressBox = byId(`${prefix}-progress-box`);
   btn.disabled = true;
   btn.textContent = "Installing…";
-  if (isOnboarding) {
-    byId("onboarding-ytdlp-skip").disabled = true;
-    byId("onboarding-ytdlp-close").disabled = true;
-  }
   feedback.classList.remove("ok", "error");
   feedback.hidden = true;
   byId(`${prefix}-progress`).value = 0;
   byId(`${prefix}-pct`).textContent = "0%";
   byId(`${prefix}-stats`).textContent = "Connecting to GitHub releases…";
   progressBox.hidden = false;
+  if (isOnboarding) syncToolsOnboardingUI();
+  let ok = false;
   try {
     const res = await invoke("install_ytdlp");
     if (online) {
       try {
-        const health = await call("GET", "/health");
-        engineHealth = health;
-        proxyConfigured = health?.proxyConfigured === true;
-        ytdlpAvailable = health?.ytdlpAvailable === true;
-        ffmpegAvailable = health?.ffmpegAvailable === true;
+        await refreshHealth();
       } catch {
         ytdlpAvailable = true;
       }
@@ -914,28 +1074,36 @@ async function installYtdlp(source = "settings") {
     feedback.textContent = `yt-dlp installed successfully${sizeText}. Ready to fetch YouTube and web URLs.`;
     feedback.hidden = false;
     byId("add-ytdlp-hint").hidden = true;
-    try { localStorage.setItem(ONBOARDING_YTDLP_KEY, "1"); } catch { /* ignore */ }
-    if (isOnboarding) {
-      byId("onboarding-ytdlp-skip").hidden = true;
-      byId("onboarding-ytdlp-close").disabled = false;
-      btn.disabled = false;
-      btn.textContent = "Done";
-      btn.dataset.done = "1";
-    }
+    ok = true;
   } catch (error) {
     feedback.classList.add("error");
     feedback.textContent = String(error);
     feedback.hidden = false;
-    if (isOnboarding) {
-      byId("onboarding-ytdlp-skip").disabled = false;
-      byId("onboarding-ytdlp-close").disabled = false;
-      btn.disabled = false;
-      btn.textContent = "Retry install";
-    }
   } finally {
     installingYtdlp = false;
     progressBox.hidden = true;
     syncSettingsUI();
+    if (byId("tools-onboarding-dialog").open) syncToolsOnboardingUI();
+  }
+  return ok;
+}
+
+async function installAllMissingTools() {
+  const mode = byId("onboarding-tools-action").dataset.mode;
+  if (mode === "done") {
+    if (!hasMissingRequiredTools()) {
+      const dialog = byId("tools-onboarding-dialog");
+      if (dialog.open) dialog.close();
+    }
+    return;
+  }
+  if (mode === "both" || mode === "ffmpeg") {
+    await installFfmpeg("onboarding");
+  }
+  if (mode === "both" || mode === "ytdlp") {
+    if (ytdlpAvailable === false) {
+      await installYtdlp("onboarding");
+    }
   }
 }
 
@@ -951,17 +1119,14 @@ async function openSettingsView() {
   if (online) {
     try {
       const [health, engineSettings] = await Promise.all([
-        call("GET", "/health"),
+        refreshHealth(),
         call("GET", "/settings").catch(() => null)
       ]);
-      engineHealth = health;
-      proxyConfigured = health?.proxyConfigured === true;
-      ytdlpAvailable = health?.ytdlpAvailable === true;
-      ffmpegAvailable = health?.ffmpegAvailable === true;
       downloadDir = engineSettings?.outputDir || health?.outputDir || downloadDir;
     } catch { /* keep previous state */ }
   }
   syncSettingsUI();
+  if (!installingFfmpeg) byId("setting-ffmpeg-feedback").hidden = true;
   if (!installingYtdlp) byId("setting-ytdlp-feedback").hidden = true;
 }
 
@@ -1077,6 +1242,7 @@ function formatDuration(seconds) {
 
 function openAddDialog() {
   resetAddDialog();
+  byId("add-ffmpeg-hint").hidden = ffmpegAvailable !== false;
   byId("add-ytdlp-hint").hidden = ytdlpAvailable !== false;
   byId("add-dialog").showModal();
   byId("add-url").focus();
@@ -1258,7 +1424,7 @@ byId("setting-auto-select").addEventListener("change", event => {
 });
 function applyUpdateProgress(payload) {
   if (!installingUpdate || !payload) return;
-  applyYtdlpProgressTo("setting-update", payload);
+  applyToolProgressTo("setting-update", payload);
 }
 
 function setUpdateDots(visible) {
@@ -1385,23 +1551,22 @@ byId("setting-auto-check-updates").addEventListener("change", event => {
   settings.autoCheckUpdates = event.target.checked;
   saveSettings();
 });
+byId("setting-install-ffmpeg").addEventListener("click", () => installFfmpeg("settings"));
 byId("setting-install-ytdlp").addEventListener("click", () => installYtdlp("settings"));
-byId("onboarding-ytdlp-close").addEventListener("click", () => {
-  if (!installingYtdlp) dismissYtdlpOnboarding();
-});
-byId("onboarding-ytdlp-skip").addEventListener("click", () => {
-  if (!installingYtdlp) dismissYtdlpOnboarding();
-});
-byId("onboarding-ytdlp-install").addEventListener("click", event => {
-  if (event.currentTarget.dataset.done === "1") {
-    byId("ytdlp-onboarding-dialog").close();
-    return;
+byId("onboarding-tools-close").addEventListener("click", () => {
+  if (!installingFfmpeg && !installingYtdlp && !hasMissingRequiredTools()) {
+    const dialog = byId("tools-onboarding-dialog");
+    if (dialog.open) dialog.close();
   }
-  installYtdlp("onboarding");
 });
-byId("ytdlp-onboarding-dialog").addEventListener("cancel", event => {
-  if (installingYtdlp) event.preventDefault();
-  else dismissYtdlpOnboarding();
+byId("onboarding-tools-recheck").addEventListener("click", recheckMediaTools);
+byId("onboarding-ffmpeg-install").addEventListener("click", () => installFfmpeg("onboarding"));
+byId("onboarding-ytdlp-install").addEventListener("click", () => installYtdlp("onboarding"));
+byId("onboarding-tools-action").addEventListener("click", installAllMissingTools);
+byId("tools-onboarding-dialog").addEventListener("cancel", event => {
+  if (installingFfmpeg || installingYtdlp || hasMissingRequiredTools()) {
+    event.preventDefault();
+  }
 });
 byId("settings-reset").addEventListener("click", async () => {
   settings = { ...DEFAULT_SETTINGS };
@@ -1550,7 +1715,12 @@ byId("cancel-job").addEventListener("click", async () => {
 
 document.addEventListener("keydown", event => {
   if (event.key !== "Escape") return;
-  if (byId("delete-dialog").open || byId("close-dialog").open || byId("add-dialog").open) return;
+  if (
+    byId("delete-dialog").open
+    || byId("close-dialog").open
+    || byId("add-dialog").open
+    || byId("tools-onboarding-dialog").open
+  ) return;
   if (settingsOpen) closeSettingsView();
   else if (selectedId) selectJob(null);
 });
@@ -1582,6 +1752,9 @@ async function quit(cancel) {
 async function initialize() {
   loadSavedFilters();
   syncSettingsUI();
+  await listen("intclip-ffmpeg-progress", event => {
+    updateFfmpegProgress(event.payload);
+  });
   await listen("intclip-ytdlp-progress", event => {
     updateYtdlpProgress(event.payload);
   });
@@ -1618,15 +1791,17 @@ async function initialize() {
     byId("engine-status").title = url;
     byId("engine-status").classList.add("online");
     try {
-      const health = await call("GET", "/health");
-      engineHealth = health;
-      proxyConfigured = health?.proxyConfigured === true;
-      ytdlpAvailable = health?.ytdlpAvailable === true;
-      ffmpegAvailable = health?.ffmpegAvailable === true;
-    } catch { engineHealth = null; proxyConfigured = false; ytdlpAvailable = null; ffmpegAvailable = null; }
+      await refreshHealth();
+    } catch {
+      engineHealth = null;
+      proxyConfigured = false;
+      ytdlpAvailable = null;
+      ffmpegAvailable = null;
+      ffmpegSource = "missing";
+    }
     syncSettingsUI();
     await refreshJobs();
-    maybeShowYtdlpOnboarding();
+    maybeShowToolsOnboarding();
     if (settings.autoCheckUpdates) {
       checkAppUpdate(true);
     }

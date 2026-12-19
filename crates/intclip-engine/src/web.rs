@@ -41,46 +41,129 @@ pub struct WebDownloadOutput {
     pub quality_label: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolSource {
+    Env,
+    Managed,
+    Path,
+    Missing,
+}
+
+impl ToolSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Env => "env",
+            Self::Managed => "managed",
+            Self::Path => "path",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTool {
+    pub path: PathBuf,
+    pub source: ToolSource,
+}
+
 pub fn find_ytdlp() -> Option<PathBuf> {
-    find_tool("YTDLP_PATH", &["yt-dlp.exe", "yt-dlp"])
+    resolve_tool_with(
+        std::env::var_os("YTDLP_PATH").as_deref(),
+        std::env::var_os("INTCLIP_DATA_DIR").as_deref().map(Path::new),
+        std::env::current_exe().ok().as_deref().and_then(Path::parent),
+        std::env::var_os("PATH").as_deref(),
+        &["yt-dlp.exe", "yt-dlp"],
+        false,
+    )
+    .map(|tool| tool.path)
+}
+
+pub fn resolve_ffmpeg() -> Option<ResolvedTool> {
+    resolve_tool_with(
+        std::env::var_os("FFMPEG_PATH").as_deref(),
+        std::env::var_os("INTCLIP_DATA_DIR").as_deref().map(Path::new),
+        std::env::current_exe().ok().as_deref().and_then(Path::parent),
+        std::env::var_os("PATH").as_deref(),
+        &["ffmpeg.exe", "ffmpeg"],
+        true,
+    )
 }
 
 pub fn find_ffmpeg() -> Option<PathBuf> {
-    find_tool("FFMPEG_PATH", &["ffmpeg.exe", "ffmpeg"])
+    resolve_ffmpeg().map(|tool| tool.path)
 }
 
-fn find_tool(env_key: &str, names: &[&str]) -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os(env_key) {
+#[allow(dead_code)]
+pub fn ffmpeg_source() -> ToolSource {
+    resolve_ffmpeg().map_or(ToolSource::Missing, |tool| tool.source)
+}
+
+#[allow(dead_code)]
+pub fn resolve_ffprobe() -> Option<ResolvedTool> {
+    resolve_tool_with(
+        std::env::var_os("FFPROBE_PATH").as_deref(),
+        std::env::var_os("INTCLIP_DATA_DIR").as_deref().map(Path::new),
+        std::env::current_exe().ok().as_deref().and_then(Path::parent),
+        std::env::var_os("PATH").as_deref(),
+        &["ffprobe.exe", "ffprobe"],
+        true,
+    )
+}
+
+#[allow(dead_code)]
+pub fn find_ffprobe() -> Option<PathBuf> {
+    resolve_ffprobe().map(|tool| tool.path)
+}
+
+fn resolve_tool_with(
+    env_override: Option<&std::ffi::OsStr>,
+    data_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+    names: &[&str],
+    check_bin_subdir: bool,
+) -> Option<ResolvedTool> {
+    if let Some(value) = env_override {
         let path = PathBuf::from(value);
         if path.is_file() {
-            return Some(path);
+            return Some(ResolvedTool {
+                path,
+                source: ToolSource::Env,
+            });
         }
     }
-    if let Some(data_dir) = std::env::var_os("INTCLIP_DATA_DIR") {
-        let dir = PathBuf::from(data_dir);
-        for name in names {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+    for base in [data_dir, exe_dir].into_iter().flatten() {
+        if check_bin_subdir {
+            let bin_dir = base.join("bin");
             for name in names {
-                let candidate = dir.join(name);
+                let candidate = bin_dir.join(name);
                 if candidate.is_file() {
-                    return Some(candidate);
+                    return Some(ResolvedTool {
+                        path: candidate,
+                        source: ToolSource::Managed,
+                    });
                 }
             }
         }
+        for name in names {
+            let candidate = base.join(name);
+            if candidate.is_file() {
+                return Some(ResolvedTool {
+                    path: candidate,
+                    source: ToolSource::Managed,
+                });
+            }
+        }
     }
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
             for name in names {
                 let candidate = dir.join(name);
                 if candidate.is_file() {
-                    return Some(candidate);
+                    return Some(ResolvedTool {
+                        path: candidate,
+                        source: ToolSource::Path,
+                    });
                 }
             }
         }
@@ -186,6 +269,61 @@ pub fn format_selector_for(quality_id: Option<&str>) -> String {
     "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_owned()
 }
 
+fn ffmpeg_location_dir(ffmpeg: Option<&Path>) -> Option<&Path> {
+    ffmpeg
+        .and_then(Path::parent)
+        .filter(|dir| !dir.as_os_str().is_empty())
+}
+
+fn build_ytdlp_download_args(
+    url: &str,
+    out_path: &Path,
+    selector: &str,
+    concurrency: usize,
+    ffmpeg_path: Option<&Path>,
+    use_proxy: bool,
+    proxy_url: Option<&str>,
+) -> Result<Vec<std::ffi::OsString>, String> {
+    let fragments = concurrency.clamp(1, 16).to_string();
+    let mut args: Vec<std::ffi::OsString> = [
+        "--newline",
+        "--progress",
+        "--no-playlist",
+        "--no-part",
+        "--no-mtime",
+        "--no-warnings",
+        "--no-color",
+        "--merge-output-format",
+        "mp4",
+        "--concurrent-fragments",
+    ]
+    .into_iter()
+    .map(std::ffi::OsString::from)
+    .collect();
+    args.push(fragments.into());
+    if let Some(dir) = ffmpeg_location_dir(ffmpeg_path) {
+        args.push("--ffmpeg-location".into());
+        args.push(dir.as_os_str().to_owned());
+    }
+    if use_proxy {
+        let proxy = proxy_url
+            .filter(|s| !s.is_empty())
+            .ok_or("Proxy mode dipilih, tetapi HLS_PROXY_URL belum dikonfigurasi.")?;
+        args.push("--proxy".into());
+        args.push(proxy.into());
+    } else {
+        args.push("--proxy".into());
+        args.push(std::ffi::OsString::new());
+    }
+    args.push("-f".into());
+    args.push(selector.into());
+    args.push("-o".into());
+    args.push(out_path.as_os_str().to_owned());
+    args.push("--".into());
+    args.push(url.into());
+    Ok(args)
+}
+
 pub fn download_ytdlp(
     url: &str,
     out_path: &Path,
@@ -201,34 +339,19 @@ pub fn download_ytdlp(
     })?;
     let selector = format_selector_for(quality_id);
     let label = quality_label_for(quality_id);
-    let fragments = concurrency.clamp(1, 16).to_string();
+    let ffmpeg = find_ffmpeg();
+    let args = build_ytdlp_download_args(
+        url,
+        out_path,
+        &selector,
+        concurrency,
+        ffmpeg.as_deref(),
+        use_proxy,
+        proxy_url,
+    )?;
 
     let mut cmd = Command::new(&bin);
-    cmd.args([
-        "--newline",
-        "--progress",
-        "--no-playlist",
-        "--no-part",
-        "--no-mtime",
-        "--no-warnings",
-        "--no-color",
-        "--merge-output-format",
-        "mp4",
-        "--concurrent-fragments",
-        &fragments,
-    ]);
-    if let Some(ffmpeg) = find_ffmpeg() {
-        if let Some(dir) = ffmpeg.parent() {
-            cmd.arg("--ffmpeg-location").arg(dir);
-        }
-    }
-    apply_proxy_arg(&mut cmd, use_proxy, proxy_url)?;
-    cmd.arg("-f")
-        .arg(&selector)
-        .arg("-o")
-        .arg(out_path)
-        .arg("--")
-        .arg(url);
+    cmd.args(&args);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -711,5 +834,140 @@ mod tests {
         assert_eq!(encode_base64(b"Man"), "TWFu");
         assert_eq!(encode_base64(b"Ma"), "TWE=");
         assert_eq!(encode_base64(b"M"), "TQ==");
+    }
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("intclip-web-{label}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolves_ffmpeg_precedence_env_managed_path_missing() {
+        let root = temp_test_dir("ffmpeg-prec");
+        let env_bin = root.join("custom-ffmpeg.exe");
+        let data_dir = root.join("data");
+        let data_bin = data_dir.join("bin");
+        let managed_bin = data_bin.join("ffmpeg.exe");
+        let path_dir = root.join("sys-path");
+        let path_bin = path_dir.join("ffmpeg.exe");
+        let missing_env = root.join("does-not-exist.exe");
+
+        std::fs::create_dir_all(&data_bin).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::write(&env_bin, b"env").unwrap();
+        std::fs::write(&managed_bin, b"managed").unwrap();
+        std::fs::write(&path_bin, b"path").unwrap();
+
+        let names = &["ffmpeg.exe", "ffmpeg"];
+
+        // Env wins over managed and PATH.
+        let resolved = resolve_tool_with(
+            Some(env_bin.as_os_str()),
+            Some(&data_dir),
+            None,
+            Some(path_dir.as_os_str()),
+            names,
+            true,
+        )
+        .unwrap();
+        assert_eq!(resolved.source, ToolSource::Env);
+        assert_eq!(resolved.path, env_bin);
+
+        // Non-existent env falls through to managed <data_dir>/bin/.
+        let resolved = resolve_tool_with(
+            Some(missing_env.as_os_str()),
+            Some(&data_dir),
+            None,
+            Some(path_dir.as_os_str()),
+            names,
+            true,
+        )
+        .unwrap();
+        assert_eq!(resolved.source, ToolSource::Managed);
+        assert_eq!(resolved.path, managed_bin);
+
+        // Without managed binary, falls back to PATH.
+        std::fs::remove_file(&managed_bin).unwrap();
+        let resolved = resolve_tool_with(
+            None,
+            Some(&data_dir),
+            None,
+            Some(path_dir.as_os_str()),
+            names,
+            true,
+        )
+        .unwrap();
+        assert_eq!(resolved.source, ToolSource::Path);
+        assert_eq!(resolved.path, path_bin);
+
+        // Missing everywhere returns None.
+        std::fs::remove_file(&path_bin).unwrap();
+        assert!(resolve_tool_with(None, Some(&data_dir), None, Some(path_dir.as_os_str()), names, true).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_managed_ffprobe_in_data_bin() {
+        let root = temp_test_dir("ffprobe-managed");
+        let data_dir = root.join("data");
+        let bin_dir = data_dir.join("bin");
+        let ffprobe_path = bin_dir.join("ffprobe.exe");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(&ffprobe_path, b"ffprobe").unwrap();
+
+        let resolved = resolve_tool_with(
+            None,
+            Some(&data_dir),
+            None,
+            None,
+            &["ffprobe.exe", "ffprobe"],
+            true,
+        )
+        .unwrap();
+        assert_eq!(resolved.source, ToolSource::Managed);
+        assert_eq!(resolved.path, ffprobe_path);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ytdlp_download_args_include_ffmpeg_location_when_present() {
+        let bin_dir = PathBuf::from(r"C:\IntClip\data\bin");
+        let ffmpeg = bin_dir.join("ffmpeg.exe");
+        let out = PathBuf::from(r"C:\Downloads\video.mp4");
+
+        let args_with = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            4,
+            Some(&ffmpeg),
+            false,
+            None,
+        )
+        .unwrap();
+        let pos = args_with
+            .iter()
+            .position(|a| a == "--ffmpeg-location")
+            .expect("expected --ffmpeg-location");
+        assert_eq!(args_with[pos + 1], bin_dir.as_os_str());
+
+        let args_without = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            4,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!args_without.iter().any(|a| a == "--ffmpeg-location"));
     }
 }

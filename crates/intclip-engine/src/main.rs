@@ -593,6 +593,7 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
         return empty_response(&mut stream, 204);
     }
     if method == "GET" && path == "/health" {
+        let ffmpeg = web::resolve_ffmpeg();
         return response(
             &mut stream,
             200,
@@ -604,7 +605,8 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
                 "version": ENGINE_VERSION,
                 "proxyConfigured": std::env::var("HLS_PROXY_URL").is_ok(),
                 "ytdlpAvailable": web::find_ytdlp().is_some(),
-                "ffmpegAvailable": web::find_ffmpeg().is_some(),
+                "ffmpegAvailable": ffmpeg.is_some(),
+                "ffmpegSource": ffmpeg.as_ref().map_or(web::ToolSource::Missing, |t| t.source).as_str(),
                 "outputDir": app.output_dir().to_string_lossy(),
                 "dataDir": app.data_dir.to_string_lossy(),
                 "storageMode": std::env::var("INTCLIP_STORAGE_MODE").unwrap_or_else(|_| "standalone".into()),
@@ -963,7 +965,11 @@ fn thumbnail(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
     let proxy = p["useProxy"].as_bool().unwrap_or(false);
     let result = context(proxy, 8)
         .map_err(|e| e)
-        .and_then(|ctx| HlsAdapter.preview(url, &ctx).map_err(|e| e.message()));
+        .and_then(|ctx| {
+            HlsAdapter
+                .preview_with_ffmpeg(url, &ctx, web::find_ffmpeg().as_deref())
+                .map_err(|e| e.message())
+        });
     match result {
         Ok(Some(t)) => response(stream, 200, json!({"thumbnail":t})),
         Ok(None) => response(stream, 200, json!({"thumbnail":null})),
@@ -1146,7 +1152,7 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
             output_dir: target_output_dir.clone(),
             file_name: out.file_name().unwrap().to_string_lossy().into_owned(),
             selected_quality_id: p["qualityId"].as_str().map(str::to_owned),
-            ffmpeg_path: None,
+            ffmpeg_path: web::find_ffmpeg(),
         };
         HlsAdapter
             .download_to_with_browser_headers(

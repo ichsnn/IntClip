@@ -261,7 +261,7 @@
             <div class="settings-panel" data-settings-panel="engine" hidden>
               <div class="settings-panel-header">
                 <h2>Engine &amp; Tools</h2>
-                <p>Inspect the local Rust engine and manage optional video extractors.</p>
+                <p>Inspect the local Rust engine and manage required media tools.</p>
               </div>
 
               <div class="settings-section">
@@ -288,7 +288,10 @@
                 <dl class="settings-info">
                   <div class="settings-info-row">
                     <dt>FFmpeg</dt>
-                    <dd><span id="setting-ffmpeg-status" class="diag-pill">Unknown</span></dd>
+                    <dd class="ytdlp-control">
+                      <span id="setting-ffmpeg-status" class="diag-pill">Unknown</span>
+                      <button id="setting-install-ffmpeg" class="compact-btn" type="button">Install FFmpeg</button>
+                    </dd>
                   </div>
                   <div class="settings-info-row">
                     <dt>yt-dlp</dt>
@@ -300,8 +303,17 @@
                 </dl>
 
                 <p id="setting-ffmpeg-note" class="info-banner" hidden>
-                  FFmpeg was not found on <code>PATH</code>. Install it (for example <code>winget install Gyan.FFmpeg</code>) or set <code>FFMPEG_PATH</code> to enable MP4 remuxing and thumbnails.
+                  FFmpeg was not found. Click <strong>Install FFmpeg</strong> to download managed <code>ffmpeg.exe</code> and <code>ffprobe.exe</code> into <code>&lt;data_dir&gt;\bin\</code>, or install it on <code>PATH</code> / set <code>FFMPEG_PATH</code> to enable MP4 remuxing and thumbnails.
                 </p>
+                <div id="setting-ffmpeg-progress-box" class="ytdlp-progress-box" hidden>
+                  <div class="progress-meta">
+                    <span id="setting-ffmpeg-stats">Connecting…</span>
+                    <strong id="setting-ffmpeg-pct">0%</strong>
+                  </div>
+                  <progress id="setting-ffmpeg-progress" max="100" value="0"></progress>
+                </div>
+                <p id="setting-ffmpeg-feedback" class="ytdlp-feedback" role="status" hidden></p>
+
                 <p id="setting-ytdlp-note" class="info-banner" hidden>
                   Install <code>yt-dlp</code> into the IntClip app folder to enable YouTube and 1,000+ other video websites.
                 </p>
@@ -435,6 +447,10 @@
       <button id="add-fetch" type="submit">Fetch</button>
     </form>
 
+    <p id="add-ffmpeg-hint" class="info-banner" hidden>
+      FFmpeg is required for MP4 remuxing and thumbnails. Open <strong>Settings → Engine &amp; Tools</strong> to install FFmpeg automatically.
+    </p>
+
     <p id="add-ytdlp-hint" class="info-banner" hidden>
       For YouTube and other sites, open <strong>Settings</strong> and install <code>yt-dlp</code>. Direct <code>.m3u8</code> links and simple embed pages work without it.
     </p>
@@ -541,27 +557,66 @@
     </div>
   </dialog>
 
-  <dialog id="ytdlp-onboarding-dialog" class="add-dialog" aria-labelledby="onboarding-ytdlp-title">
+  <dialog id="tools-onboarding-dialog" class="add-dialog tools-dialog" aria-labelledby="onboarding-tools-title">
     <div class="dialog-header">
-      <h2 id="onboarding-ytdlp-title">Install yt-dlp?</h2>
-      <button id="onboarding-ytdlp-close" class="icon-button dialog-close" type="button" aria-label="Close dialog" title="Close">
+      <h2 id="onboarding-tools-title">Setup Media Tools</h2>
+      <button id="onboarding-tools-close" class="icon-button dialog-close" type="button" aria-label="Close dialog" title="Close" hidden>
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
           <path d="M18 6 6 18M6 6l12 12"/>
         </svg>
       </button>
     </div>
-    <p>Install <code>yt-dlp</code> into the IntClip app folder to enable downloading from YouTube and 1,000+ other video websites, in addition to direct <code>.m3u8</code> streams.</p>
-    <div id="onboarding-ytdlp-progress-box" class="ytdlp-progress-box" hidden>
-      <div class="progress-meta">
-        <span id="onboarding-ytdlp-stats">Connecting…</span>
-        <strong id="onboarding-ytdlp-pct">0%</strong>
-      </div>
-      <progress id="onboarding-ytdlp-progress" max="100" value="0"></progress>
+    <p>IntClip requires both FFmpeg and <code>yt-dlp</code> to remux MP4 videos, generate thumbnails, and download from YouTube and 1,000+ other websites.</p>
+
+    <div class="onboarding-tools-list">
+      <section id="onboarding-ffmpeg-card" class="tool-setup-card" aria-label="FFmpeg setup">
+        <div class="tool-card-header">
+          <div class="tool-card-title">
+            <strong>FFmpeg</strong>
+            <span class="tool-badge required">Required</span>
+          </div>
+          <div class="ytdlp-control">
+            <span id="onboarding-ffmpeg-status" class="diag-pill">Missing</span>
+            <button id="onboarding-ffmpeg-install" class="compact-btn" type="button">Install</button>
+          </div>
+        </div>
+        <p class="tool-card-desc">Downloads <code>ffmpeg.exe</code> and <code>ffprobe.exe</code> (~85 MB ZIP) into <code>&lt;data_dir&gt;\bin\</code> for MP4 remuxing and thumbnails.</p>
+        <div id="onboarding-ffmpeg-progress-box" class="ytdlp-progress-box" hidden>
+          <div class="progress-meta">
+            <span id="onboarding-ffmpeg-stats">Connecting…</span>
+            <strong id="onboarding-ffmpeg-pct">0%</strong>
+          </div>
+          <progress id="onboarding-ffmpeg-progress" max="100" value="0"></progress>
+        </div>
+        <p id="onboarding-ffmpeg-feedback" class="ytdlp-feedback" role="status" hidden></p>
+      </section>
+
+      <section id="onboarding-ytdlp-card" class="tool-setup-card" aria-label="yt-dlp setup">
+        <div class="tool-card-header">
+          <div class="tool-card-title">
+            <strong>yt-dlp</strong>
+            <span class="tool-badge required">Required</span>
+          </div>
+          <div class="ytdlp-control">
+            <span id="onboarding-ytdlp-status" class="diag-pill">Not installed</span>
+            <button id="onboarding-ytdlp-install" class="compact-btn" type="button">Install</button>
+          </div>
+        </div>
+        <p class="tool-card-desc">Enables downloading from YouTube and 1,000+ other websites, in addition to direct <code>.m3u8</code> streams.</p>
+        <div id="onboarding-ytdlp-progress-box" class="ytdlp-progress-box" hidden>
+          <div class="progress-meta">
+            <span id="onboarding-ytdlp-stats">Connecting…</span>
+            <strong id="onboarding-ytdlp-pct">0%</strong>
+          </div>
+          <progress id="onboarding-ytdlp-progress" max="100" value="0"></progress>
+        </div>
+        <p id="onboarding-ytdlp-feedback" class="ytdlp-feedback" role="status" hidden></p>
+      </section>
     </div>
-    <p id="onboarding-ytdlp-feedback" class="ytdlp-feedback" role="status" hidden></p>
+
     <div class="controls">
-      <button id="onboarding-ytdlp-skip" type="button">Not now</button>
-      <button id="onboarding-ytdlp-install" class="primary" type="button">Install yt-dlp</button>
+      <button id="onboarding-tools-recheck" type="button">Re-check</button>
+      <button id="onboarding-tools-action" class="primary" type="button">Install</button>
     </div>
   </dialog>
 </body>
