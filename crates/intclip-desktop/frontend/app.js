@@ -3,6 +3,7 @@ const { listen } = window.__TAURI__.event;
 const byId = id => document.getElementById(id);
 const SETTINGS_KEY = "intclipDesktopSettings";
 const FILTER_KEY = "intclipDesktopFilters";
+const ONBOARDING_YTDLP_KEY = "intclipYtdlpPromptDismissed";
 const DEFAULT_SETTINGS = {
   workerCount: 8,
   defaultRoute: "direct",
@@ -13,6 +14,7 @@ const DEFAULT_SETTINGS = {
 let online = false;
 let proxyConfigured = false;
 let ytdlpAvailable = null;
+let ffmpegAvailable = null;
 let installingYtdlp = false;
 let engineHealth = null;
 let engineUrl = "";
@@ -725,10 +727,31 @@ function syncSettingsUI() {
     const version = engineHealth.version ? ` v${engineHealth.version}` : "";
     byId("setting-engine-info").textContent = `${name}${version}`;
     byId("setting-engine-info").title = engineUrl;
+    const modeMap = {
+      installed: "Installed (%APPDATA%)",
+      portable: "Portable (./data)",
+      "portable-fallback": "Portable fallback (%APPDATA%)",
+      standalone: "Standalone"
+    };
+    byId("setting-storage-mode").textContent = modeMap[engineHealth.storageMode] || engineHealth.storageMode || "Unknown";
+    byId("setting-data-dir").textContent = engineHealth.dataDir || "—";
+    const portableWarn = byId("setting-portable-warning");
+    if (engineHealth.portableWarning) {
+      portableWarn.textContent = engineHealth.portableWarning;
+      portableWarn.hidden = false;
+    } else {
+      portableWarn.hidden = true;
+    }
   } else if (online) {
     byId("setting-engine-info").textContent = "Connected";
+    byId("setting-storage-mode").textContent = "Unknown";
+    byId("setting-data-dir").textContent = "—";
+    byId("setting-portable-warning").hidden = true;
   } else {
     byId("setting-engine-info").textContent = "Offline";
+    byId("setting-storage-mode").textContent = "Unknown";
+    byId("setting-data-dir").textContent = "—";
+    byId("setting-portable-warning").hidden = true;
   }
 
   if (online) {
@@ -738,14 +761,21 @@ function syncSettingsUI() {
       proxyConfigured ? "ok" : "warn"
     );
     setDiagPill(
+      byId("setting-ffmpeg-status"),
+      ffmpegAvailable ? "Available" : "Missing",
+      ffmpegAvailable ? "ok" : "warn"
+    );
+    setDiagPill(
       byId("setting-ytdlp-status"),
       ytdlpAvailable ? "Available" : "Not installed",
       ytdlpAvailable ? "ok" : "warn"
     );
   } else {
     setDiagPill(byId("setting-proxy-status"), "Unknown", null);
+    setDiagPill(byId("setting-ffmpeg-status"), "Unknown", null);
     setDiagPill(byId("setting-ytdlp-status"), "Unknown", null);
   }
+  byId("setting-ffmpeg-note").hidden = ffmpegAvailable !== false;
   const installBtn = byId("setting-install-ytdlp");
   if (!installingYtdlp) {
     installBtn.disabled = false;
@@ -764,23 +794,23 @@ function formatEta(seconds) {
   return `~${m}m ${s}s left`;
 }
 
-function updateYtdlpProgress(payload) {
-  const box = byId("setting-ytdlp-progress-box");
-  if (!installingYtdlp || !payload) return;
+function applyYtdlpProgressTo(prefix, payload) {
+  const box = byId(`${prefix}-progress-box`);
+  if (!box) return;
   box.hidden = false;
   const downloaded = Number(payload.downloaded) || 0;
   const total = Number(payload.total) || 0;
   const speed = Number(payload.speed) || 0;
   const pct = total > 0 ? Math.max(0, Math.min(100, Math.round(Number(payload.percent) || 0))) : 0;
 
-  const progress = byId("setting-ytdlp-progress");
+  const progress = byId(`${prefix}-progress`);
   if (total > 0) {
     progress.max = 100;
     progress.value = pct;
-    byId("setting-ytdlp-pct").textContent = `${pct}%`;
+    byId(`${prefix}-pct`).textContent = `${pct}%`;
   } else {
     progress.removeAttribute("value");
-    byId("setting-ytdlp-pct").textContent = formatSize(downloaded);
+    byId(`${prefix}-pct`).textContent = formatSize(downloaded);
   }
 
   const parts = [];
@@ -788,22 +818,70 @@ function updateYtdlpProgress(payload) {
   if (speed > 0) parts.push(`${formatSize(speed)}/s`);
   const eta = formatEta(payload.etaSeconds);
   if (eta) parts.push(eta);
-  byId("setting-ytdlp-stats").textContent = parts.join(" · ");
+  byId(`${prefix}-stats`).textContent = parts.join(" · ");
 }
 
-async function installYtdlp() {
+function updateYtdlpProgress(payload) {
+  if (!installingYtdlp || !payload) return;
+  applyYtdlpProgressTo("setting-ytdlp", payload);
+  if (byId("ytdlp-onboarding-dialog").open) {
+    applyYtdlpProgressTo("onboarding-ytdlp", payload);
+  }
+}
+
+function dismissYtdlpOnboarding() {
+  try { localStorage.setItem(ONBOARDING_YTDLP_KEY, "1"); } catch { /* ignore */ }
+  const dialog = byId("ytdlp-onboarding-dialog");
+  if (dialog.open) dialog.close();
+}
+
+function maybeShowYtdlpOnboarding() {
+  if (!online || ytdlpAvailable !== false) return;
+  try {
+    if (localStorage.getItem(ONBOARDING_YTDLP_KEY) === "1") return;
+  } catch { /* ignore */ }
+  if (
+    settingsOpen
+    || byId("add-dialog").open
+    || byId("delete-dialog").open
+    || byId("close-dialog").open
+  ) {
+    return;
+  }
+  const dialog = byId("ytdlp-onboarding-dialog");
+  if (!dialog.open) {
+    byId("onboarding-ytdlp-progress-box").hidden = true;
+    byId("onboarding-ytdlp-feedback").hidden = true;
+    byId("onboarding-ytdlp-skip").hidden = false;
+    byId("onboarding-ytdlp-skip").disabled = false;
+    byId("onboarding-ytdlp-close").disabled = false;
+    const installBtn = byId("onboarding-ytdlp-install");
+    installBtn.disabled = false;
+    installBtn.textContent = "Install yt-dlp";
+    installBtn.dataset.done = "";
+    dialog.showModal();
+  }
+}
+
+async function installYtdlp(source = "settings") {
   if (installingYtdlp) return;
   installingYtdlp = true;
-  const btn = byId("setting-install-ytdlp");
-  const feedback = byId("setting-ytdlp-feedback");
-  const progressBox = byId("setting-ytdlp-progress-box");
+  const isOnboarding = source === "onboarding";
+  const prefix = isOnboarding ? "onboarding-ytdlp" : "setting-ytdlp";
+  const btn = byId(isOnboarding ? "onboarding-ytdlp-install" : "setting-install-ytdlp");
+  const feedback = byId(`${prefix}-feedback`);
+  const progressBox = byId(`${prefix}-progress-box`);
   btn.disabled = true;
   btn.textContent = "Installing…";
+  if (isOnboarding) {
+    byId("onboarding-ytdlp-skip").disabled = true;
+    byId("onboarding-ytdlp-close").disabled = true;
+  }
   feedback.classList.remove("ok", "error");
   feedback.hidden = true;
-  byId("setting-ytdlp-progress").value = 0;
-  byId("setting-ytdlp-pct").textContent = "0%";
-  byId("setting-ytdlp-stats").textContent = "Connecting to GitHub releases…";
+  byId(`${prefix}-progress`).value = 0;
+  byId(`${prefix}-pct`).textContent = "0%";
+  byId(`${prefix}-stats`).textContent = "Connecting to GitHub releases…";
   progressBox.hidden = false;
   try {
     const res = await invoke("install_ytdlp");
@@ -813,6 +891,7 @@ async function installYtdlp() {
         engineHealth = health;
         proxyConfigured = health?.proxyConfigured === true;
         ytdlpAvailable = health?.ytdlpAvailable === true;
+        ffmpegAvailable = health?.ffmpegAvailable === true;
       } catch {
         ytdlpAvailable = true;
       }
@@ -824,10 +903,24 @@ async function installYtdlp() {
     feedback.textContent = `yt-dlp installed successfully${sizeText}. Ready to fetch YouTube and web URLs.`;
     feedback.hidden = false;
     byId("add-ytdlp-hint").hidden = true;
+    try { localStorage.setItem(ONBOARDING_YTDLP_KEY, "1"); } catch { /* ignore */ }
+    if (isOnboarding) {
+      byId("onboarding-ytdlp-skip").hidden = true;
+      byId("onboarding-ytdlp-close").disabled = false;
+      btn.disabled = false;
+      btn.textContent = "Done";
+      btn.dataset.done = "1";
+    }
   } catch (error) {
     feedback.classList.add("error");
     feedback.textContent = String(error);
     feedback.hidden = false;
+    if (isOnboarding) {
+      byId("onboarding-ytdlp-skip").disabled = false;
+      byId("onboarding-ytdlp-close").disabled = false;
+      btn.disabled = false;
+      btn.textContent = "Retry install";
+    }
   } finally {
     installingYtdlp = false;
     progressBox.hidden = true;
@@ -853,6 +946,7 @@ async function openSettingsView() {
       engineHealth = health;
       proxyConfigured = health?.proxyConfigured === true;
       ytdlpAvailable = health?.ytdlpAvailable === true;
+      ffmpegAvailable = health?.ffmpegAvailable === true;
       downloadDir = engineSettings?.outputDir || health?.outputDir || downloadDir;
     } catch { /* keep previous state */ }
   }
@@ -1152,7 +1246,24 @@ byId("setting-auto-select").addEventListener("change", event => {
   saveSettings();
 });
 byId("setting-check-ip").addEventListener("click", checkEngineIp);
-byId("setting-install-ytdlp").addEventListener("click", installYtdlp);
+byId("setting-install-ytdlp").addEventListener("click", () => installYtdlp("settings"));
+byId("onboarding-ytdlp-close").addEventListener("click", () => {
+  if (!installingYtdlp) dismissYtdlpOnboarding();
+});
+byId("onboarding-ytdlp-skip").addEventListener("click", () => {
+  if (!installingYtdlp) dismissYtdlpOnboarding();
+});
+byId("onboarding-ytdlp-install").addEventListener("click", event => {
+  if (event.currentTarget.dataset.done === "1") {
+    byId("ytdlp-onboarding-dialog").close();
+    return;
+  }
+  installYtdlp("onboarding");
+});
+byId("ytdlp-onboarding-dialog").addEventListener("cancel", event => {
+  if (installingYtdlp) event.preventDefault();
+  else dismissYtdlpOnboarding();
+});
 byId("settings-reset").addEventListener("click", async () => {
   settings = { ...DEFAULT_SETTINGS };
   saveSettings();
@@ -1353,9 +1464,11 @@ async function initialize() {
       engineHealth = health;
       proxyConfigured = health?.proxyConfigured === true;
       ytdlpAvailable = health?.ytdlpAvailable === true;
-    } catch { engineHealth = null; proxyConfigured = false; ytdlpAvailable = null; }
+      ffmpegAvailable = health?.ffmpegAvailable === true;
+    } catch { engineHealth = null; proxyConfigured = false; ytdlpAvailable = null; ffmpegAvailable = null; }
     syncSettingsUI();
     await refreshJobs();
+    maybeShowYtdlpOnboarding();
     setInterval(refreshJobs, 1000);
   } catch (error) {
     byId("engine-status").textContent = "Engine offline";

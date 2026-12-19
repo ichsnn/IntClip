@@ -1205,6 +1205,11 @@ dialog.add-dialog { width: min(460px, 92vw); }
   text-align: right;
   overflow-wrap: anywhere;
 }
+.mono-dd {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  color: var(--dim);
+}
 .ytdlp-control {
   display: inline-flex;
   align-items: center;
