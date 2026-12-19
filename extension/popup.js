@@ -4,6 +4,7 @@ let currentTabId = null;
 const launching = new Set();
 let toastTimer = null;
 let streamRefreshPromise = null;
+let ytdlpAvailable = null;
 const DEFAULTS = { workerCount: 8, networkRoute: "proxy", useBrowserSession: false };
 const FALLBACK_KEY = "hlsDownloaderState";
 const DL_ICON = `<svg class="btn-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m6 11 6 6 6-6"/><path d="M4 21h16"/></svg>`;
@@ -108,23 +109,37 @@ function refreshStreams(manual = false) {
           qualityCache.set(item.url, qualityState);
           loadQualityOptions(item);
         }
+        const needsYtdlp = requiresYtdlp(item, qualityState);
+        const ytdlpMissing = needsYtdlp && ytdlpAvailable === false;
         if (streamIndex < 3 && item.sourceType !== "web" && !thumbnailCache.has(item.url) && !thumbnailRequests.has(item.url)) loadPlaylistThumbnail(item);
         const select = document.createElement("select"); select.className = "quality-select";
-        const choices = qualityState.loading ? [{ id: "", label: "Loading qualities…" }]
+        const choices = ytdlpMissing && (!qualityState.qualities.length || qualityState.error)
+          ? [{ id: "", label: "yt-dlp required" }]
+          : qualityState.loading ? [{ id: "", label: "Loading qualities…" }]
           : qualityState.qualities.length ? qualityState.qualities : [{ id: "", label: "Auto · engine default" }];
         for (const quality of choices) {
           const option = document.createElement("option"); option.value = quality.id == null ? "" : String(quality.id); option.textContent = quality.label;
           select.append(option);
         }
         select.value = qualityState.selected ?? (qualityState.selectedId == null ? (choices[0]?.id ?? "") : String(qualityState.selectedId));
-        select.disabled = qualityState.loading || choices.length < 2;
+        select.disabled = ytdlpMissing || qualityState.loading || choices.length < 2;
         select.addEventListener("change", () => { qualityState.selected = select.value; });
-        detail.append(title, meta, select, url);
+        detail.append(title, meta);
+        if (!ytdlpMissing) detail.append(select);
+        detail.append(url);
         const action = document.createElement("button"); action.className = "download-button";
         action.innerHTML = launching.has(item.url) ? "Starting…" : `${DL_ICON}<span>Download</span>`;
-        action.disabled = launching.has(item.url);
+        action.disabled = launching.has(item.url) || ytdlpMissing;
+        if (ytdlpMissing) action.title = "Install yt-dlp in IntClip Desktop Settings to download this video";
         action.addEventListener("click", () => startDownload(item, action));
-        row.append(thumbnail, detail, action); list.append(row);
+        row.append(thumbnail, detail, action);
+        if (ytdlpMissing) {
+          const warning = document.createElement("span");
+          warning.className = "ytdlp-warning";
+          warning.textContent = "Requires yt-dlp — Open IntClip Desktop → Settings (⚙) → Engine & Tools → Install.";
+          row.append(warning);
+        }
+        list.append(row);
       }
     } catch {
       $("detectState").textContent = "Detection unavailable";
@@ -217,15 +232,23 @@ $("useBrowserSession").addEventListener("change", async () => {
   refreshStreams();
 });
 
+function requiresYtdlp(item, qualityState) {
+  return (qualityState?.sourceType || item?.sourceType) === "web";
+}
+
 async function checkEngine() {
   try {
     const response = await fetch(`${API}/health`);
     if (!response.ok) throw new Error();
     const data = await response.json();
+    const prevYtdlp = ytdlpAvailable;
+    ytdlpAvailable = typeof data.ytdlpAvailable === "boolean" ? data.ytdlpAvailable : null;
     $("connection").textContent = `● Engine connected${data.proxyConfigured ? " · Proxy ready" : " · Proxy not configured"}`;
     $("connection").classList.add("online");
     $("footerStatus").textContent = "Ready to download";
+    if (prevYtdlp !== ytdlpAvailable) refreshStreams();
   } catch {
+    ytdlpAvailable = null;
     $("connection").textContent = "● Engine offline — start the selected engine";
     $("connection").classList.remove("online");
     $("footerStatus").textContent = "Engine unavailable";
@@ -245,6 +268,10 @@ async function checkIp() {
 
 async function startDownload(item, button) {
   if (launching.has(item.url)) return;
+  if (requiresYtdlp(item, qualityCache.get(item.url)) && ytdlpAvailable === false) {
+    $("footerStatus").textContent = "Requires yt-dlp: open IntClip Desktop → Settings (⚙) → Engine & Tools → Install.";
+    return;
+  }
   launching.add(item.url); button.disabled = true; button.textContent = "Starting…";
   try {
     const settings = await localGet(DEFAULTS);
