@@ -3,7 +3,7 @@
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,10 +16,12 @@ struct EngineProcess {
     base_url: String,
     child: Child,
     parent_pipe: Option<ChildStdin>,
+    sse_stop: Arc<AtomicBool>,
 }
 
 impl EngineProcess {
     fn shutdown(&mut self) {
+        self.sse_stop.store(true, Ordering::Relaxed);
         // Closing stdin notifies the engine's parent watchdog to cancel active
         // jobs (including yt-dlp subprocesses) and exit immediately.
         drop(self.parent_pipe.take());
@@ -168,7 +170,10 @@ async fn job_thumbnail(state: State<'_, DesktopState>, id: String) -> Result<Vec
 }
 
 #[tauri::command]
-async fn engine_start(state: State<'_, DesktopState>) -> Result<String, String> {
+async fn engine_start(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<String, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut engine = state.0.lock().map_err(|_| "Engine state unavailable.")?;
@@ -184,11 +189,89 @@ async fn engine_start(state: State<'_, DesktopState>) -> Result<String, String> 
         }
         let process = start_engine()?;
         let url = process.base_url.clone();
+        spawn_sse_bridge(app, url.clone(), Arc::clone(&process.sse_stop));
         *engine = Some(process);
         Ok(url)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn spawn_sse_bridge(app: tauri::AppHandle, base_url: String, stop: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        let Ok(client) = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+        else {
+            return;
+        };
+        let events_url = format!("{base_url}/events");
+        let mut announced_offline = false;
+
+        while !stop.load(Ordering::Relaxed) {
+            let connected = client
+                .get(&events_url)
+                .header("Accept", "text/event-stream")
+                .send()
+                .ok()
+                .filter(|resp| resp.status().is_success());
+
+            if let Some(resp) = connected {
+                announced_offline = false;
+                let _ = app.emit("intclip-engine-status", json!({ "online": true }));
+                let mut reader = BufReader::new(resp);
+                let mut line = String::new();
+                let mut event_name = String::new();
+                let mut data_buf = String::new();
+
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                            if trimmed.is_empty() {
+                                if event_name == "jobs" && !data_buf.is_empty() {
+                                    if let Ok(value) = serde_json::from_str::<Value>(&data_buf) {
+                                        let _ = app.emit("intclip-jobs-updated", value);
+                                    }
+                                }
+                                event_name.clear();
+                                data_buf.clear();
+                            } else if trimmed.starts_with(':') {
+                                continue;
+                            } else if let Some(rest) = trimmed.strip_prefix("event:") {
+                                event_name = rest.trim().to_owned();
+                            } else if let Some(rest) = trimmed.strip_prefix("data:") {
+                                let piece = rest.strip_prefix(' ').unwrap_or(rest);
+                                if !data_buf.is_empty() {
+                                    data_buf.push('\n');
+                                }
+                                data_buf.push_str(piece);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if !announced_offline {
+                announced_offline = true;
+                let _ = app.emit("intclip-engine-status", json!({ "online": false }));
+            }
+            for _ in 0..10 {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -881,6 +964,7 @@ fn start_engine() -> Result<EngineProcess, String> {
                         ),
                         child,
                         parent_pipe,
+                        sse_stop: Arc::new(AtomicBool::new(false)),
                     });
                 }
             }

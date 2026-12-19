@@ -21,6 +21,7 @@ let engineUrl = "";
 let settings = loadSettings();
 let jobs = [];
 let polling = false;
+let sseConnected = false;
 let closing = false;
 let selectedId = null;
 let settingsOpen = false;
@@ -568,6 +569,14 @@ function renderJobs() {
     : pluralFiles(jobs.length);
 }
 
+function applyJobsUpdate(nextJobs) {
+  byId("engine-status").textContent = "Engine connected";
+  byId("engine-status").title = engineUrl;
+  byId("engine-status").classList.add("online");
+  jobs = Array.isArray(nextJobs) ? nextJobs : [];
+  renderJobs();
+}
+
 async function refreshJobs(manual = false) {
   if (!online || polling) return;
   polling = true;
@@ -575,11 +584,7 @@ async function refreshJobs(manual = false) {
   if (manual) refreshBtn.classList.add("spinning");
   try {
     const data = await call("GET", "/jobs");
-    byId("engine-status").textContent = "Engine connected";
-    byId("engine-status").title = engineUrl;
-    byId("engine-status").classList.add("online");
-    jobs = Array.isArray(data.jobs) ? data.jobs : [];
-    renderJobs();
+    applyJobsUpdate(data.jobs);
   } catch (error) {
     byId("engine-status").textContent = "Engine unavailable";
     byId("engine-status").classList.remove("online");
@@ -1446,6 +1451,22 @@ async function initialize() {
   await listen("intclip-ytdlp-progress", event => {
     updateYtdlpProgress(event.payload);
   });
+  await listen("intclip-jobs-updated", event => {
+    sseConnected = true;
+    applyJobsUpdate(event.payload?.jobs);
+  });
+  await listen("intclip-engine-status", event => {
+    const isOnline = event.payload?.online === true;
+    sseConnected = isOnline;
+    if (isOnline) {
+      byId("engine-status").textContent = "Engine connected";
+      byId("engine-status").title = engineUrl;
+      byId("engine-status").classList.add("online");
+    } else {
+      byId("engine-status").textContent = "Engine reconnecting…";
+      byId("engine-status").classList.remove("online");
+    }
+  });
   await listen("intclip-close-requested", async () => {
     if (closing || byId("close-dialog").open) return;
     await refreshJobs();
@@ -1469,7 +1490,7 @@ async function initialize() {
     syncSettingsUI();
     await refreshJobs();
     maybeShowYtdlpOnboarding();
-    setInterval(refreshJobs, 1000);
+    setInterval(() => { if (!sseConnected) refreshJobs(); }, 5000);
   } catch (error) {
     byId("engine-status").textContent = "Engine offline";
     message(error);
