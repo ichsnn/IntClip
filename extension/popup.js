@@ -1,5 +1,12 @@
 const API = "http://127.0.0.1:8787";
 const $ = id => document.getElementById(id);
+function apiFetch(path, init = {}) {
+  return fetch(`${API}${path}`, {
+    ...init,
+    mode: "cors",
+    headers: { "X-IntClip-Client": "extension", ...(init.headers || {}) }
+  });
+}
 let currentTabId = null;
 const launching = new Set();
 let toastTimer = null;
@@ -169,7 +176,7 @@ function loadQualityOptions(item) {
   if (qualityRequests.has(url)) return qualityRequests.get(url);
   const request = (async () => {
     const settings = await localGet(DEFAULTS);
-    const response = await fetch(`${API}/qualities`, {
+    const response = await apiFetch("/qualities", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url, useProxy: settings.networkRoute === "proxy", browserHeadersByOrigin: settings.useBrowserSession ? item.browserHeadersByOrigin : undefined })
     });
@@ -197,7 +204,7 @@ function loadPlaylistThumbnail(item) {
   const url = typeof item === "string" ? item : item.url;
   const request = (async () => {
     const settings = await localGet(DEFAULTS);
-    const response = await fetch(`${API}/thumbnail`, {
+    const response = await apiFetch("/thumbnail", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url, useProxy: settings.networkRoute === "proxy", browserHeadersByOrigin: settings.useBrowserSession ? item.browserHeadersByOrigin : undefined })
     });
@@ -242,7 +249,7 @@ function requiresYtdlp(item, qualityState) {
 
 async function checkEngine() {
   try {
-    const response = await fetch(`${API}/health`);
+    const response = await apiFetch("/health");
     if (!response.ok) throw new Error();
     const data = await response.json();
     const prevYtdlp = ytdlpAvailable;
@@ -265,7 +272,7 @@ async function checkIp() {
   $("ip").textContent = "Checking…";
   try {
     const proxy = $("route").value === "proxy" ? "1" : "0";
-    const response = await fetch(`${API}/ip-check?proxy=${proxy}`);
+    const response = await apiFetch(`/ip-check?proxy=${proxy}`);
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "IP check failed");
     $("ip").textContent = `${data.egressIp} (${data.route})`;
@@ -281,7 +288,7 @@ async function startDownload(item, button) {
   launching.add(item.url); button.disabled = true; button.textContent = "Starting…";
   try {
     const settings = await localGet(DEFAULTS);
-    const response = await fetch(`${API}/download`, {
+    const response = await apiFetch("/download", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         url: item.url,
@@ -349,7 +356,7 @@ function speedText(bytesPerSecond) {
 
 async function cancelJob(jobId) {
   try {
-    await fetch(`${API}/jobs/${jobId}/cancel`, { method: "POST" });
+    await apiFetch(`/jobs/${jobId}/cancel`, { method: "POST" });
     await refreshJobs();
   } catch { $("footerStatus").textContent = "Could not cancel download"; }
 }
@@ -376,7 +383,7 @@ async function removeJob(job) {
   const jobId = job.id;
   try {
     const deleteFile = choice.deleteFile ? "?deleteFile=1" : "";
-    const response = await fetch(`${API}/jobs/${jobId}${deleteFile}`, { method: "DELETE" });
+    const response = await apiFetch(`/jobs/${jobId}${deleteFile}`, { method: "DELETE" });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Could not remove download record.");
     const saved = await localGet(["trackedJobIds", "activeJobId", "jobStatuses"]);
@@ -399,7 +406,7 @@ function showToast(jobs) {
 
 async function openJobAction(jobId, action, failMessage) {
   try {
-    const response = await fetch(`${API}/jobs/${jobId}/${action}`, { method: "POST" });
+    const response = await apiFetch(`/jobs/${jobId}/${action}`, { method: "POST" });
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
       throw new Error(data.error || failMessage);
@@ -439,6 +446,7 @@ function makeJobCard(job, history = false) {
       const img = document.createElement("img");
       img.alt = "";
       img.loading = "lazy";
+      img.crossOrigin = "anonymous";
       img.src = `${API}/jobs/${job.id}/thumbnail`;
       img.addEventListener("error", () => {
         img.remove();
@@ -506,7 +514,7 @@ async function applyJobsUpdate(jobs) {
 
 async function refreshJobs() {
   try {
-    const response = await fetch(`${API}/jobs`);
+    const response = await apiFetch("/jobs");
     if (!response.ok) throw new Error();
     const { jobs = [] } = await response.json();
     await applyJobsUpdate(jobs);
@@ -547,12 +555,12 @@ window.addEventListener("unload", () => {
 
 async function clearHistory() {
   try {
-    const response = await fetch(`${API}/jobs`);
+    const response = await apiFetch("/jobs");
     const { jobs = [] } = await response.json();
     const completed = jobs.filter(job => job.status === "completed");
     if (!completed.length) return;
     if (!confirm(`Remove ${completed.length} history item(s)? Downloaded MP4 files will remain in the downloads folder.`)) return;
-    const results = await Promise.all(completed.map(job => fetch(`${API}/jobs/${job.id}`, { method: "DELETE" })));
+    const results = await Promise.all(completed.map(job => apiFetch(`/jobs/${job.id}`, { method: "DELETE" })));
     const failed = results.filter(result => !result.ok).length;
     $("footerStatus").textContent = failed ? `Could not remove ${failed} item(s)` : "History cleared · MP4 files kept";
     await refreshJobs();

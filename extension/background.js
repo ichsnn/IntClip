@@ -30,7 +30,10 @@ localGet(["useBrowserSession"]).then(saved => { useBrowserSession = saved.useBro
 
 async function syncJobs() {
   try {
-    const response = await fetch("http://127.0.0.1:8787/jobs");
+    const response = await fetch("http://127.0.0.1:8787/jobs", {
+      mode: "cors",
+      headers: { "X-IntClip-Client": "extension" }
+    });
     if (!response.ok) return;
     const { jobs = [] } = await response.json();
     const stored = await localGet([JOB_IDS_KEY]);

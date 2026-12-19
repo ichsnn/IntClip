@@ -5,6 +5,7 @@ use intclip_hls::{DownloadRequest, HlsAdapter};
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -62,6 +63,201 @@ struct App {
     default_output_dir: PathBuf,
     output_dir: RwLock<PathBuf>,
     events: EventHub,
+    api_token: String,
+    require_token: bool,
+    allowed_extension_ids: Vec<String>,
+}
+
+thread_local! {
+    static CURRENT_CORS_ORIGIN: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+struct CorsScope(Option<String>);
+
+impl CorsScope {
+    fn enter(origin: Option<&str>) -> Self {
+        let prev = CURRENT_CORS_ORIGIN.with(|slot| slot.replace(origin.map(str::to_owned)));
+        Self(prev)
+    }
+}
+
+impl Drop for CorsScope {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        CURRENT_CORS_ORIGIN.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+fn cors_headers(cors_origin: Option<&str>, include_methods: bool) -> String {
+    let Some(origin) = cors_origin else {
+        return String::new();
+    };
+    if include_methods {
+        format!(
+            "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-IntClip-Token, X-IntClip-Client\r\n"
+        )
+    } else {
+        format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n")
+    }
+}
+
+fn current_cors_headers(include_methods: bool) -> String {
+    CURRENT_CORS_ORIGIN.with(|slot| cors_headers(slot.borrow().as_deref(), include_methods))
+}
+
+fn generate_session_token() -> String {
+    if let Ok(token) = std::env::var("INTCLIP_API_TOKEN") {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    let mut bytes = [0u8; 32];
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        assert_eq!(status, 0, "BCryptGenRandom failed with status {status}");
+    }
+    #[cfg(unix)]
+    {
+        let mut urandom = File::open("/dev/urandom").expect("failed to open /dev/urandom");
+        urandom
+            .read_exact(&mut bytes)
+            .expect("failed to read /dev/urandom");
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn parse_allowed_extension_ids() -> Vec<String> {
+    std::env::var("INTCLIP_ALLOWED_EXTENSION_IDS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn header_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
+    header.lines().skip(1).find_map(|line| {
+        line.split_once(':')
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+    })
+}
+
+fn is_allowed_extension_origin(origin: &str, allowed_ids: &[String]) -> bool {
+    let id = origin
+        .strip_prefix("chrome-extension://")
+        .or_else(|| origin.strip_prefix("edge-extension://"))
+        .or_else(|| origin.strip_prefix("moz-extension://"));
+    let Some(id) = id else {
+        return false;
+    };
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return false;
+    }
+    if allowed_ids.is_empty() {
+        true
+    } else {
+        allowed_ids.iter().any(|allowed| allowed == id)
+    }
+}
+
+fn authorize_request<'a>(
+    header: &'a str,
+    method: &str,
+    path: &str,
+    app_token: &str,
+    require_token: bool,
+    allowed_ids: &[String],
+) -> Result<Option<&'a str>, (u16, &'static str)> {
+    let cors_origin = if let Some(origin) = header_value(header, "origin") {
+        if is_allowed_extension_origin(origin, allowed_ids) {
+            Some(origin)
+        } else {
+            return Err((403, "Origin not allowed."));
+        }
+    } else {
+        None
+    };
+
+    let has_valid_token = header_value(header, "x-intclip-token")
+        .is_some_and(|t| constant_time_eq(t.as_bytes(), app_token.as_bytes()));
+
+    if !has_valid_token && cors_origin.is_none() {
+        if let Some(referer) = header_value(header, "referer") {
+            let lower = referer.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                return Err((403, "Cross-origin referer not allowed."));
+            }
+        }
+        if let Some(fetch_site) = header_value(header, "sec-fetch-site") {
+            if fetch_site.eq_ignore_ascii_case("cross-site")
+                || fetch_site.eq_ignore_ascii_case("same-site")
+            {
+                return Err((403, "Cross-site request not allowed."));
+            }
+        }
+    }
+
+    if method == "OPTIONS" {
+        return Ok(cors_origin);
+    }
+    if method == "GET" && path == "/health" {
+        return Ok(cors_origin);
+    }
+    let authorized = if require_token {
+        has_valid_token
+    } else {
+        has_valid_token || cors_origin.is_some()
+    };
+    if authorized {
+        Ok(cors_origin)
+    } else {
+        Err((401, "Authentication required."))
+    }
 }
 
 impl App {
@@ -153,7 +349,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))?;
     let actual_port = listener.local_addr()?.port();
     if let Some(path) = std::env::var_os("INTCLIP_HANDSHAKE_FILE") {
-        fs::write(path, json!({"host":"127.0.0.1","port":actual_port,"runtime":"rust","version":ENGINE_VERSION}).to_string())?;
+        fs::write(
+            path,
+            json!({
+                "host": "127.0.0.1",
+                "port": actual_port,
+                "runtime": "rust",
+                "version": ENGINE_VERSION,
+                "token": app.api_token
+            })
+            .to_string(),
+        )?;
     }
     println!("[engine] {ENGINE_NAME} {ENGINE_VERSION} listening at http://127.0.0.1:{actual_port}");
     println!("[engine] output directory: {}", app.output_dir().display());
@@ -191,6 +397,9 @@ fn load_app(
         default_output_dir,
         output_dir: RwLock::new(output_dir),
         events: EventHub::new(),
+        api_token: generate_session_token(),
+        require_token: std::env::var("INTCLIP_REQUIRE_TOKEN").is_ok_and(|v| v == "1"),
+        allowed_extension_ids: parse_allowed_extension_ids(),
     })
 }
 
@@ -341,6 +550,18 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
     if !host_ok {
         return response(&mut stream, 403, json!({"error":"Loopback Host required."}));
     }
+    let cors_origin = match authorize_request(
+        &header,
+        method,
+        path,
+        &app.api_token,
+        app.require_token,
+        &app.allowed_extension_ids,
+    ) {
+        Ok(origin) => origin,
+        Err((status, msg)) => return response(&mut stream, status, json!({"error": msg})),
+    };
+    let _cors_scope = CorsScope::enter(cors_origin);
     let length = header
         .lines()
         .find_map(|l| {
@@ -387,7 +608,8 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
                 "outputDir": app.output_dir().to_string_lossy(),
                 "dataDir": app.data_dir.to_string_lossy(),
                 "storageMode": std::env::var("INTCLIP_STORAGE_MODE").unwrap_or_else(|_| "standalone".into()),
-                "portableWarning": std::env::var("INTCLIP_PORTABLE_WARNING").ok()
+                "portableWarning": std::env::var("INTCLIP_PORTABLE_WARNING").ok(),
+                "apiAuth": if app.require_token { "token" } else { "token+extension-origin" }
             }),
         );
     }
@@ -1273,9 +1495,10 @@ fn serve_job_thumbnail(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<
             .insert(id.to_owned(), generated.clone());
         generated
     };
+    let cors = current_cors_headers(false);
     write!(
         s,
-        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nCache-Control: private, max-age=86400\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nCache-Control: private, max-age=86400\r\n{cors}Connection: close\r\n\r\n",
         bytes.len()
     )?;
     s.write_all(&bytes)
@@ -1304,9 +1527,10 @@ fn serve_file(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
         return response(s, 404, json!({"error":"File tidak ditemukan."}));
     };
     let name = filename.replace(['"', '\\'], "_");
+    let cors = current_cors_headers(false);
     write!(
         s,
-        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\n{cors}Connection: close\r\n\r\n",
         meta.len(),
         name
     )?;
@@ -1437,6 +1661,7 @@ fn response(s: &mut TcpStream, status: u16, value: Value) -> std::io::Result<()>
         202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
@@ -1445,9 +1670,10 @@ fn response(s: &mut TcpStream, status: u16, value: Value) -> std::io::Result<()>
         502 => "Bad Gateway",
         _ => "Error",
     };
+    let cors = current_cors_headers(true);
     write!(
         s,
-        "HTTP/1.1 {status} {label}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {label}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{cors}Connection: close\r\n\r\n{body}",
         body.len()
     )
 }
@@ -1464,9 +1690,11 @@ fn write_sse_chunk(stream: &mut TcpStream, data: &str) -> std::io::Result<()> {
 fn serve_events(mut stream: TcpStream, app: &App) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    stream.write_all(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-store\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
-    )?;
+    let cors = current_cors_headers(false);
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-store\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n{cors}\r\n"
+    );
+    stream.write_all(headers.as_bytes())?;
     stream.flush()?;
 
     let mut seen = app.events.current();
@@ -1497,9 +1725,10 @@ fn serve_events(mut stream: TcpStream, app: &App) -> std::io::Result<()> {
 }
 
 fn empty_response(s: &mut TcpStream, status: u16) -> std::io::Result<()> {
+    let cors = current_cors_headers(true);
     write!(
         s,
-        "HTTP/1.1 {status} No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 {status} No Content\r\n{cors}Connection: close\r\n\r\n"
     )
 }
 
@@ -1528,5 +1757,111 @@ mod tests {
         let frame = format_sse_chunk("event: jobs\ndata: {\"jobs\":[]}\n\n");
         let payload = "event: jobs\ndata: {\"jobs\":[]}\n\n";
         assert_eq!(frame, format!("{:x}\r\n{payload}\r\n", payload.len()));
+    }
+
+    #[test]
+    fn generates_unique_hex_session_token() {
+        let t1 = generate_session_token();
+        let t2 = generate_session_token();
+        assert_eq!(t1.len(), 64);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn constant_time_eq_checks_equality() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secrex"));
+        assert!(!constant_time_eq(b"secret", b"secret1"));
+    }
+
+    #[test]
+    fn validates_extension_origins_and_allowlist() {
+        assert!(is_allowed_extension_origin(
+            "chrome-extension://abcdefghijklmnop",
+            &[]
+        ));
+        assert!(is_allowed_extension_origin(
+            "edge-extension://my_ext-123",
+            &[]
+        ));
+        assert!(is_allowed_extension_origin(
+            "moz-extension://firefox-ext-id",
+            &[]
+        ));
+        assert!(!is_allowed_extension_origin("https://evil.example", &[]));
+        assert!(!is_allowed_extension_origin(
+            "chrome-extension://abc/extra",
+            &[]
+        ));
+        assert!(!is_allowed_extension_origin(
+            "chrome-extension://abc:8080",
+            &[]
+        ));
+        let allowlist = vec!["allowed-id".to_owned()];
+        assert!(is_allowed_extension_origin(
+            "chrome-extension://allowed-id",
+            &allowlist
+        ));
+        assert!(!is_allowed_extension_origin(
+            "chrome-extension://other-id",
+            &allowlist
+        ));
+    }
+
+    #[test]
+    fn authorizes_requests_with_defense_in_depth() {
+        let token = "abc123token";
+        let empty: Vec<String> = vec![];
+
+        // Valid token bypasses extension requirement.
+        let req_tok = "GET /jobs HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nX-IntClip-Token: abc123token\r\n\r\n";
+        assert_eq!(
+            authorize_request(req_tok, "GET", "/jobs", token, true, &empty),
+            Ok(None)
+        );
+
+        // Valid extension origin allowed when require_token=false, denied when require_token=true.
+        let req_ext = "GET /jobs HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: chrome-extension://myext\r\n\r\n";
+        assert_eq!(
+            authorize_request(req_ext, "GET", "/jobs", token, false, &empty),
+            Ok(Some("chrome-extension://myext"))
+        );
+        assert_eq!(
+            authorize_request(req_ext, "GET", "/jobs", token, true, &empty),
+            Err((401, "Authentication required."))
+        );
+
+        // Evil web Origin always gets 403.
+        let req_evil = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: https://evil.example\r\n\r\n";
+        assert_eq!(
+            authorize_request(req_evil, "GET", "/health", token, false, &empty),
+            Err((403, "Origin not allowed."))
+        );
+
+        // Cross-origin web Referer without token/extension Origin gets 403.
+        let req_ref = "GET /jobs HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nReferer: https://evil.example/page\r\n\r\n";
+        assert_eq!(
+            authorize_request(req_ref, "GET", "/jobs", token, false, &empty),
+            Err((403, "Cross-origin referer not allowed."))
+        );
+
+        // Cross-site Fetch Metadata without token/extension Origin gets 403.
+        let req_sfs = "GET /jobs HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nSec-Fetch-Site: cross-site\r\n\r\n";
+        assert_eq!(
+            authorize_request(req_sfs, "GET", "/jobs", token, false, &empty),
+            Err((403, "Cross-site request not allowed."))
+        );
+
+        // Unauthenticated local caller gets Ok on /health and 401 on /jobs.
+        let req_plain = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n";
+        assert_eq!(
+            authorize_request(req_plain, "GET", "/health", token, false, &empty),
+            Ok(None)
+        );
+        assert_eq!(
+            authorize_request(req_plain, "GET", "/jobs", token, false, &empty),
+            Err((401, "Authentication required."))
+        );
     }
 }

@@ -14,6 +14,7 @@ use tauri::{Emitter, Manager, State, WindowEvent};
 
 struct EngineProcess {
     base_url: String,
+    api_token: String,
     child: Child,
     parent_pipe: Option<ChildStdin>,
     sse_stop: Arc<AtomicBool>,
@@ -81,9 +82,9 @@ async fn play_job(state: State<'_, DesktopState>, id: String) -> Result<(), Stri
     if !valid_id(&id) {
         return Err("Invalid job ID.".into());
     }
-    let base_url = engine_url(&state)?;
+    let (base_url, api_token) = engine_conn(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let job = request("GET", &format!("{base_url}/jobs/{id}"), None)?;
+        let job = request("GET", &format!("{base_url}/jobs/{id}"), &api_token, None)?;
         if job["status"] != "completed" || job["fileAvailable"] != true {
             return Err("Completed file is not available.".into());
         }
@@ -109,10 +110,16 @@ async fn delete_job(
     if !valid_id(&id) {
         return Err("Invalid job ID.".into());
     }
-    let base_url = engine_url(&state)?;
+    let (base_url, api_token) = engine_conn(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
         let query = if delete_file { "?deleteFile=1" } else { "" };
-        request("DELETE", &format!("{base_url}/jobs/{id}{query}"), None).map(|_| ())
+        request(
+            "DELETE",
+            &format!("{base_url}/jobs/{id}{query}"),
+            &api_token,
+            None,
+        )
+        .map(|_| ())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -123,9 +130,9 @@ async fn job_thumbnail(state: State<'_, DesktopState>, id: String) -> Result<Vec
     if !valid_id(&id) {
         return Err("Invalid job ID.".into());
     }
-    let base_url = engine_url(&state)?;
+    let (base_url, api_token) = engine_conn(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let job = request("GET", &format!("{base_url}/jobs/{id}"), None)?;
+        let job = request("GET", &format!("{base_url}/jobs/{id}"), &api_token, None)?;
         if job["status"] != "completed" || job["fileAvailable"] != true {
             return Err("Completed file is not available.".into());
         }
@@ -189,7 +196,12 @@ async fn engine_start(
         }
         let process = start_engine()?;
         let url = process.base_url.clone();
-        spawn_sse_bridge(app, url.clone(), Arc::clone(&process.sse_stop));
+        spawn_sse_bridge(
+            app,
+            url.clone(),
+            process.api_token.clone(),
+            Arc::clone(&process.sse_stop),
+        );
         *engine = Some(process);
         Ok(url)
     })
@@ -197,7 +209,12 @@ async fn engine_start(
     .map_err(|e| e.to_string())?
 }
 
-fn spawn_sse_bridge(app: tauri::AppHandle, base_url: String, stop: Arc<AtomicBool>) {
+fn spawn_sse_bridge(
+    app: tauri::AppHandle,
+    base_url: String,
+    api_token: String,
+    stop: Arc<AtomicBool>,
+) {
     thread::spawn(move || {
         let Ok(client) = Client::builder()
             .connect_timeout(Duration::from_secs(5))
@@ -209,9 +226,13 @@ fn spawn_sse_bridge(app: tauri::AppHandle, base_url: String, stop: Arc<AtomicBoo
         let mut announced_offline = false;
 
         while !stop.load(Ordering::Relaxed) {
-            let connected = client
+            let mut req = client
                 .get(&events_url)
-                .header("Accept", "text/event-stream")
+                .header("Accept", "text/event-stream");
+            if !api_token.is_empty() {
+                req = req.header("X-IntClip-Token", &api_token);
+            }
+            let connected = req
                 .send()
                 .ok()
                 .filter(|resp| resp.status().is_success());
@@ -284,9 +305,9 @@ async fn engine_request(
     if !allowed_route(&method, &path) {
         return Err("Unsupported engine request.".into());
     }
-    let base_url = engine_url(&state)?;
+    let (base_url, api_token) = engine_conn(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
-        request(&method, &format!("{base_url}{path}"), body)
+        request(&method, &format!("{base_url}{path}"), &api_token, body)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -297,9 +318,9 @@ async fn show_in_folder(state: State<'_, DesktopState>, id: String) -> Result<()
     if !valid_id(&id) {
         return Err("Invalid job ID.".into());
     }
-    let base_url = engine_url(&state)?;
+    let (base_url, api_token) = engine_conn(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let job = request("GET", &format!("{base_url}/jobs/{id}"), None)?;
+        let job = request("GET", &format!("{base_url}/jobs/{id}"), &api_token, None)?;
         if job["status"] != "completed" || job["fileAvailable"] != true {
             return Err("Completed file is not available.".into());
         }
@@ -324,8 +345,8 @@ async fn quit_app(
 ) -> Result<(), String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if let Ok(base_url) = engine_url(&state) {
-            let value = match request("GET", &format!("{base_url}/jobs"), None) {
+        if let Ok((base_url, api_token)) = engine_conn(&state) {
+            let value = match request("GET", &format!("{base_url}/jobs"), &api_token, None) {
                 Ok(value) => value,
                 Err(error) if !cancel => return Err(format!("Engine unavailable: {error}")),
                 Err(_) => {
@@ -347,11 +368,13 @@ async fn quit_app(
                 let _ = request(
                     "POST",
                     &format!("{base_url}/jobs/{id}/cancel"),
+                    &api_token,
                     Some(json!({})),
                 );
             }
             for _ in 0..100 {
-                let Ok(value) = request("GET", &format!("{base_url}/jobs"), None) else {
+                let Ok(value) = request("GET", &format!("{base_url}/jobs"), &api_token, None)
+                else {
                     break;
                 };
                 if !value["jobs"]
@@ -395,28 +418,31 @@ fn is_active(job: &Value) -> bool {
     )
 }
 
-fn engine_url(state: &DesktopState) -> Result<String, String> {
+fn engine_conn(state: &DesktopState) -> Result<(String, String), String> {
     state
         .0
         .lock()
         .map_err(|_| "Engine state unavailable.")?
         .as_ref()
-        .map(|engine| engine.base_url.clone())
+        .map(|engine| (engine.base_url.clone(), engine.api_token.clone()))
         .ok_or_else(|| "Engine is offline.".into())
 }
 
-fn request(method: &str, url: &str, body: Option<Value>) -> Result<Value, String> {
+fn request(method: &str, url: &str, token: &str, body: Option<Value>) -> Result<Value, String> {
     let client = Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
-    let builder = match method {
+    let mut builder = match method {
         "GET" => client.get(url),
         "POST" => client.post(url),
         "DELETE" => client.delete(url),
         _ => return Err("Unsupported engine request.".into()),
     };
+    if !token.is_empty() {
+        builder = builder.header("X-IntClip-Token", token);
+    }
     let builder = if let Some(body) = body {
         builder.json(&body)
     } else {
@@ -495,15 +521,17 @@ async fn open_download_folder(
     state: State<'_, DesktopState>,
     path: Option<String>,
 ) -> Result<(), String> {
-    let base_url = engine_url(&state).ok();
+    let conn = engine_conn(&state).ok();
     tauri::async_runtime::spawn_blocking(move || {
         let mut target = path
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
         if target.is_none() {
-            if let Some(base_url) = base_url {
-                if let Ok(settings) = request("GET", &format!("{base_url}/settings"), None) {
+            if let Some((base_url, api_token)) = conn {
+                if let Ok(settings) =
+                    request("GET", &format!("{base_url}/settings"), &api_token, None)
+                {
                     if let Some(dir) = settings["outputDir"].as_str() {
                         target = Some(PathBuf::from(dir));
                     }
@@ -962,6 +990,7 @@ fn start_engine() -> Result<EngineProcess, String> {
                             value["host"].as_str().unwrap_or("127.0.0.1"),
                             value["port"].as_u64().unwrap_or(8787)
                         ),
+                        api_token: value["token"].as_str().unwrap_or_default().to_owned(),
                         child,
                         parent_pipe,
                         sse_stop: Arc::new(AtomicBool::new(false)),
