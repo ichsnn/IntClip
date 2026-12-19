@@ -19,8 +19,10 @@ npm-debug.log*
 *.tmp
 *.part
 
-# Generated release archives
+# Generated release archives and staging
 *.zip
+dist/
+crates/intclip-desktop/bin/
 
 # Operating system files
 .DS_Store
