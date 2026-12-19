@@ -37,6 +37,9 @@ fn serve_routes(
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 continue;
             };
+            stream.set_nonblocking(false).unwrap();
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
             let mut request = [0u8; 2048];
             let length = stream.read(&mut request).unwrap();
             let line = String::from_utf8_lossy(&request[..length]);
@@ -52,6 +55,7 @@ fn serve_routes(
             )
             .unwrap();
             stream.write_all(body).unwrap();
+            let _ = stream.flush();
             served += 1;
         }
         served
