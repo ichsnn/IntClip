@@ -1,3 +1,5 @@
+mod web;
+
 use intclip_core::{CoreError, NetworkRoute, OperationContext, RoutingConfig, SourceAdapter};
 use intclip_hls::{DownloadRequest, HlsAdapter};
 use reqwest::blocking::Client;
@@ -52,6 +54,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?.join("downloads"));
     let app = Arc::new(load_app(job_dir, output_dir, &legacy_dir)?);
+    if std::env::var("INTCLIP_WATCH_PARENT_STDIN").is_ok_and(|v| v == "1") {
+        let cancels = Arc::clone(&app.cancels);
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 64];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        eprintln!("[engine] parent desktop exited; shutting down");
+                        if let Ok(map) = cancels.lock() {
+                            for flag in map.values() {
+                                flag.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                        std::process::exit(0);
+                    }
+                    Ok(_) => continue,
+                }
+            }
+        });
+    }
     eprintln!(
         "[engine] restored {} job record(s)",
         app.jobs.lock().unwrap().len()
@@ -256,7 +280,15 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
         return response(
             &mut stream,
             200,
-            json!({"ok":true,"service":"HLS Privacy Engine","runtime":"rust","engine":ENGINE_NAME,"version":ENGINE_VERSION,"proxyConfigured":std::env::var("HLS_PROXY_URL").is_ok()}),
+            json!({
+                "ok": true,
+                "service": "HLS Privacy Engine",
+                "runtime": "rust",
+                "engine": ENGINE_NAME,
+                "version": ENGINE_VERSION,
+                "proxyConfigured": std::env::var("HLS_PROXY_URL").is_ok(),
+                "ytdlpAvailable": web::find_ytdlp().is_some()
+            }),
         );
     }
     if method == "GET" && path == "/jobs" {
@@ -452,6 +484,37 @@ fn network_error(e: &reqwest::Error) -> String {
         "Network request failed.".into()
     }
 }
+fn inspect_hls_text(text: &str, use_proxy: bool) -> Result<(Vec<Value>, String), String> {
+    let ctx = context(use_proxy, 8)?;
+    let qualities = match HlsAdapter.inspect(text, &ctx).map_err(|e| e.message())? {
+        intclip_hls::Inspection::Master { qualities, .. } => qualities
+            .into_iter()
+            .map(|q| {
+                json!({
+                    "id": q.id,
+                    "label": q.label,
+                    "bandwidth": q.bandwidth.unwrap_or(0),
+                    "width": q.width.unwrap_or(0),
+                    "height": q.height.unwrap_or(0)
+                })
+            })
+            .collect::<Vec<_>>(),
+        intclip_hls::Inspection::Media(_) => vec![json!({
+            "id": "source",
+            "label": "Source playlist quality",
+            "bandwidth": 0,
+            "width": 0,
+            "height": 0
+        })],
+    };
+    let selected = qualities
+        .first()
+        .and_then(|x| x["id"].as_str())
+        .unwrap_or("source")
+        .to_owned();
+    Ok((qualities, selected))
+}
+
 fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
     let Some(url) = p["url"].as_str() else {
         return response(
@@ -460,21 +523,84 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
             json!({"error":"URL sumber harus HTTP/HTTPS tanpa kredensial tertanam."}),
         );
     };
-    let result: Result<Vec<Value>, String> = (|| {
-        let (text, _) = fetch_playlist(
-            url,
-            p["useProxy"].as_bool().unwrap_or(false),
-            &browser_headers(p),
-        )?;
-        let ctx = context(p["useProxy"].as_bool().unwrap_or(false), 8)?;
-        match HlsAdapter.inspect(&text,&ctx).map_err(|e|e.message())? { intclip_hls::Inspection::Master{qualities,..}=>Ok(qualities.into_iter().map(|q|json!({"id":q.id,"label":q.label,"bandwidth":q.bandwidth.unwrap_or(0),"width":q.width.unwrap_or(0),"height":q.height.unwrap_or(0)})).collect::<Vec<_>>()), intclip_hls::Inspection::Media(_)=>Ok(vec![json!({"id":"source","label":"Source playlist quality","bandwidth":0,"width":0,"height":0})])}
+    if let Err(e) = validate_url(url) {
+        return response(stream, 400, json!({"error": e}));
+    }
+    let use_proxy = p["useProxy"].as_bool().unwrap_or(false);
+    let headers = browser_headers(p);
+    let proxy_url = std::env::var("HLS_PROXY_URL").ok();
+
+    let result: Result<Value, String> = (|| {
+        if web::is_m3u8_url(url) {
+            let (text, final_url) = fetch_playlist(url, use_proxy, &headers)?;
+            let (q, selected) = inspect_hls_text(&text, use_proxy)?;
+            return Ok(json!({
+                "sourceType": "hls",
+                "resolvedUrl": final_url,
+                "qualities": q,
+                "selectedId": selected
+            }));
+        }
+
+        let try_html_or_hls = |fallback_err: Option<String>| -> Result<Value, String> {
+            let (text, final_url) = match fetch_playlist(url, use_proxy, &headers) {
+                Ok(v) => v,
+                Err(e) => return Err(fallback_err.unwrap_or(e)),
+            };
+            if web::is_hls_body(&text) {
+                let (q, selected) = inspect_hls_text(&text, use_proxy)?;
+                return Ok(json!({
+                    "sourceType": "hls",
+                    "resolvedUrl": final_url,
+                    "qualities": q,
+                    "selectedId": selected
+                }));
+            }
+            if let Some(found) = web::extract_hls_from_html(&text, &final_url) {
+                let (hls_text, resolved) = fetch_playlist(&found.m3u8_url, use_proxy, &headers)?;
+                let (q, selected) = inspect_hls_text(&hls_text, use_proxy)?;
+                let thumbnail = found.poster_url.as_deref().and_then(|poster| {
+                    let client = request_client(use_proxy, 10).ok()?;
+                    web::fetch_thumbnail_data_url(&client, poster)
+                });
+                return Ok(json!({
+                    "sourceType": "hls",
+                    "resolvedUrl": resolved,
+                    "title": found.title,
+                    "thumbnail": thumbnail,
+                    "qualities": q,
+                    "selectedId": selected
+                }));
+            }
+            Err(fallback_err.unwrap_or_else(|| {
+                "No HLS (.m3u8) stream found on this page. Install yt-dlp (e.g. winget install yt-dlp.yt-dlp) to download from YouTube and other websites.".to_owned()
+            }))
+        };
+
+        if web::find_ytdlp().is_some() {
+            let client = request_client(use_proxy, 15)?;
+            match web::inspect_ytdlp(url, use_proxy, proxy_url.as_deref(), &client) {
+                Ok(info) => {
+                    return Ok(json!({
+                        "sourceType": "web",
+                        "resolvedUrl": url,
+                        "title": info.title,
+                        "thumbnail": info.thumbnail,
+                        "extractor": info.extractor,
+                        "durationSecs": info.duration_secs,
+                        "qualities": info.qualities,
+                        "selectedId": info.selected_id
+                    }));
+                }
+                Err(ytdlp_err) => try_html_or_hls(Some(ytdlp_err)),
+            }
+        } else {
+            try_html_or_hls(None)
+        }
     })();
+
     match result {
-        Ok(q) => response(
-            stream,
-            200,
-            json!({"qualities":q,"selectedId":q.first().and_then(|x|x["id"].as_str()).unwrap_or("source")}),
-        ),
+        Ok(payload) => response(stream, 200, payload),
         Err(e) => response(stream, 400, json!({"error":e})),
     }
 }
@@ -511,7 +637,14 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
     let id = format!("{}-{}", now_nanos(), std::process::id());
     let name = safe_name(p["outputName"].as_str().unwrap_or("hls-video"));
     let now = now();
-    let job = json!({"id":id,"schemaVersion":1,"sourceType":"hls","status":"queued","phase":"queued","progress":0,"downloadedBytes":0,"totalSegments":0,"completedSegments":0,"speedBytesPerSec":0,"error":null,"route":if p["useProxy"].as_bool().unwrap_or(false){"proxy"}else{"direct"},"egressIp":null,"fileName":format!("{name}.mp4"),"createdAt":now,"updatedAt":now,"startedAt":now,"sourceUrl":url,"useProxy":p["useProxy"].as_bool().unwrap_or(false),"elapsedMs":0,"qualityLabel":null});
+    let source_type = if p["sourceType"].as_str() == Some("web")
+        || p["qualityId"].as_str().is_some_and(|q| q.starts_with("web-"))
+    {
+        "web"
+    } else {
+        "hls"
+    };
+    let job = json!({"id":id,"schemaVersion":1,"sourceType":source_type,"status":"queued","phase":"queued","progress":0,"downloadedBytes":0,"totalSegments":0,"completedSegments":0,"speedBytesPerSec":0,"error":null,"route":if p["useProxy"].as_bool().unwrap_or(false){"proxy"}else{"direct"},"egressIp":null,"fileName":format!("{name}.mp4"),"createdAt":now,"updatedAt":now,"startedAt":now,"sourceUrl":url,"useProxy":p["useProxy"].as_bool().unwrap_or(false),"elapsedMs":0,"qualityLabel":null});
     persist(&app.job_dir, &job).map_err(|_| std::io::Error::other("job persistence failed"))?;
     app.jobs.lock().unwrap().insert(id.clone(), job);
     let flag = Arc::new(AtomicBool::new(false));
@@ -569,6 +702,73 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
             "{id}-{}.mp4",
             safe_name(p["outputName"].as_str().unwrap_or("hls-video"))
         ));
+        let source_type = if p["sourceType"].as_str() == Some("web")
+            || p["qualityId"].as_str().is_some_and(|q| q.starts_with("web-"))
+        {
+            "web"
+        } else {
+            "hls"
+        };
+        if source_type == "web" {
+            let proxy_url = std::env::var("HLS_PROXY_URL").ok();
+            let last_persist = Arc::new(Mutex::new(std::time::Instant::now()));
+            let out_res = web::download_ytdlp(
+                p["url"].as_str().unwrap_or_default(),
+                &out,
+                p["qualityId"].as_str(),
+                p["concurrency"].as_u64().unwrap_or(8) as usize,
+                proxy,
+                proxy_url.as_deref(),
+                &cancel,
+                {
+                    let app = Arc::clone(&app);
+                    let id = id.clone();
+                    move |wp| {
+                        let now_instant = std::time::Instant::now();
+                        let persist_now = {
+                            let mut last = last_persist.lock().unwrap();
+                            if now_instant.duration_since(*last) >= Duration::from_secs(1) {
+                                *last = now_instant;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
+                            if matches!(
+                                j["status"].as_str(),
+                                Some("cancelled" | "error" | "completed")
+                            ) {
+                                return;
+                            }
+                            j["status"] = json!(wp.phase);
+                            j["phase"] = json!(wp.phase);
+                            j["progress"] = json!(wp.progress);
+                            if wp.downloaded_bytes > 0 {
+                                j["downloadedBytes"] = json!(wp.downloaded_bytes);
+                            }
+                            if wp.total_bytes > 0 {
+                                j["fileSize"] = json!(wp.total_bytes);
+                            }
+                            if wp.speed_bytes_per_sec > 0 {
+                                j["speedBytesPerSec"] = json!(wp.speed_bytes_per_sec);
+                            }
+                            j["elapsedMs"] = json!(started.elapsed().as_millis() as u64);
+                            j["updatedAt"] = json!(now());
+                            if persist_now {
+                                let _ = persist(&app.job_dir, j);
+                            }
+                        }
+                    }
+                },
+            )?;
+            return Ok(intclip_hls::DownloadResult {
+                path: out_res.path,
+                size_bytes: out_res.size_bytes,
+                downloaded_bytes: out_res.downloaded_bytes,
+                selected_quality_label: Some(out_res.quality_label),
+            });
+        }
         let req = DownloadRequest {
             playlist_url: p["url"].as_str().unwrap_or_default().into(),
             output_dir: app.output_dir.clone(),
