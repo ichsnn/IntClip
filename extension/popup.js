@@ -5,9 +5,13 @@ const launching = new Set();
 let toastTimer = null;
 let streamRefreshPromise = null;
 let ytdlpAvailable = null;
+let eventSource = null;
+let sseConnected = false;
 const DEFAULTS = { workerCount: 8, networkRoute: "proxy", useBrowserSession: false };
 const FALLBACK_KEY = "hlsDownloaderState";
 const DL_ICON = `<svg class="btn-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m6 11 6 6 6-6"/><path d="M4 21h16"/></svg>`;
+const PLAY_ICON = `<svg class="btn-icon" width="11" height="11" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M4.5 3.6c0-.8.87-1.3 1.56-.88l7.06 4.4c.65.4.65 1.36 0 1.76l-7.06 4.4c-.69.43-1.56-.07-1.56-.88z"/></svg>`;
+const FOLDER_ICON = `<svg class="btn-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
 const qualityCache = new Map();
 const qualityRequests = new Map();
 const thumbnailCache = new Map();
@@ -243,13 +247,15 @@ async function checkEngine() {
     const data = await response.json();
     const prevYtdlp = ytdlpAvailable;
     ytdlpAvailable = typeof data.ytdlpAvailable === "boolean" ? data.ytdlpAvailable : null;
-    $("connection").textContent = `● Engine connected${data.proxyConfigured ? " · Proxy ready" : " · Proxy not configured"}`;
+    $("connection").textContent = data.proxyConfigured ? "● Connected · Proxy" : "● Connected";
+    $("connection").title = data.proxyConfigured ? "Engine connected · Proxy ready" : "Engine connected · Proxy not configured";
     $("connection").classList.add("online");
     $("footerStatus").textContent = "Ready to download";
     if (prevYtdlp !== ytdlpAvailable) refreshStreams();
   } catch {
     ytdlpAvailable = null;
-    $("connection").textContent = "● Engine offline — start the selected engine";
+    $("connection").textContent = "● Offline";
+    $("connection").title = "Engine offline — start IntClip";
     $("connection").classList.remove("online");
     $("footerStatus").textContent = "Engine unavailable";
   }
@@ -306,9 +312,30 @@ async function startDownload(item, button) {
   }
 }
 
-function elapsedText(job) {
-  const elapsed = job.elapsedMs || (job.startedAt ? Date.now() - job.startedAt : 0);
+function isActiveJob(job) {
+  return !["completed", "error", "cancelled"].includes(job.status);
+}
+
+function formatElapsedMs(ms) {
+  const elapsed = Math.max(0, Number(ms) || 0);
   return `${Math.floor(elapsed / 60000)}:${String(Math.floor(elapsed / 1000) % 60).padStart(2, "0")}`;
+}
+
+function elapsedText(job) {
+  if (isActiveJob(job) && job.startedAt) {
+    return formatElapsedMs(Date.now() - Number(job.startedAt));
+  }
+  const elapsed = job.elapsedMs || (job.startedAt && job.finishedAt ? Math.max(0, Number(job.finishedAt) - Number(job.startedAt)) : 0);
+  return formatElapsedMs(elapsed);
+}
+
+function tickElapsedTimes() {
+  document.querySelectorAll("#jobList .elapsed-time[data-started-at]").forEach(el => {
+    const startedAt = Number(el.dataset.startedAt);
+    if (Number.isFinite(startedAt) && startedAt > 0) {
+      el.textContent = `Elapsed ${formatElapsedMs(Date.now() - startedAt)}`;
+    }
+  });
 }
 
 function speedText(bytesPerSecond) {
@@ -370,29 +397,78 @@ function showToast(jobs) {
   toastTimer = setTimeout(() => $("toast").classList.add("hidden"), 6000);
 }
 
+async function openJobAction(jobId, action, failMessage) {
+  try {
+    const response = await fetch(`${API}/jobs/${jobId}/${action}`, { method: "POST" });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.error || failMessage);
+    }
+  } catch (error) {
+    $("footerStatus").textContent = error.message || failMessage;
+  }
+}
+
 function makeJobCard(job, history = false) {
-  const row = document.createElement("article"); row.className = "job-card";
+  const row = document.createElement("article"); row.className = history ? "job-card history-card" : "job-card";
   const detail = document.createElement("div"); detail.className = "job-top";
   const name = document.createElement("strong"); name.className = "video-title"; name.textContent = job.fileName || "HLS video"; name.title = name.textContent;
   const phase = document.createElement("span"); phase.className = "job-phase";
   phase.textContent = history ? "completed" : job.status.replaceAll("_", " ");
   detail.append(name, phase);
-  const bar = document.createElement("div"); bar.className = "bar";
-  const fill = document.createElement("div"); fill.className = "bar-fill"; fill.style.width = `${Number.isFinite(job.progress) ? job.progress : 0}%`; bar.append(fill);
   const stats = document.createElement("div"); stats.className = "job-stats";
-  const progress = document.createElement("span"); progress.textContent = `${job.qualityLabel ? `${job.qualityLabel} · ` : ""}${Number.isFinite(job.progress) ? job.progress : 0}% · ${job.completedSegments || 0}/${job.totalSegments || 0} segments`;
+  const progress = document.createElement("span");
+  if (history) {
+    progress.textContent = job.qualityLabel || "MP4";
+  } else {
+    const pct = Number.isFinite(job.progress) ? job.progress : 0;
+    const segmentsText = job.totalSegments > 0 ? ` · ${job.completedSegments || 0}/${job.totalSegments} segments` : "";
+    progress.textContent = `${job.qualityLabel ? `${job.qualityLabel} · ` : ""}${pct}%${segmentsText}`;
+  }
   const speed = document.createElement("span"); speed.textContent = history ? (job.fileSize ? `${(job.fileSize / 1_000_000).toFixed(1)} MB` : "Complete") : speedText(job.speedBytesPerSec);
   const elapsed = document.createElement("span"); elapsed.className = "elapsed-time"; elapsed.textContent = `Elapsed ${elapsedText(job)}`;
+  if (!history && isActiveJob(job)) {
+    const startedAt = Number(job.startedAt || job.createdAt || 0);
+    if (startedAt > 0) elapsed.dataset.startedAt = String(startedAt);
+  }
   stats.append(progress, speed, elapsed);
-  row.append(detail, bar, stats);
-  if (history && job.finishedAt) {
-    const date = document.createElement("p"); date.className = "history-date"; date.textContent = new Date(job.finishedAt).toLocaleString(); row.append(date);
+  if (history) {
+    const main = document.createElement("div"); main.className = "history-main";
+    const thumb = document.createElement("div"); thumb.className = "history-thumb";
+    if (job.fileAvailable) {
+      const img = document.createElement("img");
+      img.alt = "";
+      img.loading = "lazy";
+      img.src = `${API}/jobs/${job.id}/thumbnail`;
+      img.addEventListener("error", () => {
+        img.remove();
+        thumb.classList.add("no-thumbnail");
+      }, { once: true });
+      thumb.append(img);
+    } else {
+      thumb.classList.add("no-thumbnail");
+    }
+    const info = document.createElement("div"); info.className = "history-info";
+    info.append(detail, stats);
+    if (job.finishedAt) {
+      const date = document.createElement("p"); date.className = "history-date"; date.textContent = new Date(job.finishedAt).toLocaleString(); info.append(date);
+    }
+    main.append(thumb, info);
+    row.append(main);
+  } else {
+    row.append(detail);
+    const bar = document.createElement("div"); bar.className = "bar";
+    const fill = document.createElement("div"); fill.className = "bar-fill"; fill.style.width = `${Number.isFinite(job.progress) ? job.progress : 0}%`; bar.append(fill);
+    row.append(bar, stats);
   }
   if (job.error) { const error = document.createElement("p"); error.className = "job-error"; error.textContent = job.error; row.append(error); }
   const actions = document.createElement("div"); actions.className = "job-actions";
   if (job.status === "completed" && job.fileAvailable) {
-    const save = document.createElement("button"); save.className = "download-button"; save.innerHTML = `${DL_ICON}<span>Save MP4</span>`;
-    save.addEventListener("click", () => chrome.downloads.download({ url: `${API}/jobs/${job.id}/file`, filename: job.fileName, saveAs: true })); actions.append(save);
+    const play = document.createElement("button"); play.className = "download-button"; play.innerHTML = `${PLAY_ICON}<span>Play</span>`;
+    play.addEventListener("click", () => openJobAction(job.id, "play", "Could not play video."));
+    const folder = document.createElement("button"); folder.className = "folder-button"; folder.innerHTML = `${FOLDER_ICON}<span>Open folder</span>`;
+    folder.addEventListener("click", () => openJobAction(job.id, "open-folder", "Could not open folder."));
+    actions.append(play, folder);
   } else if (["queued", "downloading_playlist", "downloading_segments", "merging", "remuxing", "running"].includes(job.status)) {
     const cancel = document.createElement("button"); cancel.className = "cancel-button"; cancel.textContent = "Cancel";
     cancel.addEventListener("click", () => cancelJob(job.id)); actions.append(cancel);
@@ -406,33 +482,68 @@ function makeJobCard(job, history = false) {
   return row;
 }
 
+async function applyJobsUpdate(jobs) {
+  const listData = Array.isArray(jobs) ? jobs : [];
+  const stored = await localGet(["jobStatuses"]);
+  const previous = stored.jobStatuses || {};
+  const completedNow = listData.filter(job => job.status === "completed" && previous[job.id] && previous[job.id] !== "completed");
+  if (completedNow.length) showToast(completedNow);
+  const jobStatuses = Object.fromEntries(listData.map(job => [job.id, job.status]));
+  await localSet({ jobStatuses });
+  const activeJobs = listData.filter(job => job.status !== "completed");
+  const history = listData.filter(job => job.status === "completed");
+  const list = $("jobList"); list.replaceChildren();
+  $("jobCount").textContent = String(activeJobs.length);
+  if (!activeJobs.length) {
+    const empty = document.createElement("p"); empty.className = "empty"; empty.textContent = "No active downloads."; list.append(empty);
+  } else activeJobs.forEach(job => list.append(makeJobCard(job)));
+  const historyList = $("historyList"); historyList.replaceChildren();
+  $("historyCount").textContent = `${history.length} completed`;
+  if (!history.length) {
+    const empty = document.createElement("p"); empty.className = "empty"; empty.textContent = "Completed downloads will appear here."; historyList.append(empty);
+  } else history.forEach(job => historyList.append(makeJobCard(job, true)));
+}
+
 async function refreshJobs() {
   try {
     const response = await fetch(`${API}/jobs`);
     if (!response.ok) throw new Error();
     const { jobs = [] } = await response.json();
-    const stored = await localGet(["jobStatuses"]);
-    const previous = stored.jobStatuses || {};
-    const completedNow = jobs.filter(job => job.status === "completed" && previous[job.id] && previous[job.id] !== "completed");
-    if (completedNow.length) showToast(completedNow);
-    const jobStatuses = Object.fromEntries(jobs.map(job => [job.id, job.status]));
-    await localSet({ jobStatuses });
-    const activeJobs = jobs.filter(job => job.status !== "completed");
-    const history = jobs.filter(job => job.status === "completed");
-    const list = $("jobList"); list.replaceChildren();
-    $("jobCount").textContent = String(activeJobs.length);
-    if (!activeJobs.length) {
-      const empty = document.createElement("p"); empty.className = "empty"; empty.textContent = "No active downloads."; list.append(empty);
-    } else activeJobs.forEach(job => list.append(makeJobCard(job)));
-    const historyList = $("historyList"); historyList.replaceChildren();
-    $("historyCount").textContent = `${history.length} completed`;
-    if (!history.length) {
-      const empty = document.createElement("p"); empty.className = "empty"; empty.textContent = "Completed downloads will appear here."; historyList.append(empty);
-    } else history.forEach(job => historyList.append(makeJobCard(job, true)));
+    await applyJobsUpdate(jobs);
   } catch {
     $("jobList").innerHTML = '<p class="empty">Engine unavailable. Job status will return when it reconnects.</p>';
   }
 }
+
+function connectEvents() {
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  try {
+    eventSource = new EventSource(`${API}/events`);
+    eventSource.addEventListener("open", () => {
+      const wasDisconnected = !sseConnected;
+      sseConnected = true;
+      if (wasDisconnected) checkEngine();
+    });
+    eventSource.addEventListener("jobs", event => {
+      sseConnected = true;
+      try {
+        const payload = JSON.parse(event.data);
+        applyJobsUpdate(Array.isArray(payload.jobs) ? payload.jobs : []);
+      } catch { /* ignore malformed event */ }
+    });
+    eventSource.addEventListener("error", () => { sseConnected = false; });
+  } catch {
+    sseConnected = false;
+  }
+}
+
+window.addEventListener("unload", () => {
+  eventSource?.close();
+  eventSource = null;
+});
 
 async function clearHistory() {
   try {
@@ -455,9 +566,6 @@ function showPage(page) {
   $("openHistory").classList.toggle("hidden", page === "history");
   $("openSettings").classList.toggle("hidden", page === "settings");
   $("refreshStreams").classList.toggle("hidden", page !== "home");
-  $("subtitle").textContent = page === "settings" ? "Workers, network, and IP check"
-    : page === "history" ? "Completed downloads"
-      : "Detected streams on this tab";
 }
 
 $("openSettings").addEventListener("click", () => showPage("settings"));
@@ -472,5 +580,6 @@ $("refreshStreams").addEventListener("click", () => {
   refreshStreams(true);
 });
 
-loadSettings(); checkEngine(); setInterval(checkEngine, 5000); getCurrentTab().then(() => { refreshStreams(); setInterval(refreshStreams, 1800); });
-refreshJobs(); setInterval(refreshJobs, 1500);
+loadSettings(); checkEngine(); setInterval(() => { if (!sseConnected) checkEngine(); }, 5000); getCurrentTab().then(() => { refreshStreams(); setInterval(refreshStreams, 1800); });
+connectEvents(); refreshJobs(); setInterval(() => { if (!sseConnected) refreshJobs(); }, 4000);
+setInterval(tickElapsedTimes, 1000);
