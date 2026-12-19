@@ -16,7 +16,7 @@ Updated: 2026-12-19
 - HLS master/media parsing, one nested-master resolution step, Node-compatible quality IDs and labels, default audio group selection (including nested masters), quality ordering, fMP4 init segment handling, and safe rejection of encryption, byte ranges, and playlist init-segment replacement.
 - Explicitly routed playlist HTTP and cancellable async segment HTTP, bounded workers, retries, progress counters, cancellation, segment joining, and FFmpeg MP4 remuxing.
 - End-to-end fixtures cover MPEG-TS, fMP4, and separate audio; tests use FFprobe to inspect playable output and audio/video duration alignment.
-- `intclip-engine` has moved from scaffold to a Rust loopback API host; Phases 3, 4, and 5 are implemented and smoke-tested. Next up: Phase 6 (Windows installer & portable packaging) and Phase 7 (CI & Node.js retirement).
+- `intclip-engine` has moved from scaffold to a Rust loopback API host; Phases 3, 4, 5, and 6 are implemented and verified. Next up: Phase 7 (local API security hardening, CI workflows, release packaging automation, and Node.js retirement).
 
 ## Phase 3 implementation
 

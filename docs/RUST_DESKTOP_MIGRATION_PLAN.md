@@ -49,7 +49,7 @@ Use these checklists as the release gate for each phase. Check an item only when
 - [x] Phase 3 — Rust host API compatibility, identity, and single-instance ownership verified.
 - [x] Phase 4 — legacy data migration and rollback verified without moving/deleting output files.
 - [x] Phase 5 — desktop MVP manages jobs through the shared Rust core with explicit close behavior.
-- [ ] Phase 6 — Windows installer and portable package verified on a clean machine.
+- [x] Phase 6 — Windows installer and portable package verified on a clean machine.
 - [ ] Phase 7 — release, rollback period, CI, and Node retirement criteria satisfied.
 
 Phase evidence and the detailed Phase 1 contract are in [`RUST_API_CONTRACT_V1.md`](RUST_API_CONTRACT_V1.md).
@@ -157,6 +157,13 @@ Implementation note: the Rust host binds only to `127.0.0.1`, reports runtime/ve
 - Keep the Chrome extension as an optional client. Manual URL entry in desktop mode must not require the extension.
 
 ### Phase 6 — Windows installer and portable package
+
+#### Implementation status
+
+- Configured per-user NSIS installer bundling (`crates/intclip-desktop/tauri.conf.json`, `tauri.bundle.conf.json`) with `intclip-engine` sidecar and WebView2 bootstrapper (`downloadBootstrapper`).
+- Added portable storage mode (`portable.flag` / `./data` writability probe with automatic fallback to `%APPDATA%\IntClip` and a clear Settings notice when not writable).
+- Surfaced FFmpeg availability and setup guidance (`winget install Gyan.FFmpeg` / `FFMPEG_PATH`) in `/health` and Settings → Engine & Tools.
+- Added `scripts/package-windows.ps1` to produce `dist/IntClip-portable-windows-x64.zip` and invoke `cargo tauri build --bundles nsis` when `tauri-cli` is installed.
 
 - Start with two artifacts: a per-user installer (MSI or NSIS setup) and a portable ZIP.
 - Store installer configuration and database in the user's application data directory and allow an output folder choice. Do not write mutable data to `Program Files`.
