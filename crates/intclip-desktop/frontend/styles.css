@@ -1063,6 +1063,7 @@ dialog.add-dialog { width: min(460px, 92vw); }
   color: var(--faint);
 }
 .settings-nav-item {
+  position: relative;
   width: 100%;
   display: flex;
   align-items: center;
@@ -1148,6 +1149,28 @@ dialog.add-dialog { width: min(460px, 92vw); }
 }
 .settings-feedback.ok { color: var(--ok); }
 .settings-feedback.error { color: var(--err); }
+#settings-open { position: relative; }
+.nav-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  background: var(--accent-2);
+  box-shadow: 0 0 0 2px var(--panel);
+}
+.settings-nav-item .nav-dot {
+  position: static;
+  margin-left: auto;
+  box-shadow: none;
+}
+.update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
 .settings-section {
   display: grid;
   gap: 12px;

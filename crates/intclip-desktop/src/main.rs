@@ -43,6 +43,9 @@ impl Drop for EngineProcess {
     }
 }
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_UPDATE_REPO: &str = "ichsnn/IntClip";
+
 #[derive(Default, Clone)]
 struct DesktopState(Arc<Mutex<Option<EngineProcess>>>);
 
@@ -57,6 +60,9 @@ fn main() {
             delete_job,
             show_in_folder,
             install_ytdlp,
+            check_app_update,
+            install_app_update,
+            open_external_url,
             pick_download_folder,
             open_download_folder,
             quit_app
@@ -1017,5 +1023,410 @@ fn stop_engine(state: &DesktopState) {
         if let Some(mut process) = engine.take() {
             process.shutdown();
         }
+    }
+}
+
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().strip_prefix('v').or_else(|| raw.trim().strip_prefix('V')).unwrap_or(raw.trim());
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    match (parse_semver(latest), parse_semver(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+fn is_allowed_release_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    matches!(
+        url.host_str(),
+        Some("github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com")
+    )
+}
+
+fn sanitize_asset_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || (!trimmed.to_ascii_lowercase().ends_with(".exe")
+            && !trimmed.to_ascii_lowercase().ends_with(".zip"))
+    {
+        return Err("Invalid update asset filename.".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return Err("Invalid URL.".into());
+    };
+    if parsed.scheme() != "https" || parsed.host_str() != Some("github.com") {
+        return Err("Only HTTPS GitHub links are allowed.".into());
+    }
+    let clean = parsed.to_string();
+    #[cfg(windows)]
+    let res = Command::new("explorer.exe").arg(&clean).spawn();
+    #[cfg(target_os = "macos")]
+    let res = Command::new("open").arg(&clean).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let res = Command::new("xdg-open").arg(&clean).spawn();
+    res.map(|_| ()).map_err(|e| format!("Could not open link: {e}"))
+}
+
+#[tauri::command]
+async fn check_app_update() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let repo = std::env::var("INTCLIP_UPDATE_REPO")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_owned());
+        let storage_mode = resolve_storage_paths().mode;
+        let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let fallback_release_url = format!("https://github.com/{repo}/releases");
+
+        let client = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))?;
+        let resp = client
+            .get(&api_url)
+            .header("User-Agent", format!("IntClip-Desktop/{APP_VERSION}"))
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .map_err(|e| format!("Could not check for updates: {e}"))?;
+
+        if resp.status().as_u16() == 404 {
+            return Ok(json!({
+                "currentVersion": APP_VERSION,
+                "latestVersion": APP_VERSION,
+                "updateAvailable": false,
+                "noReleaseYet": true,
+                "storageMode": storage_mode,
+                "releaseUrl": fallback_release_url
+            }));
+        }
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Update check failed (HTTP {}).",
+                resp.status().as_u16()
+            ));
+        }
+
+        let data: Value = resp
+            .json()
+            .map_err(|e| format!("Invalid update response: {e}"))?;
+        let tag = data["tag_name"].as_str().unwrap_or(APP_VERSION);
+        let latest_version = tag
+            .strip_prefix('v')
+            .or_else(|| tag.strip_prefix('V'))
+            .unwrap_or(tag);
+        let update_available = is_newer_version(latest_version, APP_VERSION);
+        let release_url = data["html_url"]
+            .as_str()
+            .unwrap_or(&fallback_release_url)
+            .to_owned();
+        let published_at = data["published_at"].as_str().unwrap_or("").to_owned();
+        let notes = data["body"].as_str().unwrap_or("").to_owned();
+
+        let assets = data["assets"].as_array().cloned().unwrap_or_default();
+        let mut installer_asset: Option<Value> = None;
+        let mut portable_asset: Option<Value> = None;
+        let mut extension_asset: Option<Value> = None;
+
+        for asset in assets {
+            let name = asset["name"].as_str().unwrap_or("");
+            let lower = name.to_ascii_lowercase();
+            let dl_url = asset["browser_download_url"].as_str().unwrap_or("");
+            if dl_url.is_empty() || !is_allowed_release_url(dl_url) {
+                continue;
+            }
+            if lower.ends_with(".exe") {
+                if installer_asset.is_none() || lower.contains("setup") {
+                    installer_asset = Some(asset.clone());
+                }
+            } else if lower.contains("portable") && lower.ends_with(".zip") {
+                portable_asset = Some(asset.clone());
+            } else if lower.contains("extension") && lower.ends_with(".zip") {
+                extension_asset = Some(asset.clone());
+            }
+        }
+
+        let chosen = if storage_mode == "portable" {
+            portable_asset.or(installer_asset)
+        } else {
+            installer_asset.or(portable_asset)
+        };
+
+        Ok(json!({
+            "currentVersion": APP_VERSION,
+            "latestVersion": latest_version,
+            "updateAvailable": update_available,
+            "noReleaseYet": false,
+            "storageMode": storage_mode,
+            "releaseUrl": release_url,
+            "publishedAt": published_at,
+            "notes": notes,
+            "assetName": chosen.as_ref().and_then(|a| a["name"].as_str()),
+            "assetUrl": chosen.as_ref().and_then(|a| a["browser_download_url"].as_str()),
+            "assetSize": chosen.as_ref().and_then(|a| a["size"].as_u64()),
+            "extensionAssetUrl": extension_asset.as_ref().and_then(|a| a["browser_download_url"].as_str())
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn install_app_update(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+    asset_url: String,
+    asset_name: String,
+) -> Result<Value, String> {
+    if !is_allowed_release_url(&asset_url) {
+        return Err("Update download URL is not from an allowed GitHub release host.".into());
+    }
+    let clean_name = sanitize_asset_name(&asset_name)?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let temp_root = std::env::temp_dir().join(format!("IntClip-update-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_root);
+        fs::create_dir_all(&temp_root)
+            .map_err(|e| format!("Could not create temp update folder: {e}"))?;
+        let target = temp_root.join(&clean_name);
+
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(300))
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))?;
+
+        let mut response = client
+            .get(&asset_url)
+            .header("User-Agent", format!("IntClip-Desktop/{APP_VERSION}"))
+            .send()
+            .map_err(|e| format!("Failed downloading update: {e}"))?;
+        if !response.status().is_success() {
+            let _ = fs::remove_dir_all(&temp_root);
+            return Err(format!(
+                "Failed downloading update (HTTP {}).",
+                response.status().as_u16()
+            ));
+        }
+
+        let total = response.content_length().unwrap_or(0);
+        let file = File::create(&target).map_err(|e| {
+            let _ = fs::remove_dir_all(&temp_root);
+            format!("Failed creating update file: {e}")
+        })?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        let mut buf = [0u8; 128 * 1024];
+        let mut downloaded: u64 = 0;
+        let started = Instant::now();
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+        let emit_progress = |app: &tauri::AppHandle, downloaded: u64, total: u64, started: Instant| {
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+            let speed = (downloaded as f64 / elapsed) as u64;
+            let percent = if total > 0 {
+                ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let eta_seconds = if total > downloaded && speed > 0 {
+                Some(((total - downloaded) as f64 / speed as f64).ceil() as u64)
+            } else {
+                None
+            };
+            let _ = app.emit(
+                "intclip-app-update-progress",
+                json!({
+                    "downloaded": downloaded,
+                    "total": total,
+                    "percent": percent,
+                    "speed": speed,
+                    "etaSeconds": eta_seconds
+                }),
+            );
+        };
+
+        loop {
+            let n = response.read(&mut buf).map_err(|e| {
+                let _ = fs::remove_dir_all(&temp_root);
+                format!("Failed reading update stream: {e}")
+            })?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n]).map_err(|e| {
+                let _ = fs::remove_dir_all(&temp_root);
+                format!("Failed writing update file: {e}")
+            })?;
+            downloaded += n as u64;
+            if last_emit.elapsed() >= Duration::from_millis(120) {
+                last_emit = Instant::now();
+                emit_progress(&app, downloaded, total, started);
+            }
+        }
+        writer.flush().map_err(|e| {
+            let _ = fs::remove_dir_all(&temp_root);
+            format!("Failed flushing update file: {e}")
+        })?;
+        drop(writer);
+        emit_progress(&app, downloaded, total.max(downloaded), started);
+
+        stop_engine(&state);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let lower = clean_name.to_ascii_lowercase();
+            if lower.ends_with(".exe") {
+                Command::new(&target)
+                    .spawn()
+                    .map_err(|e| format!("Could not launch installer: {e}"))?;
+            } else {
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let exe_dir = exe
+                    .parent()
+                    .ok_or("Desktop executable has no parent directory.")?
+                    .to_path_buf();
+                let extracted = temp_root.join("extracted");
+                let extract_script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+if (Test-Path -LiteralPath $env:INTCLIP_EXTRACT_DIR) { Remove-Item -Recurse -Force -LiteralPath $env:INTCLIP_EXTRACT_DIR }
+[System.IO.Compression.ZipFile]::ExtractToDirectory($env:INTCLIP_UPDATE_ZIP, $env:INTCLIP_EXTRACT_DIR)
+"#;
+                let status = Command::new("powershell.exe")
+                    .args(["-NoProfile", "-Command", extract_script])
+                    .env("INTCLIP_UPDATE_ZIP", &target)
+                    .env("INTCLIP_EXTRACT_DIR", &extracted)
+                    .creation_flags(0x08000000)
+                    .status()
+                    .map_err(|e| format!("Could not extract update archive: {e}"))?;
+                if !status.success() {
+                    let _ = fs::remove_dir_all(&temp_root);
+                    return Err("Failed extracting portable update archive.".into());
+                }
+
+                let apply_script_path = temp_root.join("apply-update.ps1");
+                let apply_script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Wait-Process -Id ([int]$env:INTCLIP_OLD_PID) -Timeout 30 -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
+foreach ($bin in @('intclip-desktop.exe', 'intclip-engine.exe')) {
+  $src = Join-Path $env:INTCLIP_EXTRACT_DIR $bin
+  $dst = Join-Path $env:INTCLIP_TARGET_DIR $bin
+  if (Test-Path -LiteralPath $src) {
+    Copy-Item -LiteralPath $src -Destination $dst -Force
+  }
+}
+$newExe = Join-Path $env:INTCLIP_TARGET_DIR 'intclip-desktop.exe'
+if (Test-Path -LiteralPath $newExe) {
+  Start-Process -FilePath $newExe
+}
+Remove-Item -Recurse -Force -LiteralPath $env:INTCLIP_UPDATE_ROOT -ErrorAction SilentlyContinue
+"#;
+                fs::write(&apply_script_path, apply_script)
+                    .map_err(|e| format!("Could not write updater helper: {e}"))?;
+                Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        &apply_script_path.to_string_lossy(),
+                    ])
+                    .env("INTCLIP_OLD_PID", std::process::id().to_string())
+                    .env("INTCLIP_EXTRACT_DIR", &extracted)
+                    .env("INTCLIP_TARGET_DIR", &exe_dir)
+                    .env("INTCLIP_UPDATE_ROOT", &temp_root)
+                    .creation_flags(0x08000000)
+                    .spawn()
+                    .map_err(|e| format!("Could not start portable updater: {e}"))?;
+            }
+            let app_handle = app.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(250));
+                app_handle.exit(0);
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            return Err("In-app update installation is currently supported on Windows only.".into());
+        }
+
+        Ok(json!({ "started": true }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_compares_semver() {
+        assert_eq!(parse_semver("0.1.0"), Some((0, 1, 0)));
+        assert_eq!(parse_semver("v1.2.3"), Some((1, 2, 3)));
+        assert_eq!(parse_semver("V2.0.1-beta.1"), Some((2, 0, 1)));
+        assert_eq!(parse_semver("1.2"), Some((1, 2, 0)));
+        assert_eq!(parse_semver("invalid"), None);
+        assert!(is_newer_version("v0.2.0", "0.1.0"));
+        assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(!is_newer_version("0.1.0", "0.1.0"));
+        assert!(!is_newer_version("0.0.9", "0.1.0"));
+    }
+
+    #[test]
+    fn validates_release_urls() {
+        assert!(is_allowed_release_url(
+            "https://github.com/ichsnn/IntClip/releases/download/v0.2.0/IntClip-portable-windows-x64.zip"
+        ));
+        assert!(is_allowed_release_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/file.zip"
+        ));
+        assert!(is_allowed_release_url(
+            "https://release-assets.githubusercontent.com/file.exe"
+        ));
+        assert!(!is_allowed_release_url("http://github.com/file.exe"));
+        assert!(!is_allowed_release_url("https://evil.example/file.exe"));
+    }
+
+    #[test]
+    fn sanitizes_asset_names() {
+        assert_eq!(
+            sanitize_asset_name("IntClip_0.2.0_x64-setup.exe").as_deref(),
+            Ok("IntClip_0.2.0_x64-setup.exe")
+        );
+        assert_eq!(
+            sanitize_asset_name("IntClip-portable-windows-x64.zip").as_deref(),
+            Ok("IntClip-portable-windows-x64.zip")
+        );
+        assert!(sanitize_asset_name("../evil.exe").is_err());
+        assert!(sanitize_asset_name("dir/file.zip").is_err());
+        assert!(sanitize_asset_name("script.ps1").is_err());
     }
 }

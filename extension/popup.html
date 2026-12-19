@@ -12,6 +12,14 @@
     <button id="refreshStreams" class="icon-button" title="Refresh streams" aria-label="Refresh"><span id="refreshIcon" aria-hidden="true">↻</span></button>
   </header>
 
+  <div id="updateBanner" class="update-banner hidden" role="status">
+    <span id="updateBannerText">Update available</span>
+    <div class="update-banner-actions">
+      <button id="downloadExtUpdate" class="update-banner-btn" type="button">Download</button>
+      <button id="dismissUpdateBanner" class="update-banner-close" type="button" aria-label="Dismiss update notice">×</button>
+    </div>
+  </div>
+
   <section id="homeView">
     <div class="section-title"><strong>Streams</strong><span id="detectState">Scanning this tab</span></div>
     <div id="streamList" class="stream-list"><p class="empty">Looking for HLS playlists on this page…</p></div>
@@ -39,6 +47,21 @@
       <p class="settings-note">When enabled, IntClip temporarily captures media request headers from the playing video frame and forwards them only to matching origins. Values stay in memory and are not saved or logged. Turn it on before playback or restart playback to capture them.</p>
       <div class="ipbox"><div><span class="muted">Engine egress IP</span><strong id="ip">Not checked</strong></div><button id="checkIp" class="small">Check IP</button></div>
       <p class="settings-note">Proxy credentials stay in the engine environment. Proxy mode requires HLS_PROXY_URL to be configured.</p>
+    </div>
+    <div class="settings-card update-card">
+      <div class="update-head">
+        <div>
+          <span class="muted">Extension version</span>
+          <strong id="extUpdateVersion">v0.1.0</strong>
+        </div>
+        <span id="extUpdateStatus" class="update-pill">Not checked</span>
+      </div>
+      <div class="update-btn-row">
+        <button id="checkExtUpdate" class="remove-button" type="button">Check for updates</button>
+        <button id="installExtUpdate" class="small hidden" type="button">Download update</button>
+      </div>
+      <label class="session-option"><input id="autoCheckExtUpdates" type="checkbox"> Automatically check for updates</label>
+      <p class="settings-note">Store/CRX builds auto-update in the background. Unpacked installs can download <code>IntClip-extension.zip</code> and click Reload in extensions.</p>
     </div>
   </section>
 

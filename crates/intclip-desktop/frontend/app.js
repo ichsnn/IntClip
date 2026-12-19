@@ -8,7 +8,8 @@ const DEFAULT_SETTINGS = {
   workerCount: 8,
   defaultRoute: "direct",
   rememberFilters: true,
-  autoSelectNew: true
+  autoSelectNew: true,
+  autoCheckUpdates: true
 };
 
 let online = false;
@@ -16,6 +17,9 @@ let proxyConfigured = false;
 let ytdlpAvailable = null;
 let ffmpegAvailable = null;
 let installingYtdlp = false;
+let checkingUpdate = false;
+let installingUpdate = false;
+let updateInfo = null;
 let engineHealth = null;
 let engineUrl = "";
 let settings = loadSettings();
@@ -642,7 +646,8 @@ function loadSettings() {
     const defaultRoute = raw.defaultRoute === "proxy" ? "proxy" : "direct";
     const rememberFilters = raw.rememberFilters !== false;
     const autoSelectNew = raw.autoSelectNew !== false;
-    return { workerCount, defaultRoute, rememberFilters, autoSelectNew };
+    const autoCheckUpdates = raw.autoCheckUpdates !== false;
+    return { workerCount, defaultRoute, rememberFilters, autoSelectNew, autoCheckUpdates };
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
@@ -719,6 +724,7 @@ function syncSettingsUI() {
   byId("setting-route").value = settings.defaultRoute;
   byId("setting-remember-filters").checked = settings.rememberFilters;
   byId("setting-auto-select").checked = settings.autoSelectNew;
+  byId("setting-auto-check-updates").checked = settings.autoCheckUpdates;
   const dirInput = byId("setting-download-dir");
   if (document.activeElement !== dirInput) {
     dirInput.value = downloadDir || engineHealth?.outputDir || "";
@@ -1250,7 +1256,135 @@ byId("setting-auto-select").addEventListener("change", event => {
   settings.autoSelectNew = event.target.checked;
   saveSettings();
 });
+function applyUpdateProgress(payload) {
+  if (!installingUpdate || !payload) return;
+  applyYtdlpProgressTo("setting-update", payload);
+}
+
+function setUpdateDots(visible) {
+  byId("settings-update-dot").hidden = !visible;
+  byId("sidebar-update-dot").hidden = !visible;
+}
+
+async function checkAppUpdate(silent = false) {
+  if (checkingUpdate || installingUpdate) return;
+  checkingUpdate = true;
+  const checkBtn = byId("setting-check-update");
+  const installBtn = byId("setting-install-update");
+  const notesBtn = byId("setting-release-notes");
+  const feedback = byId("setting-update-feedback");
+  const statusPill = byId("setting-update-status");
+  checkBtn.disabled = true;
+  checkBtn.textContent = "Checking…";
+  if (!silent) {
+    feedback.classList.remove("ok", "error");
+    feedback.hidden = true;
+    setDiagPill(statusPill, "Checking…", null);
+  }
+  try {
+    const info = await invoke("check_app_update");
+    updateInfo = info;
+    if (info?.currentVersion) {
+      byId("setting-app-version").textContent = `v${info.currentVersion}`;
+    }
+    notesBtn.hidden = !info?.releaseUrl;
+    if (info?.noReleaseYet) {
+      setUpdateDots(false);
+      installBtn.hidden = true;
+      setDiagPill(statusPill, "No releases yet", null);
+      if (!silent) {
+        feedback.classList.remove("ok", "error");
+        feedback.textContent = "No published GitHub releases found yet.";
+        feedback.hidden = false;
+      }
+    } else if (info?.updateAvailable) {
+      setUpdateDots(true);
+      setDiagPill(statusPill, `v${info.latestVersion} available`, "warn");
+      if (info.assetUrl && info.assetName) {
+        installBtn.hidden = false;
+        installBtn.disabled = false;
+        installBtn.textContent = `Update to v${info.latestVersion}`;
+      } else {
+        installBtn.hidden = true;
+      }
+      feedback.classList.remove("error");
+      feedback.classList.add("ok");
+      feedback.textContent = `IntClip v${info.latestVersion} is ready to download${info.assetSize ? ` (${formatSize(info.assetSize)})` : ""}.`;
+      feedback.hidden = false;
+    } else {
+      setUpdateDots(false);
+      installBtn.hidden = true;
+      setDiagPill(statusPill, "Up to date", "ok");
+      if (!silent) {
+        feedback.classList.remove("error");
+        feedback.classList.add("ok");
+        feedback.textContent = `You are running the latest version (v${info.currentVersion || "0.1.0"}).`;
+        feedback.hidden = false;
+      }
+    }
+  } catch (error) {
+    if (!silent) {
+      setDiagPill(statusPill, "Check failed", "warn");
+      feedback.classList.remove("ok");
+      feedback.classList.add("error");
+      feedback.textContent = String(error);
+      feedback.hidden = false;
+    }
+  } finally {
+    checkingUpdate = false;
+    checkBtn.disabled = false;
+    checkBtn.textContent = "Check for updates";
+  }
+}
+
+async function installAppUpdate() {
+  if (installingUpdate || !updateInfo?.assetUrl || !updateInfo?.assetName) return;
+  installingUpdate = true;
+  const checkBtn = byId("setting-check-update");
+  const installBtn = byId("setting-install-update");
+  const feedback = byId("setting-update-feedback");
+  const progressBox = byId("setting-update-progress-box");
+  checkBtn.disabled = true;
+  installBtn.disabled = true;
+  installBtn.textContent = "Downloading…";
+  feedback.classList.remove("ok", "error");
+  feedback.hidden = true;
+  byId("setting-update-progress").value = 0;
+  byId("setting-update-pct").textContent = "0%";
+  byId("setting-update-stats").textContent = "Connecting to GitHub releases…";
+  progressBox.hidden = false;
+  try {
+    await invoke("install_app_update", {
+      assetUrl: updateInfo.assetUrl,
+      assetName: updateInfo.assetName
+    });
+    feedback.classList.add("ok");
+    feedback.textContent = "Update downloaded. IntClip will restart to finish installing…";
+    feedback.hidden = false;
+  } catch (error) {
+    installingUpdate = false;
+    progressBox.hidden = true;
+    checkBtn.disabled = false;
+    installBtn.disabled = false;
+    installBtn.textContent = `Update to v${updateInfo.latestVersion}`;
+    feedback.classList.add("error");
+    feedback.textContent = String(error);
+    feedback.hidden = false;
+  }
+}
+
 byId("setting-check-ip").addEventListener("click", checkEngineIp);
+byId("setting-check-update").addEventListener("click", () => checkAppUpdate(false));
+byId("setting-install-update").addEventListener("click", installAppUpdate);
+byId("setting-release-notes").addEventListener("click", () => {
+  if (updateInfo?.releaseUrl) {
+    invoke("open_external_url", { url: updateInfo.releaseUrl }).catch(message);
+  }
+});
+byId("setting-auto-check-updates").addEventListener("change", event => {
+  settings.autoCheckUpdates = event.target.checked;
+  saveSettings();
+});
 byId("setting-install-ytdlp").addEventListener("click", () => installYtdlp("settings"));
 byId("onboarding-ytdlp-close").addEventListener("click", () => {
   if (!installingYtdlp) dismissYtdlpOnboarding();
@@ -1451,6 +1585,9 @@ async function initialize() {
   await listen("intclip-ytdlp-progress", event => {
     updateYtdlpProgress(event.payload);
   });
+  await listen("intclip-app-update-progress", event => {
+    applyUpdateProgress(event.payload);
+  });
   await listen("intclip-jobs-updated", event => {
     sseConnected = true;
     applyJobsUpdate(event.payload?.jobs);
@@ -1490,6 +1627,9 @@ async function initialize() {
     syncSettingsUI();
     await refreshJobs();
     maybeShowYtdlpOnboarding();
+    if (settings.autoCheckUpdates) {
+      checkAppUpdate(true);
+    }
     setInterval(() => { if (!sseConnected) refreshJobs(); }, 5000);
   } catch (error) {
     byId("engine-status").textContent = "Engine offline";

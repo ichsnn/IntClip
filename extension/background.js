@@ -8,6 +8,10 @@ const MAX_STREAMS_PER_TAB = 30;
 const JOB_IDS_KEY = "trackedJobIds";
 const JOBS_KEY = "downloadJobs";
 const JOB_ALARM = "syncDownloadJobs";
+const UPDATE_ALARM = "checkExtensionUpdate";
+const UPDATE_INFO_KEY = "extensionUpdateInfo";
+const AUTO_UPDATE_KEY = "autoCheckUpdates";
+const RELEASE_API = "https://api.github.com/repos/ichsnn/IntClip/releases/latest";
 const volatileStorage = new Map();
 const localGet = keys => chrome.storage?.local ? chrome.storage.local.get(keys) : Promise.resolve(Object.fromEntries((Array.isArray(keys) ? keys : Object.keys(keys)).filter(key => volatileStorage.has(key)).map(key => [key, volatileStorage.get(key)])));
 const localSet = values => {
@@ -44,16 +48,129 @@ async function syncJobs() {
   } catch { /* Engine availability is shown by the popup. */ }
 }
 
+function parseSemver(raw) {
+  const cleaned = String(raw || "").trim().replace(/^v/i, "").split(/[-+]/)[0];
+  const parts = cleaned.split(".");
+  if (parts.length < 1 || parts.length > 3) return null;
+  const nums = [0, 1, 2].map(i => Number(parts[i] ?? 0));
+  return nums.every(n => Number.isInteger(n) && n >= 0) ? nums : null;
+}
+
+function isNewerVersion(latest, current) {
+  const l = parseSemver(latest);
+  const c = parseSemver(current);
+  if (!l || !c) return false;
+  for (let i = 0; i < 3; i++) {
+    if (l[i] !== c[i]) return l[i] > c[i];
+  }
+  return false;
+}
+
+async function checkExtensionUpdate(manual = false) {
+  const currentVersion = chrome.runtime?.getManifest?.().version || "0.1.0";
+  if (!manual) {
+    const saved = await localGet({ [AUTO_UPDATE_KEY]: true });
+    if (saved[AUTO_UPDATE_KEY] === false) return null;
+  }
+
+  // Trigger Chrome/Edge native auto-update when managed by a store or CRX update_url.
+  if (chrome.runtime?.requestUpdateCheck) {
+    try {
+      chrome.runtime.requestUpdateCheck((status, details) => {
+        if (status === "update_available" && details?.version) {
+          chrome.action?.setBadgeText?.({ text: "NEW" });
+          chrome.action?.setBadgeBackgroundColor?.({ color: "#38bdf8" });
+        }
+      });
+    } catch { /* Unpacked extensions ignore requestUpdateCheck */ }
+  }
+
+  try {
+    const response = await fetch(RELEASE_API, {
+      headers: { Accept: "application/vnd.github+json" }
+    });
+    if (response.status === 404) {
+      const info = {
+        currentVersion,
+        latestVersion: currentVersion,
+        updateAvailable: false,
+        noReleaseYet: true,
+        releaseUrl: "https://github.com/ichsnn/IntClip/releases",
+        extensionAssetUrl: null,
+        checkedAt: Date.now()
+      };
+      await localSet({ [UPDATE_INFO_KEY]: info });
+      chrome.action?.setBadgeText?.({ text: "" });
+      return info;
+    }
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    const latestVersion = String(data.tag_name || currentVersion).replace(/^v/i, "");
+    const updateAvailable = isNewerVersion(latestVersion, currentVersion);
+    const assets = Array.isArray(data.assets) ? data.assets : [];
+    const extAsset = assets.find(a => {
+      const name = String(a?.name || "").toLowerCase();
+      return name.includes("extension") && name.endsWith(".zip");
+    });
+    const info = {
+      currentVersion,
+      latestVersion,
+      updateAvailable,
+      noReleaseYet: false,
+      releaseUrl: data.html_url || "https://github.com/ichsnn/IntClip/releases",
+      extensionAssetUrl: extAsset?.browser_download_url || null,
+      checkedAt: Date.now()
+    };
+    await localSet({ [UPDATE_INFO_KEY]: info });
+    if (updateAvailable) {
+      chrome.action?.setBadgeText?.({ text: "NEW" });
+      chrome.action?.setBadgeBackgroundColor?.({ color: "#38bdf8" });
+    } else {
+      chrome.action?.setBadgeText?.({ text: "" });
+    }
+    return info;
+  } catch (error) {
+    return {
+      currentVersion,
+      latestVersion: currentVersion,
+      updateAvailable: false,
+      error: error.message || "Update check failed",
+      checkedAt: Date.now()
+    };
+  }
+}
+
+if (chrome.runtime?.onUpdateAvailable) {
+  chrome.runtime.onUpdateAvailable.addListener(async () => {
+    const stored = await localGet([JOBS_KEY]);
+    const hasActive = (stored[JOBS_KEY] || []).some(j => !["completed", "error", "cancelled"].includes(j.status));
+    if (!hasActive) {
+      chrome.runtime.reload();
+    }
+  });
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   chrome.alarms.create(JOB_ALARM, { periodInMinutes: 0.5 });
+  chrome.alarms.create(UPDATE_ALARM, { periodInMinutes: 720 });
   syncJobs();
+  checkExtensionUpdate(false);
 });
 chrome.runtime.onStartup.addListener(() => {
   chrome.alarms.create(JOB_ALARM, { periodInMinutes: 0.5 });
+  chrome.alarms.create(UPDATE_ALARM, { periodInMinutes: 720 });
   syncJobs();
+  checkExtensionUpdate(false);
 });
-chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === JOB_ALARM) syncJobs(); });
+chrome.alarms.onAlarm.addListener(alarm => {
+  if (alarm.name === JOB_ALARM) syncJobs();
+  if (alarm.name === UPDATE_ALARM) checkExtensionUpdate(false);
+});
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "CHECK_EXTENSION_UPDATE") {
+    checkExtensionUpdate(message.manual === true).then(info => sendResponse(info));
+    return true;
+  }
   if (message?.type === "SET_BROWSER_SESSION") {
     useBrowserSession = message.enabled === true;
     if (!useBrowserSession) sessionHeadersByTab.clear();

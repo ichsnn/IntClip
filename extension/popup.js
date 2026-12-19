@@ -15,6 +15,10 @@ let ytdlpAvailable = null;
 let eventSource = null;
 let sseConnected = false;
 const DEFAULTS = { workerCount: 8, networkRoute: "proxy", useBrowserSession: false };
+const UPDATE_INFO_KEY = "extensionUpdateInfo";
+const AUTO_UPDATE_KEY = "autoCheckUpdates";
+const DISMISSED_UPDATE_KEY = "dismissedExtUpdateVersion";
+let extUpdateInfo = null;
 const FALLBACK_KEY = "hlsDownloaderState";
 const DL_ICON = `<svg class="btn-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m6 11 6 6 6-6"/><path d="M4 21h16"/></svg>`;
 const PLAY_ICON = `<svg class="btn-icon" width="11" height="11" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M4.5 3.6c0-.8.87-1.3 1.56-.88l7.06 4.4c.65.4.65 1.36 0 1.76l-7.06 4.4c-.69.43-1.56-.07-1.56-.88z"/></svg>`;
@@ -588,6 +592,109 @@ $("refreshStreams").addEventListener("click", () => {
   refreshStreams(true);
 });
 
-loadSettings(); checkEngine(); setInterval(() => { if (!sseConnected) checkEngine(); }, 5000); getCurrentTab().then(() => { refreshStreams(); setInterval(refreshStreams, 1800); });
+async function renderExtUpdateInfo(info) {
+  extUpdateInfo = info || null;
+  const manifestVersion = chrome.runtime?.getManifest?.().version || "0.1.0";
+  $("extUpdateVersion").textContent = `v${info?.currentVersion || manifestVersion}`;
+  const pill = $("extUpdateStatus");
+  const installBtn = $("installExtUpdate");
+  const banner = $("updateBanner");
+  pill.classList.remove("ok", "warn");
+  if (!info) {
+    pill.textContent = "Not checked";
+    installBtn.classList.add("hidden");
+    banner.classList.add("hidden");
+    return;
+  }
+  if (info.error) {
+    pill.textContent = "Check failed";
+    pill.classList.add("warn");
+    installBtn.classList.add("hidden");
+    banner.classList.add("hidden");
+    return;
+  }
+  if (info.noReleaseYet) {
+    pill.textContent = "No releases yet";
+    installBtn.classList.add("hidden");
+    banner.classList.add("hidden");
+    return;
+  }
+  if (info.updateAvailable) {
+    pill.textContent = `v${info.latestVersion} available`;
+    pill.classList.add("warn");
+    installBtn.classList.remove("hidden");
+    const saved = await localGet([DISMISSED_UPDATE_KEY]);
+    if (saved[DISMISSED_UPDATE_KEY] !== info.latestVersion) {
+      $("updateBannerText").textContent = `Update v${info.latestVersion} available`;
+      banner.classList.remove("hidden");
+    } else {
+      banner.classList.add("hidden");
+    }
+  } else {
+    pill.textContent = "Up to date";
+    pill.classList.add("ok");
+    installBtn.classList.add("hidden");
+    banner.classList.add("hidden");
+  }
+}
+
+async function initExtUpdates() {
+  const saved = await localGet({ [AUTO_UPDATE_KEY]: true, [UPDATE_INFO_KEY]: null });
+  $("autoCheckExtUpdates").checked = saved[AUTO_UPDATE_KEY] !== false;
+  await renderExtUpdateInfo(saved[UPDATE_INFO_KEY]);
+}
+
+async function triggerExtUpdateCheck() {
+  const btn = $("checkExtUpdate");
+  btn.disabled = true;
+  btn.textContent = "Checking…";
+  try {
+    const info = await chrome.runtime.sendMessage({ type: "CHECK_EXTENSION_UPDATE", manual: true });
+    await renderExtUpdateInfo(info);
+    if (info?.updateAvailable) {
+      $("footerStatus").textContent = `Update v${info.latestVersion} available`;
+    } else if (info?.noReleaseYet) {
+      $("footerStatus").textContent = "No published releases yet";
+    } else if (info?.error) {
+      $("footerStatus").textContent = `Update check failed: ${info.error}`;
+    } else {
+      $("footerStatus").textContent = "Extension is up to date";
+    }
+  } catch {
+    $("footerStatus").textContent = "Could not check for extension updates";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Check for updates";
+  }
+}
+
+function downloadExtUpdate() {
+  if (!extUpdateInfo) return;
+  if (extUpdateInfo.extensionAssetUrl && chrome.downloads?.download) {
+    chrome.downloads.download({
+      url: extUpdateInfo.extensionAssetUrl,
+      filename: "IntClip-extension.zip",
+      saveAs: true
+    });
+    $("footerStatus").textContent = "Downloading IntClip-extension.zip — extract and Reload";
+  } else if (extUpdateInfo.releaseUrl) {
+    chrome.tabs?.create?.({ url: extUpdateInfo.releaseUrl });
+  }
+}
+
+$("checkExtUpdate").addEventListener("click", triggerExtUpdateCheck);
+$("installExtUpdate").addEventListener("click", downloadExtUpdate);
+$("downloadExtUpdate").addEventListener("click", downloadExtUpdate);
+$("dismissUpdateBanner").addEventListener("click", async () => {
+  $("updateBanner").classList.add("hidden");
+  if (extUpdateInfo?.latestVersion) {
+    await localSet({ [DISMISSED_UPDATE_KEY]: extUpdateInfo.latestVersion });
+  }
+});
+$("autoCheckExtUpdates").addEventListener("change", event => {
+  localSet({ [AUTO_UPDATE_KEY]: event.target.checked });
+});
+
+loadSettings(); initExtUpdates(); checkEngine(); setInterval(() => { if (!sseConnected) checkEngine(); }, 5000); getCurrentTab().then(() => { refreshStreams(); setInterval(refreshStreams, 1800); });
 connectEvents(); refreshJobs(); setInterval(() => { if (!sseConnected) refreshJobs(); }, 4000);
 setInterval(tickElapsedTimes, 1000);
