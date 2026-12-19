@@ -53,6 +53,8 @@ fn main() {
             delete_job,
             show_in_folder,
             install_ytdlp,
+            pick_download_folder,
+            open_download_folder,
             quit_app
         ])
         .on_window_event(|window, event| {
@@ -292,8 +294,8 @@ fn valid_id(id: &str) -> bool {
 
 fn allowed_route(method: &str, path: &str) -> bool {
     match (method, path) {
-        ("GET", "/jobs" | "/health" | "/ip-check?proxy=0" | "/ip-check?proxy=1")
-        | ("POST", "/qualities" | "/thumbnail" | "/download") => true,
+        ("GET", "/jobs" | "/health" | "/settings" | "/ip-check?proxy=0" | "/ip-check?proxy=1")
+        | ("POST", "/qualities" | "/thumbnail" | "/download" | "/settings") => true,
         ("POST", path) => path
             .strip_prefix("/jobs/")
             .and_then(|id| id.strip_suffix("/cancel"))
@@ -346,6 +348,94 @@ fn request(method: &str, url: &str, body: Option<Value>) -> Result<Value, String
             .into());
     }
     Ok(value)
+}
+
+#[tauri::command]
+async fn pick_download_folder(initial_dir: Option<String>) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+$dialog.Description = 'Select default download folder'
+$dialog.ShowNewFolderButton = $true
+if ($env:INTCLIP_INITIAL_DIR -and (Test-Path -LiteralPath $env:INTCLIP_INITIAL_DIR)) {
+  $dialog.SelectedPath = $env:INTCLIP_INITIAL_DIR
+}
+if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  [Console]::Out.Write($dialog.SelectedPath)
+}
+"#;
+            let mut command = Command::new("powershell.exe");
+            command
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .stdin(Stdio::null())
+                .stderr(Stdio::piped())
+                .stdout(Stdio::piped())
+                .creation_flags(0x08000000);
+            if let Some(dir) = initial_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                command.env("INTCLIP_INITIAL_DIR", dir);
+            }
+            let output = command
+                .output()
+                .map_err(|e| format!("Could not open folder picker: {e}"))?;
+            if !output.status.success() {
+                let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                return Err(if err.is_empty() {
+                    "Folder picker failed.".into()
+                } else {
+                    err
+                });
+            }
+            let chosen = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if chosen.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(chosen))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = initial_dir;
+            Err("Native folder picker is only supported on Windows.".into())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_download_folder(
+    state: State<'_, DesktopState>,
+    path: Option<String>,
+) -> Result<(), String> {
+    let base_url = engine_url(&state).ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut target = path
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        if target.is_none() {
+            if let Some(base_url) = base_url {
+                if let Ok(settings) = request("GET", &format!("{base_url}/settings"), None) {
+                    if let Some(dir) = settings["outputDir"].as_str() {
+                        target = Some(PathBuf::from(dir));
+                    }
+                }
+            }
+        }
+        let dir = target.ok_or("Download folder is not available.")?;
+        fs::create_dir_all(&dir).map_err(|e| format!("Could not access folder: {e}"))?;
+        Command::new("explorer.exe")
+            .arg(&dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not open folder: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
