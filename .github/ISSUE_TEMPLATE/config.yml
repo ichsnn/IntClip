@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Landing Page & Downloads
+    url: "https://ichsnn.github.io/IntClip/"
+    about: Official download links, setup guide, and latest release overview.
+  - name: Security Policy
+    url: "https://github.com/ichsnn/IntClip/security/policy"
+    about: Please report security vulnerabilities privately rather than in public issues.
+  - name: Documentation
+    url: "https://github.com/ichsnn/IntClip/tree/master/docs"
+    about: Architecture, design system, development, and deployment guides.

@@ -55,8 +55,13 @@ The NSIS configuration lives in:
 
 ### Release Pipeline ([`.github/workflows/release.yml`](../.github/workflows/release.yml))
 - **Triggers**: Pushing a semantic version tag matching `v*.*.*` or manual `workflow_dispatch`.
-- **Runner**: `windows-latest` with `permissions: contents: write` and prebuilt `cargo-tauri` via `taiki-e/install-action@cargo-tauri`.
-- **Steps**: Install FFmpeg → JS syntax checks → `cargo test --workspace` → `scripts/package-windows.ps1 -SkipTests` → upload `intclip-windows-release` artifact → publish GitHub Release with auto-generated release notes (`softprops/action-gh-release@v2`) on tag pushes.
+- **Runner**: `windows-latest` with `permissions: contents: write`, `cargo-binstall` via `taiki-e/install-action@v2`, and `tauri-cli` installed via `cargo binstall tauri-cli --version "^2" --no-confirm`.
+- **Steps**: Install `cargo-binstall` & Tauri CLI → install FFmpeg → JS syntax checks → `cargo test --workspace` → `scripts/package-windows.ps1 -SkipTests` → upload `intclip-windows-release` artifact → publish GitHub Release with auto-generated release notes (`softprops/action-gh-release@v2`) on tag pushes.
+
+### GitHub Pages Landing Page ([`.github/workflows/pages.yml`](../.github/workflows/pages.yml))
+- **Triggers**: `push` to `master`/`main` touching `website/**` or `.github/workflows/pages.yml`, plus manual `workflow_dispatch`.
+- **Setup**: Repository **Settings → Pages → Source** must be set to **GitHub Actions** (once per repository; GitHub Pages requires a public repo on free plans).
+- **Behavior**: Publishes `website/` to `https://ichsnn.github.io/IntClip/`. `website/app.js` dynamically queries the latest GitHub Release API to keep download buttons, version badges, file sizes, and `SHA256SUMS.txt` links current.
 
 ## 5. Release Versioning Checklist
 
@@ -97,10 +102,23 @@ Key environment variables (set before launching IntClip or `intclip-engine`):
 
 ## 7. Extension Deployment & Verification
 
-### Installing the Extension
+### Installing the Extension (Unpacked)
 1. Extract `IntClip-extension.zip` to a permanent folder.
 2. Open `chrome://extensions` or `edge://extensions` and enable **Developer mode**.
 3. Click **Load unpacked** and select the extracted folder.
+
+### Browser Extension Store Distribution (Optional)
+Before submitting `IntClip-extension.zip` to the Chrome Web Store or Microsoft Edge Add-ons:
+- **Icons & metadata**: `extension/manifest.json` includes `icons` (`16`, `32`, `48`, `128`), `action.default_icon`, and `homepage_url` pointing to the landing page.
+- **Permission justifications**:
+  - `webRequest` + `<all_urls>`: detect supported HLS/video URLs on the active tab for local download inspection.
+  - `tabs`: associate detected streams with the current tab and display metadata in the popup.
+  - `storage`: persist user UI preferences and update check state locally.
+  - `alarms`: schedule periodic release update checks against GitHub Releases.
+  - `downloads`: save fallback/exported items when requested by the user.
+  - `http://127.0.0.1:8787/*`: communicate strictly with the local `intclip-engine` loopback API.
+- **Privacy disclosure**: State clearly that IntClip collects zero telemetry, does not transmit browsing history to third-party servers, and talks only to the local engine on `127.0.0.1` (plus GitHub Releases API for optional update checks).
+- **Store assets**: Prepare a 128×128 icon (`extension/icons/icon128.png`), popup screenshots (1280×800 or 640×400), and a note explaining that the extension requires the companion IntClip Windows desktop app / local engine.
 
 ### Verifying Checksums (PowerShell)
 ```powershell

@@ -1,0 +1,94 @@
+name: Bug report
+description: Report a reproducible bug in IntClip Desktop, Rust Engine, Extension, or Packaging
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **IntClip**!
+        Please strip any private URLs, cookies, session tokens, or proxy credentials before submitting.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Desktop App
+        - Rust Engine
+        - Browser Extension
+        - Installer / Portable
+        - Landing Page
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: IntClip Version
+      placeholder: "e.g., v0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: storage_mode
+    attributes:
+      label: Storage Mode
+      options:
+        - Installed
+        - Portable
+        - Not sure / N/A
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS & Browser Version
+      placeholder: "e.g., Windows 11 24H2, Edge 131"
+    validations:
+      required: true
+
+  - type: input
+    id: tools_status
+    attributes:
+      label: FFmpeg & yt-dlp Status
+      placeholder: "e.g., FFmpeg Available, yt-dlp Not installed (from Settings -> Engine & Tools)"
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open IntClip ...
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs Actual Behavior
+      placeholder: |
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Error Messages (sanitized)
+      render: text
+      placeholder: "Paste error messages here — remove private URLs, tokens, cookies, or proxy credentials!"
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Checklist
+      options:
+        - label: "I removed private URLs, cookies, session tokens, and proxy credentials from this report."
+          required: true
+        - label: "This issue involves authorized, unencrypted media (not DRM, paywalls, or anti-bot bypass)."
+          required: true

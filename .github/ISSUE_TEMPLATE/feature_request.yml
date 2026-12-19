@@ -1,0 +1,49 @@
+name: Feature request
+description: Suggest an improvement or new capability for IntClip
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Desktop App
+        - Rust Engine
+        - Browser Extension
+        - Installer / Portable
+        - Landing Page
+        - Docs / Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: Describe the workflow gap or pain point you are trying to solve.
+      placeholder: "When doing X, it is currently hard to ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe how you would expect this feature to behave.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Optional alternatives or workarounds you have tried.
+
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Project Scope Alignment
+      options:
+        - label: "I confirm this request stays within IntClip's scope (authorized, unencrypted streams only — no DRM, encryption, login, or paywall bypass)."
+          required: true

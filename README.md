@@ -1,12 +1,46 @@
-# IntClip
+<div align="center">
+  <img src="crates/intclip-desktop/icons/icon.png" alt="IntClip icon" width="72" height="72" />
+  <h1>IntClip</h1>
+  <p><strong>Fast, local, privacy-first media downloader for Windows</strong></p>
+  <p>
+    <a href="https://github.com/ichsnn/IntClip/actions/workflows/ci.yml"><img src="https://github.com/ichsnn/IntClip/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/ichsnn/IntClip/releases/latest"><img src="https://img.shields.io/github/v/release/ichsnn/IntClip?label=release" alt="Latest Release" /></a>
+    <a href="https://ichsnn.github.io/IntClip/"><img src="https://github.com/ichsnn/IntClip/actions/workflows/pages.yml/badge.svg" alt="GitHub Pages" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
+    <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6.svg" alt="Windows x64" />
+  </p>
+  <p>
+    <a href="https://ichsnn.github.io/IntClip/">Landing Page</a> ·
+    <a href="https://github.com/ichsnn/IntClip/releases/latest">Latest Release</a> ·
+    <a href="docs/ARCHITECTURE.md">Architecture</a> ·
+    <a href="docs/DEPLOYMENT.md">Deployment</a> ·
+    <a href="SECURITY.md">Security</a>
+  </p>
+</div>
 
 IntClip is a Windows desktop media downloader and companion Chrome/Edge extension powered by a local Rust engine (`intclip-engine`). It detects and downloads authorized, unencrypted HLS streams (MPEG-TS or fMP4, including a separate default audio rendition) as well as web videos via optional `yt-dlp`. HTTP/HTTPS and SOCKS5 proxies and system VPN routes are supported.
 
-For project structure, development workflow, UI design, deployment, and architecture details, see [the development guide](docs/DEVELOPMENT_GUIDE.md), [architecture overview](docs/ARCHITECTURE.md), [design system](docs/DESIGN.md), and [deployment guide](docs/DEPLOYMENT.md). Landing page: https://ichsnn.github.io/IntClip/
+## Download & Install
+
+Grab the latest Windows build from the [landing page](https://ichsnn.github.io/IntClip/) or [GitHub Releases](https://github.com/ichsnn/IntClip/releases/latest):
+
+| Package | Description |
+| --- | --- |
+| **Installer** (`IntClip_*_x64-setup.exe`) | Per-user NSIS Windows installer (no admin required) with bundled `intclip-engine.exe` |
+| **Portable ZIP** (`IntClip-portable-windows-x64.zip`) | Extract and run `intclip-desktop.exe` with data kept in `.\data\` |
+| **Browser Extension** (`IntClip-extension.zip`) | Companion Chrome/Edge MV3 extension (`Load unpacked` in Developer mode) |
+| **Checksums** (`SHA256SUMS.txt`) | SHA-256 verification hashes for all release archives and executables |
+
+Verify a downloaded archive with PowerShell:
+
+```powershell
+Get-Content SHA256SUMS.txt
+Get-FileHash IntClip-portable-windows-x64.zip -Algorithm SHA256
+```
 
 ## Desktop app (`intclip-desktop`)
 
-The standalone Tauri desktop app lives under `crates/intclip-desktop/` and uses Microsoft Edge WebView2 on Windows. It supports manual URL entry (HLS `.m3u8` and web URLs via `yt-dlp`), quality inspection, filtering/sorting, bulk actions, real-time SSE updates, a full-page sidebar Settings view, default download folder configuration, and an in-app `yt-dlp` installer.
+The standalone Tauri desktop app lives under `crates/intclip-desktop/` and uses Microsoft Edge WebView2 on Windows. It supports manual URL entry (HLS `.m3u8` and web URLs via `yt-dlp`), quality inspection, filtering/sorting, bulk actions, real-time SSE updates, a full-page sidebar Settings view, default download folder configuration, an in-app `yt-dlp` installer, and update checks.
 
 Build the engine and desktop app:
 
@@ -97,3 +131,15 @@ A VPN operates at the OS level. The Rust engine uses the system network route un
 
 - **HLS**: unencrypted master/media playlists with MPEG-TS or fMP4 (`EXT-X-MAP`) segments, plus a default separate audio rendition. Encrypted HLS (`EXT-X-KEY`), byte-range playlists, changing init segments mid-stream, and unfinished live playlists are rejected.
 - **Web URLs**: supported when `yt-dlp` is installed (or when an unencrypted `.m3u8` URL can be extracted from the page HTML).
+
+## Documentation & Community
+
+- [Architecture overview](docs/ARCHITECTURE.md)
+- [Design system](docs/DESIGN.md)
+- [Development guide](docs/DEVELOPMENT_GUIDE.md)
+- [Deployment & release guide](docs/DEPLOYMENT.md)
+- [Changelog](CHANGELOG.md)
+- [Contributing guide](CONTRIBUTING.md)
+- [Security policy](SECURITY.md)
+- [Code of conduct](CODE_OF_CONDUCT.md)
+- [MIT License](LICENSE)
