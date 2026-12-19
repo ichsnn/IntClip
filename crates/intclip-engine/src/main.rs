@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ENGINE_NAME: &str = "IntClip Rust Engine";
@@ -19,18 +19,69 @@ const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 type Jobs = Arc<Mutex<HashMap<String, Value>>>;
 type Cancels = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
 
+struct EventHub {
+    seq: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl EventHub {
+    fn new() -> Self {
+        Self {
+            seq: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn current(&self) -> u64 {
+        *self.seq.lock().unwrap()
+    }
+
+    fn notify(&self) {
+        let mut seq = self.seq.lock().unwrap();
+        *seq = seq.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    fn wait_for_change(&self, seen: u64, timeout: Duration) -> Option<u64> {
+        let guard = self.seq.lock().unwrap();
+        let (guard, result) = self.cv.wait_timeout_while(guard, timeout, |seq| *seq == seen).unwrap();
+        if result.timed_out() && *guard == seen {
+            None
+        } else {
+            Some(*guard)
+        }
+    }
+}
+
 struct App {
     jobs: Jobs,
     cancels: Cancels,
+    thumbnails: Mutex<HashMap<String, Vec<u8>>>,
     data_dir: PathBuf,
     job_dir: PathBuf,
     default_output_dir: PathBuf,
     output_dir: RwLock<PathBuf>,
+    events: EventHub,
 }
 
 impl App {
     fn output_dir(&self) -> PathBuf {
         self.output_dir.read().unwrap().clone()
+    }
+
+    fn jobs_snapshot(&self) -> Value {
+        let output_dir = self.output_dir();
+        let mut list: Vec<_> = self.jobs.lock().unwrap().values().cloned().collect();
+        list.sort_by_key(|j| std::cmp::Reverse(j["createdAt"].as_u64().unwrap_or(0)));
+        let list: Vec<_> = list
+            .into_iter()
+            .map(|j| public_job(&j, &output_dir))
+            .collect();
+        json!({ "jobs": list })
+    }
+
+    fn notify_jobs(&self) {
+        self.events.notify();
     }
 }
 
@@ -134,10 +185,12 @@ fn load_app(
     Ok(App {
         jobs: Arc::new(Mutex::new(jobs)),
         cancels: Arc::new(Mutex::new(HashMap::new())),
+        thumbnails: Mutex::new(HashMap::new()),
         data_dir,
         job_dir,
         default_output_dir,
         output_dir: RwLock::new(output_dir),
+        events: EventHub::new(),
     })
 }
 
@@ -351,15 +404,11 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
     if method == "POST" && path == "/settings" {
         return update_settings(&mut stream, &payload, &app);
     }
+    if method == "GET" && path == "/events" {
+        return serve_events(stream, &app);
+    }
     if method == "GET" && path == "/jobs" {
-        let output_dir = app.output_dir();
-        let mut list: Vec<_> = app.jobs.lock().unwrap().values().cloned().collect();
-        list.sort_by_key(|j| std::cmp::Reverse(j["createdAt"].as_u64().unwrap_or(0)));
-        let list: Vec<_> = list
-            .into_iter()
-            .map(|j| public_job(&j, &output_dir))
-            .collect();
-        return response(&mut stream, 200, json!({"jobs":list}));
+        return response(&mut stream, 200, app.jobs_snapshot());
     }
     if method == "GET" && path == "/ip-check" {
         let use_proxy = target
@@ -386,6 +435,21 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
         if let Some(id) = id.strip_suffix("/cancel") {
             if method == "POST" {
                 return cancel_job(&mut stream, id, &app);
+            }
+        }
+        if let Some(id) = id.strip_suffix("/play") {
+            if method == "POST" {
+                return play_job(&mut stream, id, &app);
+            }
+        }
+        if let Some(id) = id.strip_suffix("/open-folder") {
+            if method == "POST" {
+                return open_job_folder(&mut stream, id, &app);
+            }
+        }
+        if let Some(id) = id.strip_suffix("/thumbnail") {
+            if method == "GET" {
+                return serve_job_thumbnail(&mut stream, id, &app);
             }
         }
         if let Some(id) = id.strip_suffix("/file") {
@@ -709,6 +773,7 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
     let job = json!({"id":id,"schemaVersion":1,"sourceType":source_type,"status":"queued","phase":"queued","progress":0,"downloadedBytes":0,"totalSegments":0,"completedSegments":0,"speedBytesPerSec":0,"error":null,"route":if p["useProxy"].as_bool().unwrap_or(false){"proxy"}else{"direct"},"egressIp":null,"fileName":format!("{name}.mp4"),"createdAt":now,"updatedAt":now,"startedAt":now,"sourceUrl":url,"useProxy":p["useProxy"].as_bool().unwrap_or(false),"elapsedMs":0,"qualityLabel":null});
     persist(&app.job_dir, &job).map_err(|_| std::io::Error::other("job persistence failed"))?;
     app.jobs.lock().unwrap().insert(id.clone(), job);
+    app.notify_jobs();
     let flag = Arc::new(AtomicBool::new(false));
     app.cancels
         .lock()
@@ -759,6 +824,7 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
             persist(&app.job_dir, job).ok();
         }
         drop(j);
+        app.notify_jobs();
         println!("[job {id}] egress check passed; resolving playlist");
         let target_output_dir = p["outputDir"]
             .as_str()
@@ -781,6 +847,7 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
         if source_type == "web" {
             let proxy_url = std::env::var("HLS_PROXY_URL").ok();
             let last_persist = Arc::new(Mutex::new(std::time::Instant::now()));
+            let last_emit = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(1)));
             let out_res = web::download_ytdlp(
                 p["url"].as_str().unwrap_or_default(),
                 &out,
@@ -803,6 +870,16 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
                                 false
                             }
                         };
+                        let emit_now = {
+                            let mut last = last_emit.lock().unwrap();
+                            if now_instant.duration_since(*last) >= Duration::from_millis(200) {
+                                *last = now_instant;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        let mut changed = false;
                         if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
                             if matches!(
                                 j["status"].as_str(),
@@ -827,6 +904,10 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
                             if persist_now {
                                 let _ = persist(&app.job_dir, j);
                             }
+                            changed = true;
+                        }
+                        if changed && emit_now {
+                            app.notify_jobs();
                         }
                     }
                 },
@@ -855,12 +936,20 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
                     let app = Arc::clone(&app);
                     let id = id.clone();
                     let last_persist = Arc::new(Mutex::new(std::time::Instant::now()));
+                    let last_emit = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(1)));
                     let last_log = Arc::new(Mutex::new(std::time::Instant::now()));
                     move |done, total, bytes| {
                         let now_instant = std::time::Instant::now();
                         let persist_now = {
                             let mut last = last_persist.lock().unwrap();
                             if done == total || now_instant.duration_since(*last) >= Duration::from_secs(1) {
+                                *last = now_instant;
+                                true
+                            } else { false }
+                        };
+                        let emit_now = {
+                            let mut last = last_emit.lock().unwrap();
+                            if done == total || now_instant.duration_since(*last) >= Duration::from_millis(200) {
                                 *last = now_instant;
                                 true
                             } else { false }
@@ -872,6 +961,7 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
                                 true
                             } else { false }
                         };
+                        let mut changed = false;
                         if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
                             if matches!(
                                 j["status"].as_str(),
@@ -897,6 +987,10 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
                             if log_now {
                                 println!("[job {id}] downloading {done}/{total} segments ({:.0}%) · {} · {}", if total == 0 { 0.0 } else { done as f64 * 100.0 / total as f64 }, format_size(bytes), format_rate(bytes, started.elapsed()));
                             }
+                            changed = true;
+                        }
+                        if changed && emit_now {
+                            app.notify_jobs();
                         }
                     }
                 }),
@@ -944,7 +1038,9 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
         job["updatedAt"] = json!(now());
         let _ = persist(&app.job_dir, job);
     }
+    drop(jobs);
     app.cancels.lock().unwrap().remove(&id);
+    app.notify_jobs();
 }
 fn cancel_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     let mut jobs = a.jobs.lock().unwrap();
@@ -965,8 +1061,11 @@ fn cancel_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     j["error"] = json!("Download cancelled.");
     j["finishedAt"] = json!(now());
     persist(&a.job_dir, j).ok();
+    let payload = public_job(j, &a.output_dir());
+    drop(jobs);
+    a.notify_jobs();
     println!("[job {id}] cancellation requested");
-    response(s, 200, public_job(j, &a.output_dir()))
+    response(s, 200, payload)
 }
 fn update_settings(s: &mut TcpStream, p: &Value, a: &App) -> std::io::Result<()> {
     let next_dir = match &p["outputDir"] {
@@ -1043,7 +1142,10 @@ fn delete_job(s: &mut TcpStream, id: &str, a: &App, delete_file: bool) -> std::i
         }
     }
     jobs.remove(id);
+    drop(jobs);
+    a.thumbnails.lock().unwrap().remove(id);
     let _ = fs::remove_file(a.job_dir.join(format!("{id}.json")));
+    a.notify_jobs();
     println!("[job {id}] history removed (file_deleted={should_delete_file})");
     response(
         s,
@@ -1051,6 +1153,134 @@ fn delete_job(s: &mut TcpStream, id: &str, a: &App, delete_file: bool) -> std::i
         json!({"ok":true,"id":id,"fileDeleted":should_delete_file}),
     )
 }
+fn resolve_completed_file(id: &str, a: &App) -> Result<PathBuf, (u16, &'static str)> {
+    if !valid_id(id) {
+        return Err((404, "File belum tersedia."));
+    }
+    let output_dir = a.output_dir();
+    let jobs = a.jobs.lock().unwrap();
+    let Some(j) = jobs.get(id) else {
+        return Err((404, "Job tidak ditemukan."));
+    };
+    if j["status"] != "completed" {
+        return Err((404, "File belum tersedia."));
+    }
+    let Some(path) = job_output_path(j, &output_dir) else {
+        return Err((404, "File tidak ditemukan."));
+    };
+    if !path.is_file() {
+        return Err((404, "File tidak ditemukan."));
+    }
+    Ok(path)
+}
+
+fn play_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
+    let path = match resolve_completed_file(id, a) {
+        Ok(path) => path,
+        Err((status, msg)) => return response(s, status, json!({"error": msg})),
+    };
+    #[cfg(windows)]
+    let spawned = std::process::Command::new("explorer.exe").arg(&path).spawn();
+    #[cfg(target_os = "macos")]
+    let spawned = std::process::Command::new("open").arg(&path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let spawned = std::process::Command::new("xdg-open").arg(&path).spawn();
+
+    match spawned {
+        Ok(_) => response(s, 200, json!({"ok": true})),
+        Err(e) => response(s, 500, json!({"error": format!("Tidak dapat memutar video: {e}")})),
+    }
+}
+
+fn open_job_folder(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
+    let path = match resolve_completed_file(id, a) {
+        Ok(path) => path,
+        Err((status, msg)) => return response(s, status, json!({"error": msg})),
+    };
+    #[cfg(windows)]
+    let spawned = std::process::Command::new("explorer.exe")
+        .arg(format!("/select,{}", path.display()))
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let spawned = std::process::Command::new("open")
+        .arg("-R")
+        .arg(&path)
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let spawned = {
+        let dir = path.parent().unwrap_or(&path);
+        std::process::Command::new("xdg-open").arg(dir).spawn()
+    };
+
+    match spawned {
+        Ok(_) => response(s, 200, json!({"ok": true})),
+        Err(e) => response(s, 500, json!({"error": format!("Tidak dapat membuka folder: {e}")})),
+    }
+}
+
+fn extract_video_thumbnail(path: &Path) -> Option<Vec<u8>> {
+    let ffmpeg = web::find_ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    for seek in ["1", "0"] {
+        let mut command = std::process::Command::new(&ffmpeg);
+        command
+            .args([
+                "-v",
+                "error",
+                "-ss",
+                seek,
+                "-i",
+                &path.to_string_lossy(),
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=160:-2",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        if let Ok(output) = command.output() {
+            if output.status.success() && !output.stdout.is_empty() {
+                return Some(output.stdout);
+            }
+        }
+    }
+    None
+}
+
+fn serve_job_thumbnail(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
+    let path = match resolve_completed_file(id, a) {
+        Ok(path) => path,
+        Err((status, msg)) => return response(s, status, json!({"error": msg})),
+    };
+    let bytes = if let Some(cached) = a.thumbnails.lock().unwrap().get(id).cloned() {
+        cached
+    } else {
+        let Some(generated) = extract_video_thumbnail(&path) else {
+            return response(s, 404, json!({"error": "Thumbnail unavailable."}));
+        };
+        a.thumbnails
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), generated.clone());
+        generated
+    };
+    write!(
+        s,
+        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nCache-Control: private, max-age=86400\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    )?;
+    s.write_all(&bytes)
+}
+
 fn serve_file(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     if !valid_id(id) {
         return response(s, 404, json!({"error":"File belum tersedia."}));
@@ -1221,9 +1451,82 @@ fn response(s: &mut TcpStream, status: u16, value: Value) -> std::io::Result<()>
         body.len()
     )
 }
+fn format_sse_chunk(data: &str) -> String {
+    format!("{:x}\r\n{data}\r\n", data.len())
+}
+
+fn write_sse_chunk(stream: &mut TcpStream, data: &str) -> std::io::Result<()> {
+    let chunk = format_sse_chunk(data);
+    stream.write_all(chunk.as_bytes())?;
+    stream.flush()
+}
+
+fn serve_events(mut stream: TcpStream, app: &App) -> std::io::Result<()> {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    stream.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-store\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+    )?;
+    stream.flush()?;
+
+    let mut seen = app.events.current();
+    let initial = app.jobs_snapshot();
+    if write_sse_chunk(&mut stream, &format!("event: jobs\ndata: {initial}\n\n")).is_err() {
+        return Ok(());
+    }
+
+    loop {
+        match app.events.wait_for_change(seen, Duration::from_secs(15)) {
+            Some(next_seq) => {
+                seen = next_seq;
+                let snapshot = app.jobs_snapshot();
+                if write_sse_chunk(&mut stream, &format!("event: jobs\ndata: {snapshot}\n\n"))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            None => {
+                if write_sse_chunk(&mut stream, ": keepalive\n\n").is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn empty_response(s: &mut TcpStream, status: u16) -> std::io::Result<()> {
     write!(
         s,
         "HTTP/1.1 {status} No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_hub_notifies_and_times_out() {
+        let hub = Arc::new(EventHub::new());
+        let seen = hub.current();
+        assert_eq!(hub.wait_for_change(seen, Duration::from_millis(20)), None);
+
+        let notifier = Arc::clone(&hub);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            notifier.notify();
+        });
+        let next = hub.wait_for_change(seen, Duration::from_secs(1));
+        handle.join().unwrap();
+        assert!(next.is_some_and(|seq| seq != seen));
+    }
+
+    #[test]
+    fn formats_chunked_sse_frame() {
+        let frame = format_sse_chunk("event: jobs\ndata: {\"jobs\":[]}\n\n");
+        let payload = "event: jobs\ndata: {\"jobs\":[]}\n\n";
+        assert_eq!(frame, format!("{:x}\r\n{payload}\r\n", payload.len()));
+    }
 }
