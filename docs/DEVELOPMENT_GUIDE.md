@@ -1,6 +1,6 @@
 # IntClip Development Guide
 
-This guide covers building, testing, and extending IntClip's Rust engine, Tauri desktop app, and browser extension. Read it with [ARCHITECTURE.md](ARCHITECTURE.md), [RUST_DESKTOP_MIGRATION_PLAN.md](RUST_DESKTOP_MIGRATION_PLAN.md), and [README.md](../README.md).
+This guide covers building, testing, and extending IntClip's Rust engine, Tauri desktop app, and browser extension. Read it with [ARCHITECTURE.md](ARCHITECTURE.md), [DESIGN.md](DESIGN.md), [DEPLOYMENT.md](DEPLOYMENT.md), and [README.md](../README.md).
 
 ## Project map
 

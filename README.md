@@ -2,7 +2,7 @@
 
 IntClip is a Windows desktop media downloader and companion Chrome/Edge extension powered by a local Rust engine (`intclip-engine`). It detects and downloads authorized, unencrypted HLS streams (MPEG-TS or fMP4, including a separate default audio rendition) as well as web videos via optional `yt-dlp`. HTTP/HTTPS and SOCKS5 proxies and system VPN routes are supported.
 
-For project structure, development workflow, and architecture details, see [the development guide](docs/DEVELOPMENT_GUIDE.md), [architecture overview](docs/ARCHITECTURE.md), and [Rust/desktop migration plan](docs/RUST_DESKTOP_MIGRATION_PLAN.md).
+For project structure, development workflow, UI design, deployment, and architecture details, see [the development guide](docs/DEVELOPMENT_GUIDE.md), [architecture overview](docs/ARCHITECTURE.md), [design system](docs/DESIGN.md), and [deployment guide](docs/DEPLOYMENT.md).
 
 ## Desktop app (`intclip-desktop`)
 
