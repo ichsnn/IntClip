@@ -330,7 +330,11 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
                 "version": ENGINE_VERSION,
                 "proxyConfigured": std::env::var("HLS_PROXY_URL").is_ok(),
                 "ytdlpAvailable": web::find_ytdlp().is_some(),
-                "outputDir": app.output_dir().to_string_lossy()
+                "ffmpegAvailable": web::find_ffmpeg().is_some(),
+                "outputDir": app.output_dir().to_string_lossy(),
+                "dataDir": app.data_dir.to_string_lossy(),
+                "storageMode": std::env::var("INTCLIP_STORAGE_MODE").unwrap_or_else(|_| "standalone".into()),
+                "portableWarning": std::env::var("INTCLIP_PORTABLE_WARNING").ok()
             }),
         );
     }
