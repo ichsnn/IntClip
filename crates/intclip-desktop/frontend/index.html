@@ -8,48 +8,61 @@
   <script src="app.js" defer></script>
 </head>
 <body>
-  <main>
-    <header>
-      <div class="logo">IC</div>
-      <div><h1>IntClip</h1><p>Desktop downloader</p></div>
-      <span id="engine-status" role="status">Starting engine…</span>
-    </header>
-    <section class="panel">
-      <p class="eyebrow">NEW DOWNLOAD</p>
-      <h2>Paste an HLS playlist URL</h2>
-      <p>Use a playlist you are authorized to download.</p>
-      <form id="inspect-form">
-        <input id="source" type="url" placeholder="https://example.com/master.m3u8" required>
-        <div class="controls">
-          <select id="workers" aria-label="Workers">
-            <option>4</option><option selected>8</option><option>12</option>
-            <option>16</option><option>24</option><option>32</option>
-          </select>
-          <label><input id="proxy" type="checkbox"> Use engine proxy</label>
-          <button id="inspect" type="submit">Inspect</button>
-        </div>
-      </form>
-      <div id="selection" hidden>
-        <div class="controls">
-          <select id="quality" aria-label="Quality"></select>
-          <input id="filename" value="hls-video" aria-label="File name">
-          <button id="download" type="button">Start download</button>
-        </div>
-        <img id="preview" alt="Playlist preview" hidden>
+  <div class="app">
+    <header class="toolbar">
+      <div class="app-brand"><span class="logo" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16"><path fill="currentColor" d="M4.5 3.6c0-.8.87-1.3 1.56-.88l7.06 4.4c.65.4.65 1.36 0 1.76l-7.06 4.4c-.69.43-1.56-.07-1.56-.88z"/></svg></span><strong>IntClip</strong></div>
+      <span class="toolbar-divider" aria-hidden="true"></span>
+      <h1>Downloads</h1>
+      <div class="toolbar-actions">
+        <label class="search">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
+          <input id="search" type="search" placeholder="Search file names…" aria-label="Search file names">
+        </label>
+        <button id="refresh" class="icon-button" type="button" title="Refresh downloads" aria-label="Refresh downloads">↻</button>
       </div>
-      <p id="message" role="status">Enter an HLS playlist URL.</p>
-    </section>
-    <section>
-      <div class="section-heading"><h2>Downloads &amp; history</h2><button id="refresh" type="button">Refresh</button></div>
-      <div id="jobs"><p>No downloads yet.</p></div>
-    </section>
-  </main>
+    </header>
+    <main class="workspace">
+      <section class="list-pane" aria-label="Downloads and history">
+        <div class="list-header" aria-hidden="true"><span>File name</span><span>Status</span><span>Size</span><span>Actions</span></div>
+        <div id="jobs" class="job-list"></div>
+        <p id="empty" class="empty">No downloads yet.</p>
+      </section>
+      <aside class="details" aria-label="Download details">
+        <div class="details-heading"><h2>Details</h2><button id="close-details" class="icon-button" type="button" aria-label="Close details" title="Close details" hidden>×</button></div>
+        <p id="details-empty" class="details-empty">Select a download to view its information.</p>
+        <div id="detail-content" hidden>
+          <div id="detail-thumbnail" class="detail-thumbnail"><span aria-hidden="true">▶</span></div>
+          <h3 id="detail-name"></h3>
+          <span id="detail-status" class="status"></span>
+          <progress id="detail-progress" max="100" value="0"></progress>
+          <dl id="detail-fields"></dl>
+          <p id="detail-error" class="error" hidden></p>
+          <div class="detail-actions">
+            <button id="show-folder" type="button" hidden>Show in folder</button>
+            <button id="cancel-job" class="cancel" type="button" hidden>Cancel download</button>
+          </div>
+        </div>
+      </aside>
+    </main>
+    <footer class="statusbar"><span id="engine-status" class="engine-status" role="status">Connecting</span><span id="list-count"></span><span id="message" role="status"></span></footer>
+  </div>
   <dialog id="close-dialog">
     <h2>Close IntClip?</h2>
     <p>Downloads are active. Keep the app open or cancel them before quitting.</p>
     <div class="controls">
       <button id="stay" type="button">Stay open</button>
-      <button id="quit" type="button">Cancel downloads &amp; quit</button>
+      <button id="quit" class="danger" type="button">Cancel downloads &amp; quit</button>
+    </div>
+  </dialog>
+  <dialog id="delete-dialog" aria-labelledby="delete-title">
+    <h2 id="delete-title">Delete download?</h2>
+    <p id="delete-name"></p>
+    <p>Remove this entry from download history.</p>
+    <label id="delete-file-option"><input id="delete-file" type="checkbox"> Also delete the video file from disk</label>
+    <p id="delete-error" class="error" role="alert" hidden></p>
+    <div class="controls">
+      <button id="delete-dismiss" type="button">Cancel</button>
+      <button id="delete-confirm" class="danger" type="button">Delete</button>
     </div>
   </dialog>
 </body>

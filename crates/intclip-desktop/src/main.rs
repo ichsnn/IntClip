@@ -24,6 +24,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             engine_start,
             engine_request,
+            job_thumbnail,
+            play_job,
+            delete_job,
             show_in_folder,
             quit_app
         ])
@@ -41,6 +44,99 @@ fn main() {
             stop_engine(&app.state::<DesktopState>());
         }
     });
+}
+
+#[tauri::command]
+async fn play_job(state: State<'_, DesktopState>, id: String) -> Result<(), String> {
+    if !valid_id(&id) {
+        return Err("Invalid job ID.".into());
+    }
+    let base_url = engine_url(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let job = request("GET", &format!("{base_url}/jobs/{id}"), None)?;
+        if job["status"] != "completed" || job["fileAvailable"] != true {
+            return Err("Completed file is not available.".into());
+        }
+        let path = job["output"]["path"]
+            .as_str()
+            .ok_or("Output path is unavailable.")?;
+        Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not open video: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn delete_job(
+    state: State<'_, DesktopState>,
+    id: String,
+    delete_file: bool,
+) -> Result<(), String> {
+    if !valid_id(&id) {
+        return Err("Invalid job ID.".into());
+    }
+    let base_url = engine_url(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let query = if delete_file { "?deleteFile=1" } else { "" };
+        request("DELETE", &format!("{base_url}/jobs/{id}{query}"), None).map(|_| ())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn job_thumbnail(state: State<'_, DesktopState>, id: String) -> Result<Vec<u8>, String> {
+    if !valid_id(&id) {
+        return Err("Invalid job ID.".into());
+    }
+    let base_url = engine_url(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let job = request("GET", &format!("{base_url}/jobs/{id}"), None)?;
+        if job["status"] != "completed" || job["fileAvailable"] != true {
+            return Err("Completed file is not available.".into());
+        }
+        let path = job["output"]["path"]
+            .as_str()
+            .ok_or("Output path is unavailable.")?;
+        let ffmpeg = std::env::var_os("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".into());
+        let mut command = Command::new(ffmpeg);
+        command
+            .args([
+                "-v",
+                "error",
+                "-ss",
+                "1",
+                "-i",
+                path,
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=160:-2",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        let output = command.output().map_err(|e| e.to_string())?;
+        if !output.status.success() || output.stdout.is_empty() {
+            return Err("Thumbnail unavailable.".into());
+        }
+        Ok(output.stdout)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -206,6 +302,7 @@ fn request(method: &str, url: &str, body: Option<Value>) -> Result<Value, String
     let builder = match method {
         "GET" => client.get(url),
         "POST" => client.post(url),
+        "DELETE" => client.delete(url),
         _ => return Err("Unsupported engine request.".into()),
     };
     let builder = if let Some(body) = body {
