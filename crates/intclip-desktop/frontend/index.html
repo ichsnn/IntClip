@@ -11,14 +11,21 @@
   <div id="app" class="app">
     <div class="main-shell">
       <header id="toolbar" class="toolbar">
-        <label class="search">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-            <circle cx="10.5" cy="10.5" r="6.5"/>
-            <path d="m16 16 5 5"/>
+        <button id="add-open" class="primary add-button" type="button" title="Add download from URL" aria-label="Add download">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true">
+            <path d="M12 5v14M5 12h14"/>
           </svg>
-          <input id="search" type="search" placeholder="Search file names…" aria-label="Search file names">
-        </label>
-        <div class="toolbar-controls">
+          <span class="add-label">Add</span>
+        </button>
+        <span class="toolbar-divider" aria-hidden="true"></span>
+        <div class="toolbar-query">
+          <label class="search">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <circle cx="10.5" cy="10.5" r="6.5"/>
+              <path d="m16 16 5 5"/>
+            </svg>
+            <input id="search" type="search" placeholder="Search file names…" aria-label="Search file names">
+          </label>
           <div class="select-wrap" title="Filter by status">
             <svg class="select-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>
@@ -61,17 +68,13 @@
               <path d="M21 3v5h-5"/>
             </svg>
           </button>
+        </div>
+        <div class="toolbar-actions">
           <button id="settings-open" class="icon-button" type="button" title="Settings" aria-label="Settings">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="3"/>
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
             </svg>
-          </button>
-          <button id="add-open" class="primary add-button" type="button" title="Add download from URL" aria-label="Add download">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true">
-              <path d="M12 5v14M5 12h14"/>
-            </svg>
-            <span class="add-label">Add</span>
           </button>
         </div>
       </header>
@@ -123,11 +126,58 @@
           <button id="settings-reset" class="subtle-btn settings-reset-btn" type="button">Reset defaults</button>
         </header>
 
-        <div class="settings-scroll">
-          <div class="settings-container">
-            <div class="settings-section">
-              <h2 class="settings-section-title">Downloads</h2>
-              <div class="form-grid">
+        <div class="settings-body">
+          <aside class="settings-sidebar" aria-label="Settings categories">
+            <div class="settings-nav-group">
+              <span class="settings-nav-label">Preferences</span>
+              <button class="settings-nav-item active" type="button" data-settings-tab="downloads" aria-current="page">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+                </svg>
+                <span>Downloads</span>
+              </button>
+              <button class="settings-nav-item" type="button" data-settings-tab="network">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                </svg>
+                <span>Network &amp; Privacy</span>
+              </button>
+            </div>
+            <div class="settings-nav-group">
+              <span class="settings-nav-label">System</span>
+              <button class="settings-nav-item" type="button" data-settings-tab="engine">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="4" y="4" width="16" height="16" rx="2"/>
+                  <path d="M9 9h6v6H9zM9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/>
+                </svg>
+                <span>Engine &amp; Tools</span>
+              </button>
+            </div>
+          </aside>
+
+          <div class="settings-content">
+            <div class="settings-panel" data-settings-panel="downloads">
+              <div class="settings-panel-header">
+                <h2>Downloads</h2>
+                <p>Choose where downloaded videos are saved and how new jobs behave.</p>
+              </div>
+
+              <div class="settings-section">
+                <h3 class="settings-section-title">Storage location</h3>
+                <div class="form-field">
+                  <label for="setting-download-dir">Default download folder</label>
+                  <div class="folder-picker-row">
+                    <input id="setting-download-dir" class="text-input" type="text" placeholder="Loading folder…" spellcheck="false" autocomplete="off">
+                    <button id="setting-browse-dir" type="button">Browse…</button>
+                    <button id="setting-open-dir" class="subtle-btn" type="button" title="Open download folder">Open</button>
+                  </div>
+                  <p id="setting-dir-feedback" class="settings-feedback" role="status" hidden></p>
+                  <p class="settings-note">Applies to new downloads from both the desktop app and browser extension.</p>
+                </div>
+              </div>
+
+              <div class="settings-section">
+                <h3 class="settings-section-title">Defaults &amp; Behavior</h3>
                 <div class="form-field">
                   <label for="setting-workers">Default workers</label>
                   <div class="select-wrap full-width">
@@ -145,6 +195,26 @@
                     </svg>
                   </div>
                 </div>
+
+                <label class="checkbox-label">
+                  <input id="setting-remember-filters" type="checkbox">
+                  <span>Remember last status filter and sort order</span>
+                </label>
+                <label class="checkbox-label">
+                  <input id="setting-auto-select" type="checkbox">
+                  <span>Open Details panel when starting a new download</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="settings-panel" data-settings-panel="network" hidden>
+              <div class="settings-panel-header">
+                <h2>Network &amp; Privacy</h2>
+                <p>Control default routing and verify your engine's egress IP address.</p>
+              </div>
+
+              <div class="settings-section">
+                <h3 class="settings-section-title">Routing</h3>
                 <div class="form-field">
                   <label for="setting-route">Default network</label>
                   <div class="select-wrap full-width">
@@ -157,58 +227,68 @@
                     </svg>
                   </div>
                 </div>
+
+                <div class="ip-check-row">
+                  <div class="ip-check-meta">
+                    <span class="ip-check-label">Engine egress IP</span>
+                    <strong id="setting-ip" class="ip-check-value">Not checked</strong>
+                  </div>
+                  <button id="setting-check-ip" type="button">Check IP</button>
+                </div>
               </div>
 
-              <label class="checkbox-label">
-                <input id="setting-remember-filters" type="checkbox">
-                <span>Remember last status filter and sort order</span>
-              </label>
-              <label class="checkbox-label">
-                <input id="setting-auto-select" type="checkbox">
-                <span>Open Details panel when starting a new download</span>
-              </label>
+              <div class="settings-section">
+                <h3 class="settings-section-title">Proxy Configuration</h3>
+                <dl class="settings-info">
+                  <div class="settings-info-row">
+                    <dt>Proxy (HLS_PROXY_URL)</dt>
+                    <dd><span id="setting-proxy-status" class="diag-pill">Unknown</span></dd>
+                  </div>
+                </dl>
+                <p class="settings-note">Proxy credentials stay in the engine environment. Proxy mode fails closed when <code>HLS_PROXY_URL</code> is not configured.</p>
+              </div>
             </div>
 
-            <div class="settings-section">
-              <h2 class="settings-section-title">Network &amp; Engine</h2>
-              <div class="ip-check-row">
-                <div class="ip-check-meta">
-                  <span class="ip-check-label">Engine egress IP</span>
-                  <strong id="setting-ip" class="ip-check-value">Not checked</strong>
-                </div>
-                <button id="setting-check-ip" type="button">Check IP</button>
+            <div class="settings-panel" data-settings-panel="engine" hidden>
+              <div class="settings-panel-header">
+                <h2>Engine &amp; Tools</h2>
+                <p>Inspect the local Rust engine and manage optional video extractors.</p>
               </div>
 
-              <dl class="settings-info">
-                <div class="settings-info-row">
-                  <dt>Engine</dt>
-                  <dd id="setting-engine-info">Connecting…</dd>
-                </div>
-                <div class="settings-info-row">
-                  <dt>Proxy (HLS_PROXY_URL)</dt>
-                  <dd><span id="setting-proxy-status" class="diag-pill">Unknown</span></dd>
-                </div>
-                <div class="settings-info-row">
-                  <dt>yt-dlp</dt>
-                  <dd class="ytdlp-control">
-                    <span id="setting-ytdlp-status" class="diag-pill">Unknown</span>
-                    <button id="setting-install-ytdlp" class="compact-btn" type="button">Install</button>
-                  </dd>
-                </div>
-              </dl>
-
-              <p id="setting-ytdlp-note" class="info-banner" hidden>
-                Install <code>yt-dlp</code> into the IntClip app folder to enable YouTube and 1,000+ other video websites.
-              </p>
-              <div id="setting-ytdlp-progress-box" class="ytdlp-progress-box" hidden>
-                <div class="progress-meta">
-                  <span id="setting-ytdlp-stats">Connecting…</span>
-                  <strong id="setting-ytdlp-pct">0%</strong>
-                </div>
-                <progress id="setting-ytdlp-progress" max="100" value="0"></progress>
+              <div class="settings-section">
+                <h3 class="settings-section-title">Local Engine</h3>
+                <dl class="settings-info">
+                  <div class="settings-info-row">
+                    <dt>Engine</dt>
+                    <dd id="setting-engine-info">Connecting…</dd>
+                  </div>
+                </dl>
               </div>
-              <p id="setting-ytdlp-feedback" class="ytdlp-feedback" role="status" hidden></p>
-              <p class="settings-note">Proxy credentials stay in the engine environment. Proxy mode fails closed when <code>HLS_PROXY_URL</code> is not configured.</p>
+
+              <div class="settings-section">
+                <h3 class="settings-section-title">Web Video Extractor</h3>
+                <dl class="settings-info">
+                  <div class="settings-info-row">
+                    <dt>yt-dlp</dt>
+                    <dd class="ytdlp-control">
+                      <span id="setting-ytdlp-status" class="diag-pill">Unknown</span>
+                      <button id="setting-install-ytdlp" class="compact-btn" type="button">Install</button>
+                    </dd>
+                  </div>
+                </dl>
+
+                <p id="setting-ytdlp-note" class="info-banner" hidden>
+                  Install <code>yt-dlp</code> into the IntClip app folder to enable YouTube and 1,000+ other video websites.
+                </p>
+                <div id="setting-ytdlp-progress-box" class="ytdlp-progress-box" hidden>
+                  <div class="progress-meta">
+                    <span id="setting-ytdlp-stats">Connecting…</span>
+                    <strong id="setting-ytdlp-pct">0%</strong>
+                  </div>
+                  <progress id="setting-ytdlp-progress" max="100" value="0"></progress>
+                </div>
+                <p id="setting-ytdlp-feedback" class="ytdlp-feedback" role="status" hidden></p>
+              </div>
             </div>
           </div>
         </div>

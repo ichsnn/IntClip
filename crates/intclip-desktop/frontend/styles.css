@@ -130,6 +130,14 @@ button.icon-button.spinning .refresh-icon { animation: spin .65s linear infinite
   gap: 10px;
 }
 
+.toolbar-query {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+
 .search {
   display: flex;
   align-items: center;
@@ -138,7 +146,7 @@ button.icon-button.spinning .refresh-icon { animation: spin .65s linear infinite
   height: 32px;
   flex: 1;
   min-width: 140px;
-  max-width: 360px;
+  max-width: 340px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--bg);
@@ -158,7 +166,7 @@ button.icon-button.spinning .refresh-icon { animation: spin .65s linear infinite
 }
 .search input::placeholder { color: var(--faint); }
 
-.toolbar-controls {
+.toolbar-actions {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1025,18 +1033,121 @@ dialog.add-dialog { width: min(460px, 92vw); }
   padding: 6px 11px;
   font-size: 12px;
 }
-.settings-scroll {
+.settings-body {
   flex: 1;
   min-height: 0;
-  overflow: auto;
-  padding: 24px 20px 32px;
+  display: flex;
 }
-.settings-container {
-  width: min(640px, 100%);
-  margin: 0 auto;
+.settings-sidebar {
+  width: 212px;
+  flex: none;
+  padding: 16px 12px;
+  border-right: 1px solid var(--line);
+  background: rgba(17, 23, 35, .55);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  overflow: auto;
+}
+.settings-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.settings-nav-label {
+  padding: 0 10px 4px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.settings-nav-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dim);
+  font-size: 12.5px;
+  font-weight: 550;
+  text-align: left;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.settings-nav-item:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+.settings-nav-item.active {
+  background: rgba(56, 189, 248, .12);
+  border-color: rgba(56, 189, 248, .28);
+  color: var(--accent);
+}
+.settings-nav-item svg {
+  flex: none;
+  opacity: .85;
+}
+.settings-nav-item.active svg {
+  opacity: 1;
+}
+.settings-content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 24px 28px 36px;
+}
+.settings-panel {
+  width: min(620px, 100%);
   display: grid;
   gap: 16px;
 }
+.settings-panel[hidden] {
+  display: none;
+}
+.settings-panel-header {
+  display: grid;
+  gap: 4px;
+  padding-bottom: 4px;
+}
+.settings-panel-header h2 {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -.15px;
+}
+.settings-panel-header p {
+  font-size: 12px;
+  color: var(--dim);
+  line-height: 1.45;
+}
+.folder-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.folder-picker-row .text-input {
+  flex: 1;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+}
+.folder-picker-row button {
+  flex: none;
+  padding: 7px 12px;
+  font-size: 12px;
+}
+.settings-feedback {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+.settings-feedback.ok { color: var(--ok); }
+.settings-feedback.error { color: var(--err); }
 .settings-section {
   display: grid;
   gap: 12px;
@@ -1180,8 +1291,10 @@ dialog.add-dialog { width: min(460px, 92vw); }
 }
 
 @media (max-width: 760px) {
-  .toolbar { gap: 6px; padding: 0 12px; }
-  .toolbar-controls { gap: 6px; }
+  .toolbar { gap: 8px; padding: 0 12px; }
+  .toolbar-query { gap: 6px; }
+  .toolbar-actions { gap: 6px; }
+  .toolbar-actions .toolbar-divider { display: none; }
   .select-wrap select { max-width: 132px; padding-left: 24px; padding-right: 22px; font-size: 11.5px; }
   .select-wrap .select-icon { left: 7px; }
   .select-wrap .select-chevron { right: 6px; }
@@ -1197,6 +1310,20 @@ dialog.add-dialog { width: min(460px, 92vw); }
   .list-header .col-size,
   .size { display: none; }
   .thumbnail { width: 52px; height: 30px; }
+  .settings-body { flex-direction: column; }
+  .settings-sidebar {
+    width: 100%;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 10px 12px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .settings-nav-group { flex-direction: row; gap: 6px; }
+  .settings-nav-label { display: none; }
+  .settings-nav-item { width: auto; padding: 6px 10px; }
+  .settings-content { padding: 16px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

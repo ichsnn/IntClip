@@ -22,6 +22,8 @@ let polling = false;
 let closing = false;
 let selectedId = null;
 let settingsOpen = false;
+let activeSettingsTab = "downloads";
+let downloadDir = "";
 let deleteIds = [];
 let lastCheckedId = null;
 let addFetchSeq = 0;
@@ -675,11 +677,48 @@ function setDiagPill(el, text, variant) {
   if (variant) el.classList.add(variant);
 }
 
+function setSettingsTab(tab) {
+  activeSettingsTab = tab || "downloads";
+  document.querySelectorAll(".settings-nav-item").forEach(btn => {
+    const active = btn.dataset.settingsTab === activeSettingsTab;
+    btn.classList.toggle("active", active);
+    if (active) {
+      btn.setAttribute("aria-current", "page");
+    } else {
+      btn.removeAttribute("aria-current");
+    }
+  });
+  document.querySelectorAll(".settings-panel").forEach(panel => {
+    panel.hidden = panel.dataset.settingsPanel !== activeSettingsTab;
+  });
+}
+
+function setDirFeedback(text, variant) {
+  const el = byId("setting-dir-feedback");
+  if (!text) {
+    el.hidden = true;
+    el.textContent = "";
+    el.classList.remove("ok", "error");
+    return;
+  }
+  el.textContent = text;
+  el.classList.remove("ok", "error");
+  if (variant) el.classList.add(variant);
+  el.hidden = false;
+}
+
 function syncSettingsUI() {
   byId("setting-workers").value = String(settings.workerCount);
   byId("setting-route").value = settings.defaultRoute;
   byId("setting-remember-filters").checked = settings.rememberFilters;
   byId("setting-auto-select").checked = settings.autoSelectNew;
+  const dirInput = byId("setting-download-dir");
+  if (document.activeElement !== dirInput) {
+    dirInput.value = downloadDir || engineHealth?.outputDir || "";
+  }
+  byId("setting-browse-dir").disabled = !online;
+  byId("setting-open-dir").disabled = !online && !downloadDir;
+  dirInput.disabled = !online;
 
   if (online && engineHealth) {
     const name = engineHealth.engine || "IntClip Rust Engine";
@@ -802,17 +841,69 @@ async function openSettingsView() {
   byId("downloads-view").hidden = true;
   byId("bulk-bar").hidden = true;
   byId("settings-view").hidden = false;
+  setSettingsTab(activeSettingsTab);
+  setDirFeedback("");
   renderSelection();
   if (online) {
     try {
-      const health = await call("GET", "/health");
+      const [health, engineSettings] = await Promise.all([
+        call("GET", "/health"),
+        call("GET", "/settings").catch(() => null)
+      ]);
       engineHealth = health;
       proxyConfigured = health?.proxyConfigured === true;
       ytdlpAvailable = health?.ytdlpAvailable === true;
+      downloadDir = engineSettings?.outputDir || health?.outputDir || downloadDir;
     } catch { /* keep previous state */ }
   }
   syncSettingsUI();
   if (!installingYtdlp) byId("setting-ytdlp-feedback").hidden = true;
+}
+
+async function applyDownloadDir(nextDir) {
+  if (!online) return;
+  const trimmed = (nextDir || "").trim();
+  if (!trimmed) {
+    byId("setting-download-dir").value = downloadDir;
+    return;
+  }
+  if (trimmed === downloadDir) {
+    setDirFeedback("");
+    return;
+  }
+  try {
+    const res = await call("POST", "/settings", { outputDir: trimmed });
+    downloadDir = res?.outputDir || trimmed;
+    byId("setting-download-dir").value = downloadDir;
+    setDirFeedback("Default download folder updated.", "ok");
+  } catch (error) {
+    byId("setting-download-dir").value = downloadDir;
+    setDirFeedback(String(error), "error");
+  }
+}
+
+async function browseDownloadFolder() {
+  if (!online) return;
+  try {
+    const chosen = await invoke("pick_download_folder", {
+      initialDir: downloadDir || byId("setting-download-dir").value || null
+    });
+    if (chosen) {
+      await applyDownloadDir(chosen);
+    }
+  } catch (error) {
+    setDirFeedback(String(error), "error");
+  }
+}
+
+async function openDownloadFolder() {
+  try {
+    await invoke("open_download_folder", {
+      path: downloadDir || byId("setting-download-dir").value || null
+    });
+  } catch (error) {
+    setDirFeedback(String(error), "error");
+  }
 }
 
 function closeSettingsView() {
@@ -1028,6 +1119,20 @@ async function submitAddDownload() {
 byId("refresh").addEventListener("click", () => refreshJobs(true));
 byId("settings-open").addEventListener("click", openSettingsView);
 byId("settings-back").addEventListener("click", closeSettingsView);
+document.querySelectorAll(".settings-nav-item").forEach(btn => {
+  btn.addEventListener("click", () => setSettingsTab(btn.dataset.settingsTab));
+});
+byId("setting-browse-dir").addEventListener("click", browseDownloadFolder);
+byId("setting-open-dir").addEventListener("click", openDownloadFolder);
+byId("setting-download-dir").addEventListener("keydown", event => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    event.target.blur();
+  }
+});
+byId("setting-download-dir").addEventListener("change", event => {
+  applyDownloadDir(event.target.value);
+});
 byId("setting-workers").addEventListener("change", event => {
   settings.workerCount = Number(event.target.value) || DEFAULT_SETTINGS.workerCount;
   saveSettings();
@@ -1048,11 +1153,20 @@ byId("setting-auto-select").addEventListener("change", event => {
 });
 byId("setting-check-ip").addEventListener("click", checkEngineIp);
 byId("setting-install-ytdlp").addEventListener("click", installYtdlp);
-byId("settings-reset").addEventListener("click", () => {
+byId("settings-reset").addEventListener("click", async () => {
   settings = { ...DEFAULT_SETTINGS };
   saveSettings();
   saveFilters();
   byId("setting-ip").textContent = "Not checked";
+  setDirFeedback("");
+  if (online) {
+    try {
+      const res = await call("POST", "/settings", { outputDir: null });
+      downloadDir = res?.outputDir || downloadDir;
+    } catch (error) {
+      setDirFeedback(String(error), "error");
+    }
+  }
   syncSettingsUI();
 });
 byId("add-open").addEventListener("click", openAddDialog);
