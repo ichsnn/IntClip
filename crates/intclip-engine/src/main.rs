@@ -1,9 +1,11 @@
 mod web;
 
 use intclip_core::{
-    CoreError, DEFAULT_MAX_CONCURRENT_JOBS, DEFAULT_SPEED_LIMIT_KBPS, FifoQueue,
-    MAX_MAX_CONCURRENT_JOBS, MAX_SPEED_LIMIT_KBPS, MIN_MAX_CONCURRENT_JOBS, NetworkRoute,
-    OperationContext, RoutingConfig, SourceAdapter,
+    CoreError, DEFAULT_FILENAME_TEMPLATE, DEFAULT_MAX_CONCURRENT_JOBS, DEFAULT_SPEED_LIMIT_KBPS,
+    FifoQueue, MAX_MAX_CONCURRENT_JOBS, MAX_SPEED_LIMIT_KBPS, MIN_MAX_CONCURRENT_JOBS,
+    NetworkRoute, OperationContext, OutputFormat, RoutingConfig, SourceAdapter,
+    is_valid_filename_template, render_filename_template, sanitize_filename_stem,
+    unique_output_path,
 };
 use intclip_hls::{DownloadRequest, HlsAdapter};
 use reqwest::blocking::Client;
@@ -11,7 +13,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -30,6 +32,10 @@ fn default_max_concurrent_jobs() -> usize {
     DEFAULT_MAX_CONCURRENT_JOBS
 }
 
+fn default_filename_template() -> String {
+    DEFAULT_FILENAME_TEMPLATE.to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredEngineConfig {
@@ -39,6 +45,8 @@ struct StoredEngineConfig {
     max_concurrent_jobs: usize,
     #[serde(default)]
     speed_limit_kbps: u64,
+    #[serde(default = "default_filename_template")]
+    filename_template: String,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +55,7 @@ struct EngineSettings {
     custom_output_dir: Option<PathBuf>,
     max_concurrent_jobs: usize,
     speed_limit_kbps: u64,
+    filename_template: String,
 }
 
 #[derive(Debug, Clone)]
@@ -56,7 +65,7 @@ struct DownloadParams {
     quality_id: Option<String>,
     concurrency: usize,
     use_proxy: bool,
-    output_name: String,
+    file_name: String,
     output_dir: Option<PathBuf>,
     browser_headers: SessionHeaders,
 }
@@ -126,6 +135,7 @@ struct App {
     next_run_id: AtomicU64,
     job_run_ids: Mutex<HashMap<String, u64>>,
     session_headers: Mutex<HashMap<String, SessionHeaders>>,
+    reserved_outputs: Mutex<HashSet<String>>,
     thumbnails: Mutex<HashMap<String, Vec<u8>>>,
     data_dir: PathBuf,
     job_dir: PathBuf,
@@ -344,7 +354,8 @@ impl App {
             "outputDir": s.output_dir.to_string_lossy(),
             "defaultOutputDir": self.default_output_dir.to_string_lossy(),
             "maxConcurrentJobs": s.max_concurrent_jobs,
-            "speedLimitKBps": s.speed_limit_kbps
+            "speedLimitKBps": s.speed_limit_kbps,
+            "filenameTemplate": s.filename_template
         })
     }
 
@@ -487,6 +498,7 @@ fn load_app(
         next_run_id: AtomicU64::new(1),
         job_run_ids: Mutex::new(HashMap::new()),
         session_headers: Mutex::new(HashMap::new()),
+        reserved_outputs: Mutex::new(HashSet::new()),
         thumbnails: Mutex::new(HashMap::new()),
         data_dir,
         job_dir,
@@ -525,6 +537,11 @@ fn load_engine_config(data_dir: &Path, default_output_dir: &Path) -> EngineSetti
                     .max_concurrent_jobs
                     .clamp(MIN_MAX_CONCURRENT_JOBS, MAX_MAX_CONCURRENT_JOBS),
                 speed_limit_kbps: cfg.speed_limit_kbps.min(MAX_SPEED_LIMIT_KBPS),
+                filename_template: if is_valid_filename_template(&cfg.filename_template) {
+                    cfg.filename_template.trim().to_owned()
+                } else {
+                    DEFAULT_FILENAME_TEMPLATE.to_owned()
+                },
             }
         }
         None => EngineSettings {
@@ -532,6 +549,7 @@ fn load_engine_config(data_dir: &Path, default_output_dir: &Path) -> EngineSetti
             custom_output_dir: None,
             max_concurrent_jobs: DEFAULT_MAX_CONCURRENT_JOBS,
             speed_limit_kbps: DEFAULT_SPEED_LIMIT_KBPS,
+            filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
         },
     }
 }
@@ -547,6 +565,11 @@ fn save_engine_config(data_dir: &Path, settings: &EngineSettings) -> std::io::Re
             .max_concurrent_jobs
             .clamp(MIN_MAX_CONCURRENT_JOBS, MAX_MAX_CONCURRENT_JOBS),
         speed_limit_kbps: settings.speed_limit_kbps.min(MAX_SPEED_LIMIT_KBPS),
+        filename_template: if is_valid_filename_template(&settings.filename_template) {
+            settings.filename_template.trim().to_owned()
+        } else {
+            DEFAULT_FILENAME_TEMPLATE.to_owned()
+        },
     };
     let payload = serde_json::to_string(&stored)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
@@ -975,7 +998,7 @@ fn network_error(e: &reqwest::Error) -> String {
 }
 fn inspect_hls_text(text: &str, use_proxy: bool) -> Result<(Vec<Value>, String), String> {
     let ctx = context(use_proxy, 8)?;
-    let qualities = match HlsAdapter.inspect(text, &ctx).map_err(|e| e.message())? {
+    let mut qualities = match HlsAdapter.inspect(text, &ctx).map_err(|e| e.message())? {
         intclip_hls::Inspection::Master { qualities, .. } => qualities
             .into_iter()
             .map(|q| {
@@ -1001,6 +1024,22 @@ fn inspect_hls_text(text: &str, use_proxy: bool) -> Result<(Vec<Value>, String),
         .and_then(|x| x["id"].as_str())
         .unwrap_or("source")
         .to_owned();
+    qualities.push(json!({
+        "id": "audio-m4a",
+        "label": "Audio only (M4A)",
+        "bandwidth": 0,
+        "width": 0,
+        "height": 0,
+        "format": "m4a"
+    }));
+    qualities.push(json!({
+        "id": "audio-mp3",
+        "label": "Audio only (MP3)",
+        "bandwidth": 0,
+        "width": 0,
+        "height": 0,
+        "format": "mp3"
+    }));
     Ok((qualities, selected))
 }
 
@@ -1209,7 +1248,90 @@ fn finish_run(app: &Arc<App>, job_id: &str, run_id: u64) {
             cancels.remove(job_id);
         }
     }
+    release_job_reservation(app, job_id);
     dispatch_queued(app);
+}
+
+fn utc_date_iso() -> String {
+    let days = (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn compact_quality_token(quality_id: Option<&str>, quality_label: Option<&str>) -> Option<String> {
+    if let Some(id) = quality_id {
+        if id == "audio-m4a" {
+            return Some("M4A".into());
+        }
+        if id == "audio-mp3" {
+            return Some("MP3".into());
+        }
+        if let Some(h) = id.strip_prefix("web-h") {
+            if !h.is_empty() && h.chars().all(|c| c.is_ascii_digit()) {
+                return Some(format!("{h}p"));
+            }
+        }
+    }
+    quality_label
+        .and_then(|raw| raw.split(" · ").next())
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("best available")
+                && !s.eq_ignore_ascii_case("auto")
+                && !s.eq_ignore_ascii_case("source playlist quality")
+        })
+        .map(str::to_owned)
+}
+
+fn reservation_key(dir: &Path, file_name: &str) -> String {
+    format!(
+        "{}|{}",
+        dir.to_string_lossy().to_ascii_lowercase(),
+        file_name.to_ascii_lowercase()
+    )
+}
+
+fn reserve_unique_file_name(app: &App, dir: &Path, stem: &str, ext: &str) -> (String, String) {
+    let mut reserved = app.reserved_outputs.lock().unwrap();
+    let dir_prefix = format!("{}|", dir.to_string_lossy().to_ascii_lowercase());
+    let local_reserved: HashSet<String> = reserved
+        .iter()
+        .filter_map(|key| key.strip_prefix(&dir_prefix).map(str::to_owned))
+        .collect();
+    let unique_path = unique_output_path(dir, stem, ext, &local_reserved);
+    let file_name = unique_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("{stem}.{ext}"));
+    let key = reservation_key(dir, &file_name);
+    reserved.insert(key.clone());
+    (file_name, key)
+}
+
+fn release_job_reservation(app: &App, job_id: &str) {
+    let key = app
+        .jobs
+        .lock()
+        .unwrap()
+        .get(job_id)
+        .and_then(|j| j["reservationKey"].as_str().map(str::to_owned));
+    if let Some(key) = key {
+        app.reserved_outputs.lock().unwrap().remove(&key);
+    }
 }
 
 fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io::Result<()> {
@@ -1224,7 +1346,7 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         return response(stream, 400, json!({"error":e}));
     }
     let id = format!("{}-{}", now_nanos(), std::process::id());
-    let output_name = safe_name(p["outputName"].as_str().unwrap_or("hls-video"));
+    let raw_output_name = sanitize_filename_stem(p["outputName"].as_str().unwrap_or("hls-video"));
     let now_ts = now();
     let use_proxy = p["useProxy"].as_bool().unwrap_or(false);
     let concurrency = (p["concurrency"].as_u64().unwrap_or(8) as usize).clamp(1, 32);
@@ -1233,11 +1355,29 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let quality_label = p["qualityLabel"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let output_format = OutputFormat::from_quality_id(quality_id.as_deref());
     let output_dir = p["outputDir"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let effective_dir = output_dir.clone().unwrap_or_else(|| app.output_dir());
+    let template = app.settings.read().unwrap().filename_template.clone();
+    let quality_token = compact_quality_token(quality_id.as_deref(), quality_label.as_deref());
+    let date_token = utc_date_iso();
+    let templated_stem = render_filename_template(
+        &template,
+        &raw_output_name,
+        quality_token.as_deref(),
+        Some(&date_token),
+    );
+    let (file_name, res_key) =
+        reserve_unique_file_name(app, &effective_dir, &templated_stem, output_format.extension());
     let source_type = if p["sourceType"].as_str() == Some("web")
         || quality_id.as_deref().is_some_and(|q| q.starts_with("web-"))
     {
@@ -1250,6 +1390,7 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         "id": id,
         "schemaVersion": 1,
         "sourceType": source_type,
+        "outputFormat": output_format.extension(),
         "status": "queued",
         "phase": "queued",
         "progress": 0,
@@ -1260,9 +1401,10 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         "error": null,
         "route": if use_proxy { "proxy" } else { "direct" },
         "egressIp": null,
-        "fileName": format!("{output_name}.mp4"),
-        "outputName": output_name,
+        "fileName": file_name,
+        "outputName": raw_output_name,
         "outputDir": output_dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
+        "reservationKey": res_key,
         "createdAt": now_ts,
         "updatedAt": now_ts,
         "startedAt": null,
@@ -1272,6 +1414,7 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         "fileUrl": null,
         "sourceUrl": url,
         "selectedQualityId": quality_id,
+        "selectedQualityLabel": quality_label,
         "concurrency": concurrency,
         "useProxy": use_proxy,
         "elapsedMs": 0,
@@ -1288,7 +1431,7 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
     }
     app.notify_jobs();
     let route = if use_proxy { "proxy" } else { "direct" };
-    println!("[job {id}] queued (route={route})");
+    println!("[job {id}] queued (route={route}, format={})", output_format.extension());
     let run_id = app.alloc_run_id();
     let task = PendingTask {
         job_id: id.clone(),
@@ -1299,7 +1442,7 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
             quality_id,
             concurrency,
             use_proxy,
-            output_name,
+            file_name,
             output_dir,
             browser_headers: parsed_headers,
         },
@@ -1334,6 +1477,12 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let quality_label = job["selectedQualityLabel"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let output_format = OutputFormat::from_quality_id(quality_id.as_deref());
     let source_type = match job["sourceType"].as_str() {
         Some("web") => "web".to_owned(),
         Some("hls") => "hls".to_owned(),
@@ -1342,16 +1491,26 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
     };
     let concurrency = (job["concurrency"].as_u64().unwrap_or(8) as usize).clamp(1, 32);
     let use_proxy = job["useProxy"].as_bool().unwrap_or(false);
-    let fallback_name = job["fileName"]
-        .as_str()
-        .map(|s| s.strip_suffix(".mp4").unwrap_or(s))
-        .unwrap_or("hls-video");
-    let output_name = safe_name(job["outputName"].as_str().unwrap_or(fallback_name));
+    let fallback_name = job["fileName"].as_str().unwrap_or("hls-video");
+    let output_name = sanitize_filename_stem(job["outputName"].as_str().unwrap_or(fallback_name));
     let output_dir = job["outputDir"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let effective_dir = output_dir.clone().unwrap_or_else(|| app.output_dir());
+    let template = app.settings.read().unwrap().filename_template.clone();
+    let quality_token = compact_quality_token(quality_id.as_deref(), quality_label.as_deref());
+    let date_token = utc_date_iso();
+    let templated_stem = render_filename_template(
+        &template,
+        &output_name,
+        quality_token.as_deref(),
+        Some(&date_token),
+    );
+    drop(jobs);
+    let (file_name, res_key) =
+        reserve_unique_file_name(app, &effective_dir, &templated_stem, output_format.extension());
     let headers = app
         .session_headers
         .lock()
@@ -1360,6 +1519,11 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
         .cloned()
         .unwrap_or_default();
 
+    let mut jobs = app.jobs.lock().unwrap();
+    let Some(job) = jobs.get_mut(id) else {
+        app.reserved_outputs.lock().unwrap().remove(&res_key);
+        return Err((404, "Job tidak ditemukan.".into()));
+    };
     let now_ts = now();
     job["status"] = json!("queued");
     job["phase"] = json!("queued");
@@ -1379,9 +1543,12 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
     job["updatedAt"] = json!(now_ts);
     job["route"] = json!(if use_proxy { "proxy" } else { "direct" });
     job["sourceType"] = json!(source_type);
+    job["outputFormat"] = json!(output_format.extension());
     job["concurrency"] = json!(concurrency);
     job["useProxy"] = json!(use_proxy);
     job["outputName"] = json!(output_name);
+    job["fileName"] = json!(file_name);
+    job["reservationKey"] = json!(res_key);
 
     persist(&app.job_dir, job)
         .map_err(|_| (500, "Failed saving retry job state.".into()))?;
@@ -1396,7 +1563,7 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
             quality_id,
             concurrency,
             use_proxy,
-            output_name,
+            file_name,
             output_dir,
             browser_headers: headers,
         },
@@ -1482,10 +1649,7 @@ fn run_download(task: PendingTask, app: Arc<App>) {
             .clone()
             .unwrap_or_else(|| app.output_dir());
         let _ = fs::create_dir_all(&target_output_dir);
-        let out = target_output_dir.join(format!(
-            "{id}-{}.mp4",
-            safe_name(&params.output_name)
-        ));
+        let out = target_output_dir.join(&params.file_name);
         if params.source_type == "web" {
             let proxy_url = std::env::var("HLS_PROXY_URL").ok();
             let last_persist = Arc::new(Mutex::new(std::time::Instant::now()));
@@ -1732,6 +1896,7 @@ fn cancel_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     let payload = public_job(j, &a.output_dir());
     drop(jobs);
     a.notify_jobs();
+    release_job_reservation(a, id);
     println!("[job {id}] cancellation requested");
     response(s, 200, payload)
 }
@@ -1828,6 +1993,23 @@ fn apply_settings_update(a: &Arc<App>, p: &Value) -> Result<Value, (u16, String)
             }
         };
         next.speed_limit_kbps = parsed;
+    }
+
+    if let Some(raw_tpl) = obj.get("filenameTemplate") {
+        let parsed = match raw_tpl {
+            Value::Null => DEFAULT_FILENAME_TEMPLATE.to_owned(),
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if !is_valid_filename_template(trimmed) {
+                    return Err((400, "Unsupported filenameTemplate value.".into()));
+                }
+                trimmed.to_owned()
+            }
+            _ => {
+                return Err((400, "filenameTemplate must be a template string or null.".into()));
+            }
+        };
+        next.filename_template = parsed;
     }
 
     save_engine_config(&a.data_dir, &next)
@@ -2002,6 +2184,9 @@ fn serve_job_thumbnail(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<
         Ok(path) => path,
         Err((status, msg)) => return response(s, status, json!({"error": msg})),
     };
+    if OutputFormat::from_file_name(&path.to_string_lossy()).is_audio_only() {
+        return response(s, 404, json!({"error": "Thumbnail unavailable for audio-only file."}));
+    }
     let bytes = if let Some(cached) = a.thumbnails.lock().unwrap().get(id).cloned() {
         cached
     } else {
@@ -2046,10 +2231,11 @@ fn serve_file(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
         return response(s, 404, json!({"error":"File tidak ditemukan."}));
     };
     let name = filename.replace(['"', '\\'], "_");
+    let content_type = OutputFormat::from_file_name(filename).content_type();
     let cors = current_cors_headers(false);
     write!(
         s,
-        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\n{cors}Connection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\n{cors}Connection: close\r\n\r\n",
         meta.len(),
         name
     )?;
@@ -2080,6 +2266,7 @@ fn public_job(job: &Value, output_dir: &Path) -> Value {
     if let Some(o) = v.as_object_mut() {
         o.remove("sourceUrl");
         o.remove("browserHeadersByOrigin");
+        o.remove("reservationKey");
     }
     let available = job["status"] == "completed"
         && job_output_path(job, output_dir).is_some_and(|p| p.is_file());
@@ -2445,6 +2632,7 @@ mod tests {
             custom_output_dir: None,
             max_concurrent_jobs,
             speed_limit_kbps: 0,
+            filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
         };
         Arc::new(load_app(data_dir, job_dir, default_output_dir, settings, &root.join("legacy")).unwrap())
     }
@@ -2538,7 +2726,7 @@ mod tests {
                     quality_id: None,
                     concurrency: 4,
                     use_proxy: false,
-                    output_name: job_id.to_owned(),
+                    file_name: format!("{job_id}.mp4"),
                     output_dir: None,
                     browser_headers: HashMap::new(),
                 },
@@ -2670,6 +2858,54 @@ mod tests {
         // Retrying a completed job must also be rejected with 409.
         restarted.jobs.lock().unwrap().get_mut(job_id).unwrap()["status"] = json!("completed");
         assert_eq!(prepare_retry_task(&restarted, job_id).err().unwrap().0, 409);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_persist_and_validate_filename_template() {
+        let root = temp_engine_dir("tpl-settings");
+        let app = test_app(&root, 2);
+
+        let snap = apply_settings_update(&app, &json!({ "filenameTemplate": "{title} [{quality}]" }))
+            .unwrap();
+        assert_eq!(snap["filenameTemplate"], "{title} [{quality}]");
+
+        assert_eq!(
+            apply_settings_update(&app, &json!({ "filenameTemplate": "../bad/{title}" }))
+                .unwrap_err()
+                .0,
+            400
+        );
+
+        let reloaded = load_engine_config(&app.data_dir, &app.default_output_dir);
+        assert_eq!(reloaded.filename_template, "{title} [{quality}]");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reserve_unique_file_name_prevents_concurrent_batch_collisions() {
+        let root = temp_engine_dir("reserve-uniq");
+        let app = test_app(&root, 2);
+
+        let (f1, k1) = reserve_unique_file_name(&app, &app.default_output_dir, "clip", "mp4");
+        let (f2, k2) = reserve_unique_file_name(&app, &app.default_output_dir, "clip", "mp4");
+        let (f3, _) = reserve_unique_file_name(&app, &app.default_output_dir, "clip", "mp4");
+        assert_eq!(f1, "clip.mp4");
+        assert_eq!(f2, "clip (1).mp4");
+        assert_eq!(f3, "clip (2).mp4");
+
+        // Releasing reservation frees clip (1).mp4 again.
+        app.reserved_outputs.lock().unwrap().remove(&k2);
+        let (f4, _) = reserve_unique_file_name(&app, &app.default_output_dir, "clip", "mp4");
+        assert_eq!(f4, "clip (1).mp4");
+
+        // Persisting f1 to disk prevents reuse even after reservation release.
+        std::fs::write(app.default_output_dir.join(&f1), b"data").unwrap();
+        app.reserved_outputs.lock().unwrap().remove(&k1);
+        let (f5, _) = reserve_unique_file_name(&app, &app.default_output_dir, "clip", "mp4");
+        assert_eq!(f5, "clip (3).mp4");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -1,3 +1,4 @@
+use intclip_core::OutputFormat;
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -249,12 +250,19 @@ pub fn inspect_ytdlp(
 
 pub fn quality_label_for(quality_id: Option<&str>) -> String {
     match quality_id {
+        Some("audio-m4a") => "Audio only (M4A)".to_owned(),
+        Some("audio-mp3") => "Audio only (MP3)".to_owned(),
         Some(id) if id.starts_with("web-h") => format!("{}p", &id[5..]),
         _ => "Best available".to_owned(),
     }
 }
 
 pub fn format_selector_for(quality_id: Option<&str>) -> String {
+    match quality_id {
+        Some("audio-m4a") => return "bestaudio[ext=m4a]/bestaudio/best".to_owned(),
+        Some("audio-mp3") => return "bestaudio/best".to_owned(),
+        _ => {}
+    }
     if let Some(id) = quality_id {
         if let Some(raw_h) = id.strip_prefix("web-h") {
             if let Ok(h) = raw_h.parse::<u32>() {
@@ -275,10 +283,20 @@ fn ffmpeg_location_dir(ffmpeg: Option<&Path>) -> Option<&Path> {
         .filter(|dir| !dir.as_os_str().is_empty())
 }
 
+fn ytdlp_output_target(out_path: &Path, output_format: OutputFormat) -> PathBuf {
+    if output_format.is_audio_only() {
+        out_path.with_extension("%(ext)s")
+    } else {
+        out_path.to_path_buf()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_ytdlp_download_args(
     url: &str,
     out_path: &Path,
     selector: &str,
+    output_format: OutputFormat,
     concurrency: usize,
     ffmpeg_path: Option<&Path>,
     speed_limit_kbps: u64,
@@ -294,13 +312,31 @@ fn build_ytdlp_download_args(
         "--no-mtime",
         "--no-warnings",
         "--no-color",
-        "--merge-output-format",
-        "mp4",
-        "--concurrent-fragments",
     ]
     .into_iter()
     .map(std::ffi::OsString::from)
     .collect();
+    match output_format {
+        OutputFormat::Mp4 => {
+            args.push("--merge-output-format".into());
+            args.push("mp4".into());
+        }
+        OutputFormat::M4a => {
+            args.push("-x".into());
+            args.push("--audio-format".into());
+            args.push("m4a".into());
+            args.push("--audio-quality".into());
+            args.push("0".into());
+        }
+        OutputFormat::Mp3 => {
+            args.push("-x".into());
+            args.push("--audio-format".into());
+            args.push("mp3".into());
+            args.push("--audio-quality".into());
+            args.push("0".into());
+        }
+    }
+    args.push("--concurrent-fragments".into());
     args.push(fragments.into());
     if speed_limit_kbps > 0 {
         args.push("--limit-rate".into());
@@ -323,7 +359,7 @@ fn build_ytdlp_download_args(
     args.push("-f".into());
     args.push(selector.into());
     args.push("-o".into());
-    args.push(out_path.as_os_str().to_owned());
+    args.push(ytdlp_output_target(out_path, output_format).as_os_str().to_owned());
     args.push("--".into());
     args.push(url.into());
     Ok(args)
@@ -346,11 +382,13 @@ pub fn download_ytdlp(
     })?;
     let selector = format_selector_for(quality_id);
     let label = quality_label_for(quality_id);
+    let output_format = OutputFormat::from_quality_id(quality_id);
     let ffmpeg = find_ffmpeg();
     let args = build_ytdlp_download_args(
         url,
         out_path,
         &selector,
+        output_format,
         concurrency,
         ffmpeg.as_deref(),
         speed_limit_kbps,
@@ -594,6 +632,23 @@ fn build_quality_options(meta: &Value) -> (Vec<Value>, String) {
         }));
     }
 
+    qualities.push(json!({
+        "id": "audio-m4a",
+        "label": "Audio only (M4A)",
+        "bandwidth": 0,
+        "width": 0,
+        "height": 0,
+        "format": "m4a"
+    }));
+    qualities.push(json!({
+        "id": "audio-mp3",
+        "label": "Audio only (MP3)",
+        "bandwidth": 0,
+        "width": 0,
+        "height": 0,
+        "format": "mp3"
+    }));
+
     let selected = "web-best".to_owned();
     (qualities, selected)
 }
@@ -614,6 +669,15 @@ fn clean_ytdlp_error(stderr: &str) -> String {
 
 fn parse_progress_line(line: &str) -> Option<WebProgress> {
     let trimmed = line.trim();
+    if trimmed.starts_with("[ExtractAudio]") {
+        return Some(WebProgress {
+            phase: "remuxing",
+            progress: 95,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            speed_bytes_per_sec: 0,
+        });
+    }
     if trimmed.starts_with("[Merger]") || trimmed.starts_with("[VideoRemuxer]") {
         return Some(WebProgress {
             phase: "merging",
@@ -831,10 +895,12 @@ mod tests {
         });
         let (q, sel) = build_quality_options(&meta);
         assert_eq!(sel, "web-best");
-        assert_eq!(q.len(), 3);
+        assert_eq!(q.len(), 5);
         assert_eq!(q[1]["id"], "web-h1080");
         assert_eq!(q[1]["label"], "1080p60 · ~50 MB");
         assert_eq!(q[2]["id"], "web-h720");
+        assert_eq!(q[3]["id"], "audio-m4a");
+        assert_eq!(q[4]["id"], "audio-mp3");
     }
 
     #[test]
@@ -954,6 +1020,7 @@ mod tests {
             "https://example.com/watch",
             &out,
             "best",
+            OutputFormat::Mp4,
             4,
             Some(&ffmpeg),
             0,
@@ -971,6 +1038,7 @@ mod tests {
             "https://example.com/watch",
             &out,
             "best",
+            OutputFormat::Mp4,
             4,
             None,
             0,
@@ -989,6 +1057,7 @@ mod tests {
             "https://example.com/watch",
             &out,
             "best",
+            OutputFormat::Mp4,
             4,
             None,
             1024,
@@ -1006,6 +1075,7 @@ mod tests {
             "https://example.com/watch",
             &out,
             "best",
+            OutputFormat::Mp4,
             4,
             None,
             0,
@@ -1014,5 +1084,47 @@ mod tests {
         )
         .unwrap();
         assert!(!unlimited.iter().any(|a| a == "--limit-rate"));
+    }
+
+    #[test]
+    fn ytdlp_download_args_support_audio_only_m4a_and_mp3() {
+        let out = PathBuf::from(r"C:\Downloads\song.m4a");
+        let m4a = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "bestaudio[ext=m4a]/bestaudio/best",
+            OutputFormat::M4a,
+            4,
+            None,
+            0,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(m4a.iter().any(|a| a == "-x"));
+        let fmt_pos = m4a.iter().position(|a| a == "--audio-format").unwrap();
+        assert_eq!(m4a[fmt_pos + 1], "m4a");
+        assert!(!m4a.iter().any(|a| a == "--merge-output-format"));
+        let o_pos = m4a.iter().position(|a| a == "-o").unwrap();
+        assert_eq!(m4a[o_pos + 1], r"C:\Downloads\song.%(ext)s");
+
+        let mp3_out = PathBuf::from(r"C:\Downloads\song.mp3");
+        let mp3 = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &mp3_out,
+            "bestaudio/best",
+            OutputFormat::Mp3,
+            4,
+            None,
+            0,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(mp3.iter().any(|a| a == "-x"));
+        let fmt_pos = mp3.iter().position(|a| a == "--audio-format").unwrap();
+        assert_eq!(mp3[fmt_pos + 1], "mp3");
+        let o_pos = mp3.iter().position(|a| a == "-o").unwrap();
+        assert_eq!(mp3[o_pos + 1], r"C:\Downloads\song.%(ext)s");
     }
 }

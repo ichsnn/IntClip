@@ -388,14 +388,18 @@ async function startDownload(item, button) {
   launching.add(item.url); button.disabled = true; button.textContent = "Starting…";
   try {
     const settings = await localGet(DEFAULTS);
+    const qualityState = qualityCache.get(item.url);
+    const qualityId = qualityState?.selected ?? qualityState?.selectedId;
+    const selectedChoice = (qualityState?.qualities || []).find(q => String(q.id ?? "") === String(qualityId ?? ""));
     const response = await apiFetch("/download", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         url: item.url,
-        sourceType: qualityCache.get(item.url)?.sourceType || item.sourceType,
+        sourceType: qualityState?.sourceType || item.sourceType,
         concurrency: Number(settings.workerCount) || 8,
         outputName: item.title || "HLS video",
-        qualityId: qualityCache.get(item.url)?.selected ?? qualityCache.get(item.url)?.selectedId,
+        qualityId,
+        qualityLabel: selectedChoice?.label || undefined,
         useProxy: settings.networkRoute === "proxy",
         browserHeadersByOrigin: settings.useBrowserSession ? item.browserHeadersByOrigin : undefined
       })
@@ -560,7 +564,10 @@ function makeJobCard(job, history = false) {
     const main = document.createElement("div"); main.className = "history-main";
     const thumb = document.createElement("div"); thumb.className = "history-thumb";
     thumb.dataset.jobId = job.id;
-    if (job.fileAvailable) {
+    const isAudio = /\.(m4a|mp3)$/i.test(job.fileName || "") || ["m4a", "mp3"].includes(job.outputFormat);
+    if (isAudio) {
+      thumb.classList.add("audio-thumbnail");
+    } else if (job.fileAvailable) {
       loadHistoryThumbnail(job.id, thumb);
     } else {
       thumb.classList.add("no-thumbnail");

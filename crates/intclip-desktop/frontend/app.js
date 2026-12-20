@@ -34,6 +34,8 @@ let activeSettingsTab = "downloads";
 let downloadDir = "";
 let maxConcurrentJobs = 2;
 let speedLimitKBps = 0;
+let filenameTemplate = "{title}";
+let addMode = "single";
 let desktopPrefs = {
   minimizeToTray: false,
   notificationsEnabled: true,
@@ -62,6 +64,7 @@ const message = text => {
 
 const active = job => !["completed", "error", "cancelled"].includes(job.status);
 const canRetry = job => ["error", "cancelled"].includes(job.status) && job.canRetry !== false;
+const isAudioOnlyJob = job => /\.(m4a|mp3)$/i.test(job?.fileName || "") || ["m4a", "mp3"].includes(job?.outputFormat);
 
 async function retryJob(id) {
   if (!id) return;
@@ -240,7 +243,7 @@ function pumpThumbnails() {
 }
 
 function queueThumbnail(job) {
-  if (!job.fileAvailable || thumbnails.has(job.id)) return;
+  if (!job.fileAvailable || isAudioOnlyJob(job) || thumbnails.has(job.id)) return;
   thumbnails.set(job.id, null);
   thumbnailQueue.push(job.id);
   pumpThumbnails();
@@ -395,13 +398,18 @@ function renderSelection() {
   if (!job) return;
 
   const box = byId("detail-thumbnail");
-  if (box.dataset.id !== job.id) {
-    box.replaceChildren(element("span", "▶"));
+  const isAudio = isAudioOnlyJob(job);
+  box.classList.toggle("audio-thumb", isAudio);
+  if (box.dataset.id !== job.id || box.dataset.audio !== String(isAudio)) {
+    box.replaceChildren(element("span", isAudio ? "♪" : "▶"));
     box.dataset.id = job.id;
+    box.dataset.audio = String(isAudio);
     delete box.dataset.image;
   }
-  paintThumbnail(box, job.id);
-  queueThumbnail(job);
+  if (!isAudio) {
+    paintThumbnail(box, job.id);
+    queueThumbnail(job);
+  }
 
   byId("detail-name").textContent = job.fileName || "Download";
   const viewStatus = displayStatus(job);
@@ -577,7 +585,22 @@ function renderJobs() {
     pill.dataset.active = String(isActive && !isQueued);
 
     row.querySelector(".size").textContent = formatSize(job.fileSize ?? job.output?.sizeBytes);
-    paintThumbnail(row.querySelector(".thumbnail"), job.id);
+    const rowThumb = row.querySelector(".thumbnail");
+    const isAudio = isAudioOnlyJob(job);
+    rowThumb.classList.toggle("audio-thumb", isAudio);
+    if (isAudio) {
+      if (rowThumb.dataset.audio !== "true") {
+        rowThumb.replaceChildren(element("span", "♪"));
+        rowThumb.dataset.audio = "true";
+        delete rowThumb.dataset.image;
+      }
+    } else {
+      if (rowThumb.dataset.audio === "true") {
+        rowThumb.replaceChildren(element("span", "▶"));
+        rowThumb.dataset.audio = "false";
+      }
+      paintThumbnail(rowThumb, job.id);
+    }
 
     const matchesQuery = fileName.toLocaleLowerCase().includes(query);
     const matchesStatus = statusFilter === "all" || jobCategory(job) === statusFilter;
@@ -797,6 +820,21 @@ function setQueueFeedback(text, variant) {
   el.hidden = false;
 }
 
+function setTemplateFeedback(text, variant) {
+  const el = byId("setting-template-feedback");
+  if (!el) return;
+  if (!text) {
+    el.hidden = true;
+    el.textContent = "";
+    el.classList.remove("ok", "error");
+    return;
+  }
+  el.textContent = text;
+  el.classList.remove("ok", "error");
+  if (variant) el.classList.add(variant);
+  el.hidden = false;
+}
+
 function applyEngineSettingsSnapshot(data) {
   if (!data) return;
   if (typeof data.outputDir === "string" && data.outputDir) {
@@ -807,6 +845,9 @@ function applyEngineSettingsSnapshot(data) {
   }
   if (typeof data.speedLimitKBps === "number" && Number.isFinite(data.speedLimitKBps)) {
     speedLimitKBps = Math.max(0, Math.min(1_000_000, Math.round(data.speedLimitKBps)));
+  }
+  if (typeof data.filenameTemplate === "string" && data.filenameTemplate) {
+    filenameTemplate = data.filenameTemplate;
   }
 }
 
@@ -875,6 +916,11 @@ async function updateDesktopPrefs(patch, okMessage) {
 
 function syncSettingsUI() {
   byId("setting-workers").value = String(settings.workerCount);
+  const tplSelect = byId("setting-filename-template");
+  if (tplSelect) {
+    tplSelect.value = filenameTemplate;
+    tplSelect.disabled = !online;
+  }
   byId("setting-max-concurrent").value = String(maxConcurrentJobs);
   byId("setting-max-concurrent").disabled = !online;
   const speedInput = byId("setting-speed-limit");
@@ -1261,6 +1307,7 @@ async function openSettingsView() {
   setSettingsTab(activeSettingsTab);
   setDirFeedback("");
   setQueueFeedback("");
+  setTemplateFeedback("");
   setDesktopPrefsFeedback("");
   renderSelection();
   const prefsPromise = refreshDesktopPrefs();
@@ -1357,11 +1404,94 @@ async function checkEngineIp() {
   }
 }
 
+function parseBatchUrls(rawText) {
+  const lines = String(rawText || "").split(/\r?\n/);
+  const valid = [];
+  const invalid = [];
+  const seen = new Set();
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    const check = validateStreamUrl(line);
+    if (check.ok) {
+      if (!seen.has(line)) {
+        seen.add(line);
+        valid.push({ url: line, parsed: check.parsed });
+      }
+    } else {
+      invalid.push(line);
+    }
+  }
+  return { valid, invalid };
+}
+
+function updateBatchRouteHint() {
+  const hint = byId("add-batch-route-hint");
+  if (!hint) return;
+  const useProxy = byId("add-batch-route").value === "proxy";
+  const show = useProxy && !proxyConfigured;
+  hint.hidden = !show;
+  hint.textContent = show ? "Proxy is not configured on the engine. Switch to Direct if downloads fail." : "";
+}
+
+function updateBatchSummary() {
+  const { valid, invalid } = parseBatchUrls(byId("add-batch-urls").value);
+  const summary = byId("add-batch-count");
+  if (!valid.length && !invalid.length) {
+    summary.textContent = "Paste one or more HTTP/HTTPS URLs to queue.";
+    summary.classList.remove("warn");
+  } else if (invalid.length) {
+    summary.textContent = `${valid.length} valid URL${valid.length === 1 ? "" : "s"} ready · ${invalid.length} invalid line${invalid.length === 1 ? "" : "s"} will be skipped`;
+    summary.classList.add("warn");
+  } else {
+    summary.textContent = `${valid.length} valid URL${valid.length === 1 ? "" : "s"} ready to queue.`;
+    summary.classList.remove("warn");
+  }
+  if (addMode === "batch") {
+    byId("add-start").disabled = !online || valid.length === 0;
+    byId("add-start-label").textContent = valid.length > 0 ? `Queue all (${valid.length})` : "Queue all";
+  }
+}
+
+function setAddMode(mode) {
+  addMode = mode === "batch" ? "batch" : "single";
+  const isBatch = addMode === "batch";
+  byId("add-mode-single").classList.toggle("active", !isBatch);
+  byId("add-mode-single").setAttribute("aria-selected", String(!isBatch));
+  byId("add-mode-batch").classList.toggle("active", isBatch);
+  byId("add-mode-batch").setAttribute("aria-selected", String(isBatch));
+  byId("add-single-pane").hidden = isBatch;
+  byId("add-batch-pane").hidden = !isBatch;
+  byId("add-error").hidden = true;
+  if (isBatch) {
+    updateBatchRouteHint();
+    updateBatchSummary();
+    byId("add-batch-urls").focus();
+  } else {
+    byId("add-start").disabled = !addStream;
+    byId("add-start-label").textContent = "Download";
+    byId("add-url").focus();
+  }
+}
+
 function resetAddDialog() {
   addFetchSeq++;
   addStream = null;
   addNameEdited = false;
+  addMode = "single";
+  byId("add-mode-single").classList.add("active");
+  byId("add-mode-single").setAttribute("aria-selected", "true");
+  byId("add-mode-batch").classList.remove("active");
+  byId("add-mode-batch").setAttribute("aria-selected", "false");
+  byId("add-single-pane").hidden = false;
+  byId("add-batch-pane").hidden = true;
   byId("add-url").value = "";
+  byId("add-batch-urls").value = "";
+  byId("add-batch-preset").value = "best";
+  byId("add-batch-route").value = settings.defaultRoute;
+  byId("add-batch-workers").value = String(settings.workerCount);
+  byId("add-batch-count").textContent = "Paste one or more HTTP/HTTPS URLs to queue.";
+  byId("add-batch-count").classList.remove("warn");
   byId("add-name").value = "";
   byId("add-quality").replaceChildren();
   byId("add-thumbnail").replaceChildren(element("span", "▶"));
@@ -1378,6 +1508,7 @@ function resetAddDialog() {
   byId("add-route").value = settings.defaultRoute;
   byId("add-workers").value = String(settings.workerCount);
   updateAddRouteHint();
+  updateBatchRouteHint();
 }
 
 function formatDuration(seconds) {
@@ -1506,12 +1637,74 @@ async function fetchStreamInfo() {
   }
 }
 
+async function submitBatchDownloads() {
+  const { valid } = parseBatchUrls(byId("add-batch-urls").value);
+  if (!valid.length) return;
+  const startBtn = byId("add-start");
+  const preset = byId("add-batch-preset").value;
+  const useProxy = byId("add-batch-route").value === "proxy";
+  const concurrency = Number(byId("add-batch-workers").value) || 8;
+  const qualityId = preset === "best" ? undefined : preset;
+  const presetLabels = {
+    "web-h1080": "1080p",
+    "web-h720": "720p",
+    "audio-m4a": "M4A",
+    "audio-mp3": "MP3"
+  };
+  const qualityLabel = presetLabels[preset] || undefined;
+
+  startBtn.disabled = true;
+  byId("add-start-label").textContent = "Queuing…";
+  byId("add-error").hidden = true;
+  let queued = 0;
+  let lastId = null;
+  const errors = [];
+  for (const item of valid) {
+    const isM3u8 = /\.m3u8(?:$|[?#])/i.test(item.url);
+    const sourceType = isM3u8 ? "hls" : (ytdlpAvailable ? "web" : "hls");
+    const outputName = suggestFileName(item.url);
+    try {
+      const result = await call("POST", "/download", {
+        url: item.url,
+        sourceType,
+        concurrency,
+        outputName,
+        qualityId,
+        qualityLabel,
+        useProxy
+      });
+      queued++;
+      if (result?.id) lastId = result.id;
+    } catch (error) {
+      errors.push(`${item.parsed.hostname}: ${error}`);
+    }
+  }
+  await refreshJobs();
+  if (errors.length) {
+    byId("add-error").textContent = queued > 0
+      ? `Queued ${queued} of ${valid.length}. First error: ${errors[0]}`
+      : errors[0];
+    byId("add-error").hidden = false;
+    startBtn.disabled = false;
+    updateBatchSummary();
+  } else {
+    byId("add-dialog").close();
+    message(`Queued ${queued} download${queued === 1 ? "" : "s"}.`);
+    if (lastId && settings.autoSelectNew) selectJob(lastId);
+  }
+}
+
 async function submitAddDownload() {
+  if (addMode === "batch") {
+    return submitBatchDownloads();
+  }
   if (!addStream) return;
   const startBtn = byId("add-start");
   const url = addStream.resolvedUrl || byId("add-url").value.trim();
   const outputName = byId("add-name").value.trim() || suggestFileName(url);
-  const qualityId = byId("add-quality").value || undefined;
+  const qualitySelect = byId("add-quality");
+  const qualityId = qualitySelect.value || undefined;
+  const qualityLabel = qualitySelect.selectedOptions?.[0]?.textContent?.trim() || undefined;
   const useProxy = byId("add-route").value === "proxy";
   const concurrency = Number(byId("add-workers").value) || 8;
 
@@ -1525,6 +1718,7 @@ async function submitAddDownload() {
       concurrency,
       outputName,
       qualityId,
+      qualityLabel,
       useProxy
     });
     byId("add-dialog").close();
@@ -1558,6 +1752,19 @@ byId("setting-download-dir").addEventListener("change", event => {
 byId("setting-workers").addEventListener("change", event => {
   settings.workerCount = Number(event.target.value) || DEFAULT_SETTINGS.workerCount;
   saveSettings();
+});
+byId("setting-filename-template").addEventListener("change", async event => {
+  if (!online) return;
+  const next = event.target.value;
+  try {
+    const res = await call("POST", "/settings", { filenameTemplate: next });
+    applyEngineSettingsSnapshot(res);
+    syncSettingsUI();
+    setTemplateFeedback("Filename template updated.", "ok");
+  } catch (error) {
+    syncSettingsUI();
+    setTemplateFeedback(String(error), "error");
+  }
 });
 byId("setting-max-concurrent").addEventListener("change", event => {
   const next = Math.max(1, Math.min(6, Math.round(Number(event.target.value) || 2)));
@@ -1777,6 +1984,7 @@ byId("settings-reset").addEventListener("click", async () => {
   byId("setting-ip").textContent = "Not checked";
   setDirFeedback("");
   setQueueFeedback("");
+  setTemplateFeedback("");
   setDesktopPrefsFeedback("");
   try {
     const res = await invoke("set_desktop_prefs", {
@@ -1793,7 +2001,8 @@ byId("settings-reset").addEventListener("click", async () => {
       const res = await call("POST", "/settings", {
         outputDir: null,
         maxConcurrentJobs: 2,
-        speedLimitKBps: 0
+        speedLimitKBps: 0,
+        filenameTemplate: "{title}"
       });
       applyEngineSettingsSnapshot(res);
     } catch (error) {
@@ -1803,6 +2012,13 @@ byId("settings-reset").addEventListener("click", async () => {
   syncSettingsUI();
 });
 byId("add-open").addEventListener("click", openAddDialog);
+byId("add-mode-single").addEventListener("click", () => setAddMode("single"));
+byId("add-mode-batch").addEventListener("click", () => setAddMode("batch"));
+byId("add-batch-urls").addEventListener("input", () => {
+  byId("add-error").hidden = true;
+  updateBatchSummary();
+});
+byId("add-batch-route").addEventListener("change", updateBatchRouteHint);
 byId("add-close").addEventListener("click", () => byId("add-dialog").close());
 byId("add-cancel").addEventListener("click", () => byId("add-dialog").close());
 byId("add-dialog").addEventListener("close", resetAddDialog);

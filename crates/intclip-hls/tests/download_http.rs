@@ -811,3 +811,117 @@ fn speed_limit_throttles_segment_download_duration() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn assert_audio_only_output(path: &std::path::Path, expected_ext: &str) {
+    assert_eq!(path.extension().and_then(|e| e.to_str()), Some(expected_ext));
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        probe.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let kinds: Vec<_> = String::from_utf8_lossy(&probe.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        kinds.iter().any(|k| k == "audio"),
+        "expected audio stream in {}, got {kinds:?}",
+        path.display()
+    );
+    assert!(
+        !kinds.iter().any(|k| k == "video"),
+        "expected audio-only output in {}, got {kinds:?}",
+        path.display()
+    );
+}
+
+#[test]
+fn exports_audio_only_m4a_skipping_video_segments() {
+    if !ffmpeg_available() {
+        return;
+    }
+    // Only serve master, audio playlist, and audio segment — confirms video is never fetched.
+    let (base_url, server) = serve_routes(
+        HashMap::from([
+            (
+                "/master.m3u8",
+                ("application/vnd.apple.mpegurl", MASTER_PLAYLIST.as_bytes()),
+            ),
+            (
+                "/audio.m3u8",
+                ("application/vnd.apple.mpegurl", AUDIO_PLAYLIST.as_bytes()),
+            ),
+            ("/audio.ts", ("video/mp2t", AUDIO_SEGMENT)),
+        ]),
+        3,
+    );
+    let dir = output_dir();
+    let req = DownloadRequest {
+        playlist_url: format!("{base_url}/master.m3u8"),
+        output_dir: dir.clone(),
+        file_name: "track.m4a".into(),
+        selected_quality_id: Some("audio-m4a".into()),
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+    };
+    let result = HlsAdapter
+        .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
+        .unwrap();
+    assert_eq!(server.join().unwrap(), 3);
+    assert_eq!(result.selected_quality_label.as_deref(), Some("Audio only (M4A)"));
+    assert_eq!(result.downloaded_bytes, AUDIO_SEGMENT.len() as u64);
+    assert_audio_only_output(&result.path, "m4a");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn exports_audio_only_mp3_via_ffmpeg_transcode() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let (base_url, server) = serve_routes(
+        HashMap::from([
+            (
+                "/master.m3u8",
+                ("application/vnd.apple.mpegurl", MASTER_PLAYLIST.as_bytes()),
+            ),
+            (
+                "/audio.m3u8",
+                ("application/vnd.apple.mpegurl", AUDIO_PLAYLIST.as_bytes()),
+            ),
+            ("/audio.ts", ("video/mp2t", AUDIO_SEGMENT)),
+        ]),
+        3,
+    );
+    let dir = output_dir();
+    let req = DownloadRequest {
+        playlist_url: format!("{base_url}/master.m3u8"),
+        output_dir: dir.clone(),
+        file_name: "track.mp3".into(),
+        selected_quality_id: Some("audio-mp3".into()),
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+    };
+    let result = HlsAdapter
+        .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
+        .unwrap();
+    assert_eq!(server.join().unwrap(), 3);
+    assert_eq!(result.selected_quality_label.as_deref(), Some("Audio only (MP3)"));
+    assert_eq!(result.downloaded_bytes, AUDIO_SEGMENT.len() as u64);
+    assert_audio_only_output(&result.path, "mp3");
+    let _ = std::fs::remove_dir_all(dir);
+}

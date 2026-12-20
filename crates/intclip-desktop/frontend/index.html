@@ -244,6 +244,23 @@
                   </div>
                 </div>
 
+                <div class="form-field">
+                  <label for="setting-filename-template">Filename template</label>
+                  <div class="select-wrap full-width">
+                    <select id="setting-filename-template">
+                      <option value="{title}">Title only (video.mp4)</option>
+                      <option value="{title} [{quality}]">Title [quality] (video [1080p].mp4)</option>
+                      <option value="{title} - {quality}">Title - quality (video - 1080p.mp4)</option>
+                      <option value="{title} ({date})">Title (date) (video (2026-12-20).mp4)</option>
+                    </select>
+                    <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m6 9 6 6 6-6"/>
+                    </svg>
+                  </div>
+                </div>
+                <p id="setting-template-feedback" class="settings-feedback" role="status" hidden></p>
+                <p class="settings-note">Duplicate names are automatically numbered (e.g. <code>video (1).mp4</code>, <code>video (2).mp4</code>).</p>
+
                 <label class="checkbox-label">
                   <input id="setting-remember-filters" type="checkbox">
                   <span>Remember last status filter and sort order</span>
@@ -505,45 +522,107 @@
       </button>
     </div>
 
-    <form id="add-fetch-form" class="add-url-row" novalidate>
-      <label class="sr-only" for="add-url">Stream URL</label>
-      <input id="add-url" class="text-input" type="url" placeholder="Paste video or HLS URL (YouTube, web, .m3u8)…" autocomplete="off" spellcheck="false" required>
-      <button id="add-fetch" type="submit">Fetch</button>
-    </form>
+    <div class="mode-toggle" role="tablist" aria-label="Download input mode">
+      <button id="add-mode-single" class="mode-toggle-btn active" type="button" role="tab" aria-selected="true" aria-controls="add-single-pane">Single URL</button>
+      <button id="add-mode-batch" class="mode-toggle-btn" type="button" role="tab" aria-selected="false" aria-controls="add-batch-pane">Batch URLs</button>
+    </div>
 
     <p id="add-ffmpeg-hint" class="info-banner" hidden>
-      FFmpeg is required for MP4 remuxing and thumbnails. Open <strong>Settings → Engine &amp; Tools</strong> to install FFmpeg automatically.
+      FFmpeg is required for MP4/M4A/MP3 remuxing and thumbnails. Open <strong>Settings → Engine &amp; Tools</strong> to install FFmpeg automatically.
     </p>
 
     <p id="add-ytdlp-hint" class="info-banner" hidden>
       For YouTube and other sites, open <strong>Settings</strong> and install <code>yt-dlp</code>. Direct <code>.m3u8</code> links and simple embed pages work without it.
     </p>
 
-    <div id="add-loading" class="add-loading" role="status" hidden>
-      <span class="loading-spinner" aria-hidden="true"></span>
-      <span>Fetching stream information…</span>
+    <div id="add-single-pane" class="add-pane">
+      <form id="add-fetch-form" class="add-url-row" novalidate>
+        <label class="sr-only" for="add-url">Stream URL</label>
+        <input id="add-url" class="text-input" type="url" placeholder="Paste video or HLS URL (YouTube, web, .m3u8)…" autocomplete="off" spellcheck="false" required>
+        <button id="add-fetch" type="submit">Fetch</button>
+      </form>
+
+      <div id="add-loading" class="add-loading" role="status" hidden>
+        <span class="loading-spinner" aria-hidden="true"></span>
+        <span>Fetching stream information…</span>
+      </div>
+
+      <div id="add-preview" class="add-preview" hidden>
+        <div class="add-stream-card">
+          <div id="add-thumbnail" class="add-thumbnail"><span aria-hidden="true">▶</span></div>
+          <div class="add-stream-meta">
+            <span id="add-host" class="add-host"></span>
+            <span id="add-quality-summary" class="add-quality-summary"></span>
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label for="add-name">File name</label>
+          <input id="add-name" class="text-input" type="text" placeholder="hls-video" autocomplete="off">
+        </div>
+
+        <div class="form-field">
+          <label for="add-quality">Quality</label>
+          <div class="select-wrap full-width">
+            <select id="add-quality"></select>
+            <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 9 6 6 6-6"/>
+            </svg>
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-field">
+            <label for="add-route">Network</label>
+            <div class="select-wrap full-width">
+              <select id="add-route">
+                <option value="direct">Direct</option>
+                <option value="proxy">Proxy</option>
+              </select>
+              <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6"/>
+              </svg>
+            </div>
+          </div>
+          <div class="form-field">
+            <label for="add-workers">Workers</label>
+            <div class="select-wrap full-width">
+              <select id="add-workers">
+                <option value="2">2</option>
+                <option value="4">4</option>
+                <option value="8" selected>8</option>
+                <option value="12">12</option>
+                <option value="16">16</option>
+                <option value="24">24</option>
+                <option value="32">32</option>
+              </select>
+              <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6"/>
+              </svg>
+            </div>
+          </div>
+        </div>
+        <p id="add-route-hint" class="field-hint" hidden></p>
+      </div>
     </div>
 
-    <p id="add-error" class="error-banner" role="alert" hidden></p>
-
-    <div id="add-preview" class="add-preview" hidden>
-      <div class="add-stream-card">
-        <div id="add-thumbnail" class="add-thumbnail"><span aria-hidden="true">▶</span></div>
-        <div class="add-stream-meta">
-          <span id="add-host" class="add-host"></span>
-          <span id="add-quality-summary" class="add-quality-summary"></span>
-        </div>
+    <div id="add-batch-pane" class="add-pane" hidden>
+      <div class="form-field">
+        <label for="add-batch-urls">URLs (one per line)</label>
+        <textarea id="add-batch-urls" class="batch-textarea" rows="6" placeholder="https://example.com/video-1.m3u8&#10;https://example.com/video-2.m3u8&#10;https://www.youtube.com/watch?v=…" spellcheck="false"></textarea>
+        <p id="add-batch-count" class="batch-summary">Paste one or more HTTP/HTTPS URLs to queue.</p>
       </div>
 
       <div class="form-field">
-        <label for="add-name">File name</label>
-        <input id="add-name" class="text-input" type="text" placeholder="hls-video" autocomplete="off">
-      </div>
-
-      <div class="form-field">
-        <label for="add-quality">Quality</label>
+        <label for="add-batch-preset">Shared preset</label>
         <div class="select-wrap full-width">
-          <select id="add-quality"></select>
+          <select id="add-batch-preset">
+            <option value="best">Best quality (MP4)</option>
+            <option value="web-h1080">1080p max (MP4)</option>
+            <option value="web-h720">720p max (MP4)</option>
+            <option value="audio-m4a">Audio only (M4A)</option>
+            <option value="audio-mp3">Audio only (MP3)</option>
+          </select>
           <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="m6 9 6 6 6-6"/>
           </svg>
@@ -552,9 +631,9 @@
 
       <div class="form-grid">
         <div class="form-field">
-          <label for="add-route">Network</label>
+          <label for="add-batch-route">Network</label>
           <div class="select-wrap full-width">
-            <select id="add-route">
+            <select id="add-batch-route">
               <option value="direct">Direct</option>
               <option value="proxy">Proxy</option>
             </select>
@@ -564,9 +643,9 @@
           </div>
         </div>
         <div class="form-field">
-          <label for="add-workers">Workers</label>
+          <label for="add-batch-workers">Workers</label>
           <div class="select-wrap full-width">
-            <select id="add-workers">
+            <select id="add-batch-workers">
               <option value="2">2</option>
               <option value="4">4</option>
               <option value="8" selected>8</option>
@@ -581,8 +660,10 @@
           </div>
         </div>
       </div>
-      <p id="add-route-hint" class="field-hint" hidden></p>
+      <p id="add-batch-route-hint" class="field-hint" hidden></p>
     </div>
+
+    <p id="add-error" class="error-banner" role="alert" hidden></p>
 
     <div class="controls">
       <button id="add-cancel" type="button">Cancel</button>

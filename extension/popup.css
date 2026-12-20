@@ -124,6 +124,8 @@ select:focus,.number-input:focus{outline:none;border-color:var(--accent);box-sha
 .history-thumb{width:88px;height:50px;flex:none;border-radius:7px;overflow:hidden;display:grid;place-items:center;background:linear-gradient(135deg,var(--panel-3),var(--bg));border:1px solid var(--line)}
 .history-thumb img{width:100%;height:100%;object-fit:cover;display:block}
 .history-thumb.no-thumbnail::after{content:"▶";font-size:16px;color:var(--text-faint)}
+.history-thumb.audio-thumbnail{color:var(--accent);background:linear-gradient(135deg,rgba(56,189,248,.16),var(--panel));border-color:rgba(56,189,248,.32)}
+.history-thumb.audio-thumbnail::after{content:"♪";font-size:20px;color:var(--accent)}
 .elapsed-time{font-variant-numeric:tabular-nums;color:var(--text-faint)}
 
 /* ============ progress bar ============ */

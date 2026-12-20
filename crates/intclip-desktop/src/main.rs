@@ -690,6 +690,10 @@ async fn job_thumbnail(state: State<'_, DesktopState>, id: String) -> Result<Vec
         let path = job["output"]["path"]
             .as_str()
             .ok_or("Output path is unavailable.")?;
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".m4a") || lower.ends_with(".mp3") {
+            return Err("Thumbnail unavailable for audio-only file.".into());
+        }
         let ffmpeg = resolve_ffmpeg_bin();
         let mut command = Command::new(ffmpeg);
         command

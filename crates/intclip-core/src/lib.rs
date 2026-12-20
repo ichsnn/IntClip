@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const JOB_SCHEMA_VERSION: u32 = 1;
@@ -9,9 +10,208 @@ pub const MIN_MAX_CONCURRENT_JOBS: usize = 1;
 pub const MAX_MAX_CONCURRENT_JOBS: usize = 6;
 pub const DEFAULT_SPEED_LIMIT_KBPS: u64 = 0;
 pub const MAX_SPEED_LIMIT_KBPS: u64 = 1_000_000;
+pub const DEFAULT_FILENAME_TEMPLATE: &str = "{title}";
+pub const ALLOWED_FILENAME_TEMPLATES: &[&str] = &[
+    "{title}",
+    "{title} [{quality}]",
+    "{title} - {quality}",
+    "{title} ({date})",
+];
 
 fn default_max_concurrent_jobs() -> usize {
     DEFAULT_MAX_CONCURRENT_JOBS
+}
+
+fn default_filename_template() -> String {
+    DEFAULT_FILENAME_TEMPLATE.to_owned()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFormat {
+    #[default]
+    Mp4,
+    M4a,
+    Mp3,
+}
+
+impl OutputFormat {
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::M4a => "m4a",
+            Self::Mp3 => "mp3",
+        }
+    }
+
+    pub const fn content_type(self) -> &'static str {
+        match self {
+            Self::Mp4 => "video/mp4",
+            Self::M4a => "audio/mp4",
+            Self::Mp3 => "audio/mpeg",
+        }
+    }
+
+    pub const fn is_audio_only(self) -> bool {
+        matches!(self, Self::M4a | Self::Mp3)
+    }
+
+    pub fn from_quality_id(quality_id: Option<&str>) -> Self {
+        match quality_id {
+            Some("audio-m4a") => Self::M4a,
+            Some("audio-mp3") => Self::Mp3,
+            _ => Self::Mp4,
+        }
+    }
+
+    pub fn from_file_name(file_name: &str) -> Self {
+        let lower = file_name.trim().to_ascii_lowercase();
+        if lower.ends_with(".m4a") {
+            Self::M4a
+        } else if lower.ends_with(".mp3") {
+            Self::Mp3
+        } else {
+            Self::Mp4
+        }
+    }
+}
+
+pub fn is_valid_filename_template(template: &str) -> bool {
+    ALLOWED_FILENAME_TEMPLATES.contains(&template.trim())
+}
+
+fn strip_known_media_ext(raw: &str) -> &str {
+    const EXTS: &[&str] = &[".mp4", ".m4a", ".mp3", ".webm", ".mkv", ".ts", ".m3u8"];
+    let lower = raw.to_ascii_lowercase();
+    for ext in EXTS {
+        if lower.ends_with(ext) && raw.len() > ext.len() {
+            return &raw[..raw.len() - ext.len()];
+        }
+    }
+    raw
+}
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem).to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub fn sanitize_filename_stem(raw: &str) -> String {
+    let stripped = strip_known_media_ext(raw.trim());
+    let replaced: String = stripped
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = replaced
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = collapsed.trim().trim_matches('.').trim();
+    let truncated: String = trimmed.chars().take(100).collect();
+    let final_stem = truncated.trim().trim_end_matches('.').trim();
+    if final_stem.is_empty() {
+        "hls-video".into()
+    } else if is_windows_reserved_name(final_stem) {
+        format!("_{final_stem}")
+    } else {
+        final_stem.into()
+    }
+}
+
+pub fn render_filename_template(
+    template: &str,
+    title: &str,
+    quality: Option<&str>,
+    date: Option<&str>,
+) -> String {
+    let safe_tpl = if is_valid_filename_template(template) {
+        template.trim()
+    } else {
+        DEFAULT_FILENAME_TEMPLATE
+    };
+    let clean_title = sanitize_filename_stem(title);
+    let clean_quality = quality
+        .map(|q| q.trim())
+        .filter(|q| !q.is_empty())
+        .unwrap_or("");
+    let clean_date = date
+        .map(|d| d.trim())
+        .filter(|d| !d.is_empty())
+        .unwrap_or("");
+
+    let mut rendered = safe_tpl
+        .replace("{title}", &clean_title)
+        .replace("{quality}", clean_quality)
+        .replace("{date}", clean_date);
+
+    // Clean up empty token wrappers when optional metadata is unavailable.
+    rendered = rendered
+        .replace("[]", "")
+        .replace("()", "")
+        .replace("  ", " ");
+    let mut trimmed = rendered.trim().to_owned();
+    while trimmed.ends_with(" -") || trimmed.ends_with('-') {
+        trimmed.pop();
+        trimmed = trimmed.trim_end().to_owned();
+    }
+    sanitize_filename_stem(&trimmed)
+}
+
+pub fn unique_output_path(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    reserved_lower: &HashSet<String>,
+) -> PathBuf {
+    let safe_stem = sanitize_filename_stem(stem);
+    let safe_ext = ext.trim().trim_start_matches('.');
+    let first = format!("{safe_stem}.{safe_ext}");
+    if !reserved_lower.contains(&first.to_ascii_lowercase()) && !dir.join(&first).exists() {
+        return dir.join(first);
+    }
+    for index in 1..=10_000u32 {
+        let candidate = format!("{safe_stem} ({index}).{safe_ext}");
+        if !reserved_lower.contains(&candidate.to_ascii_lowercase())
+            && !dir.join(&candidate).exists()
+        {
+            return dir.join(candidate);
+        }
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    dir.join(format!("{safe_stem} ({nonce}).{safe_ext}"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +291,8 @@ pub struct AppConfig {
     pub max_concurrent_jobs: usize,
     #[serde(default)]
     pub speed_limit_kbps: u64,
+    #[serde(default = "default_filename_template")]
+    pub filename_template: String,
 }
 
 impl Default for AppConfig {
@@ -102,6 +304,7 @@ impl Default for AppConfig {
             route: NetworkRoute::Direct,
             max_concurrent_jobs: DEFAULT_MAX_CONCURRENT_JOBS,
             speed_limit_kbps: DEFAULT_SPEED_LIMIT_KBPS,
+            filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
         }
     }
 }
@@ -532,5 +735,104 @@ mod tests {
                 to: JobStatus::Queued
             })
         ));
+    }
+
+    #[test]
+    fn sanitize_filename_stem_handles_forbidden_chars_dots_exts_and_reserved() {
+        assert_eq!(sanitize_filename_stem("My:Video*?\"<>|.mp4"), "My_Video______");
+        assert_eq!(sanitize_filename_stem("Part 1.5"), "Part 1.5");
+        assert_eq!(sanitize_filename_stem("track.m4a"), "track");
+        assert_eq!(sanitize_filename_stem("song.mp3"), "song");
+        assert_eq!(sanitize_filename_stem("  spaced   out...  "), "spaced out");
+        assert_eq!(sanitize_filename_stem("CON"), "_CON");
+        assert_eq!(sanitize_filename_stem("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_filename_stem("   "), "hls-video");
+        let long = "a".repeat(140);
+        assert_eq!(sanitize_filename_stem(&long).chars().count(), 100);
+    }
+
+    #[test]
+    fn render_filename_template_formats_and_cleans_missing_tokens() {
+        assert_eq!(
+            render_filename_template("{title}", "Demo Video", Some("1080p"), Some("2026-12-20")),
+            "Demo Video"
+        );
+        assert_eq!(
+            render_filename_template(
+                "{title} [{quality}]",
+                "Demo Video",
+                Some("1080p"),
+                Some("2026-12-20")
+            ),
+            "Demo Video [1080p]"
+        );
+        assert_eq!(
+            render_filename_template("{title} [{quality}]", "Demo Video", None, None),
+            "Demo Video"
+        );
+        assert_eq!(
+            render_filename_template("{title} - {quality}", "Demo Video", None, None),
+            "Demo Video"
+        );
+        assert_eq!(
+            render_filename_template("{title} - {quality}", "Demo Video", Some("M4A"), None),
+            "Demo Video - M4A"
+        );
+        assert_eq!(
+            render_filename_template("{title} ({date})", "Demo Video", None, Some("2026-12-20")),
+            "Demo Video (2026-12-20)"
+        );
+        // Invalid template falls back safely to {title}.
+        assert_eq!(
+            render_filename_template("../../{title}", "Demo Video", Some("720p"), None),
+            "Demo Video"
+        );
+    }
+
+    #[test]
+    fn unique_output_path_deduplicates_disk_and_reserved_collisions() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("intclip-core-uniq-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let empty = HashSet::new();
+        let p0 = unique_output_path(&dir, "video", "mp4", &empty);
+        assert_eq!(p0.file_name().unwrap(), "video.mp4");
+
+        std::fs::write(&p0, b"x").unwrap();
+        let p1 = unique_output_path(&dir, "video", "mp4", &empty);
+        assert_eq!(p1.file_name().unwrap(), "video (1).mp4");
+
+        // Case-insensitive reservation prevents concurrent batch collision.
+        let mut reserved = HashSet::new();
+        reserved.insert("video (1).mp4".into());
+        let p2 = unique_output_path(&dir, "video", "mp4", &reserved);
+        assert_eq!(p2.file_name().unwrap(), "video (2).mp4");
+
+        // Different extension does not collide.
+        let pa = unique_output_path(&dir, "video", "m4a", &empty);
+        assert_eq!(pa.file_name().unwrap(), "video.m4a");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_format_maps_quality_ids_and_extensions() {
+        assert_eq!(OutputFormat::from_quality_id(Some("audio-m4a")), OutputFormat::M4a);
+        assert_eq!(OutputFormat::from_quality_id(Some("audio-mp3")), OutputFormat::Mp3);
+        assert_eq!(OutputFormat::from_quality_id(Some("web-h1080")), OutputFormat::Mp4);
+        assert_eq!(OutputFormat::from_quality_id(None), OutputFormat::Mp4);
+        assert!(OutputFormat::M4a.is_audio_only());
+        assert!(OutputFormat::Mp3.is_audio_only());
+        assert!(!OutputFormat::Mp4.is_audio_only());
+        assert_eq!(OutputFormat::M4a.content_type(), "audio/mp4");
+        assert_eq!(OutputFormat::Mp3.content_type(), "audio/mpeg");
+        assert_eq!(OutputFormat::Mp4.content_type(), "video/mp4");
+        assert_eq!(OutputFormat::from_file_name("Clip.M4A"), OutputFormat::M4a);
+        assert_eq!(OutputFormat::from_file_name("Song.mp3"), OutputFormat::Mp3);
+        assert_eq!(OutputFormat::from_file_name("Movie.mp4"), OutputFormat::Mp4);
     }
 }

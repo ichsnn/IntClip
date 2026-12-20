@@ -127,8 +127,8 @@ Expand format flexibility and speed up everyday multi-item download workflows.
   - Lightweight filename template selector in **Settings → Downloads** (e.g., `{title}` or `{title} [{quality}]`).
 
 ### Verification Checklist
-- [ ] Verify exported `.m4a` and `.mp3` outputs contain valid audio streams via `ffprobe`.
-- [ ] Unit tests for filename sanitization, template rendering, and collision numbering.
+- [x] Verify exported `.m4a` and `.mp3` outputs contain valid audio streams via `ffprobe`.
+- [x] Unit tests for filename sanitization, template rendering, and collision numbering.
 - [ ] Manual batch paste test verifying queued jobs respect `maxConcurrentJobs`.
 
 ---

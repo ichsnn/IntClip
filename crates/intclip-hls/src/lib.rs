@@ -1,4 +1,4 @@
-use intclip_core::{CoreError, OperationContext, SourceAdapter};
+use intclip_core::{CoreError, OperationContext, OutputFormat, SourceAdapter};
 use reqwest::blocking::Client;
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -199,12 +199,27 @@ impl HlsAdapter {
         let master = parse_playlist(&master_text)?;
         let master_url = parsed_url;
 
+        let output_format = OutputFormat::from_quality_id(request.selected_quality_id.as_deref());
+        let is_audio_only = output_format.is_audio_only();
+
         let (mut quality, mut video_playlist_url, mut audio_playlist_url) = match master {
             Inspection::Master {
                 qualities,
                 audio_renditions,
             } => {
-                let quality = if let Some(id) = request.selected_quality_id.as_deref() {
+                let quality = if is_audio_only {
+                    // Prefer a variant carrying a separate audio rendition so we can skip video segments.
+                    qualities
+                        .iter()
+                        .find(|item| default_audio_for_quality(item, &audio_renditions).is_some())
+                        .or_else(|| {
+                            qualities
+                                .iter()
+                                .min_by_key(|item| item.bandwidth.unwrap_or(u64::MAX))
+                        })
+                        .cloned()
+                        .ok_or(HlsError::MissingVariantUri)?
+                } else if let Some(id) = request.selected_quality_id.as_deref() {
                     qualities
                         .iter()
                         .find(|item| item.id == id)
@@ -224,10 +239,11 @@ impl HlsAdapter {
                 (Some(quality), video, audio)
             }
             Inspection::Media(_) => {
-                if request
-                    .selected_quality_id
-                    .as_deref()
-                    .is_some_and(|id| id != "source")
+                if !is_audio_only
+                    && request
+                        .selected_quality_id
+                        .as_deref()
+                        .is_some_and(|id| id != "source")
                 {
                     return Err(HlsError::NoSelectableQuality);
                 }
@@ -239,40 +255,63 @@ impl HlsAdapter {
             .map_err(|error| HlsError::Network(error.to_string()))?;
         let mut video_text = if video_playlist_url == request.playlist_url {
             master_text
+        } else if is_audio_only && audio_playlist_url.is_some() {
+            // Audio rendition already resolved separately; no need to fetch video playlist.
+            String::new()
         } else {
             fetch_text(&client, &video_playlist_url, browser_headers)?
         };
-        if let Inspection::Master {
-            qualities,
-            audio_renditions,
-        } = parse_playlist(&video_text)?
-        {
-            let nested_quality = qualities
-                .first()
-                .cloned()
-                .ok_or(HlsError::MissingVariantUri)?;
-            if let Some(selected) = quality
-                .as_mut()
-                .filter(|selected| selected.height.is_none() && nested_quality.height.is_some())
+        if !video_text.is_empty() {
+            if let Inspection::Master {
+                qualities,
+                audio_renditions,
+            } = parse_playlist(&video_text)?
             {
-                selected.label = nested_quality.label.clone();
-                selected.width = nested_quality.width;
-                selected.height = nested_quality.height;
+                let nested_quality = if is_audio_only {
+                    qualities
+                        .iter()
+                        .find(|item| default_audio_for_quality(item, &audio_renditions).is_some())
+                        .or_else(|| qualities.first())
+                        .cloned()
+                        .ok_or(HlsError::MissingVariantUri)?
+                } else {
+                    qualities
+                        .first()
+                        .cloned()
+                        .ok_or(HlsError::MissingVariantUri)?
+                };
+                if let Some(selected) = quality
+                    .as_mut()
+                    .filter(|selected| selected.height.is_none() && nested_quality.height.is_some())
+                {
+                    selected.label = nested_quality.label.clone();
+                    selected.width = nested_quality.width;
+                    selected.height = nested_quality.height;
+                }
+                if audio_playlist_url.is_none() {
+                    audio_playlist_url =
+                        default_audio_for_quality(&nested_quality, &audio_renditions)
+                            .map(|uri| resolve_url(&video_url, &uri))
+                            .transpose()?;
+                }
+                video_playlist_url = resolve_url(&video_url, &nested_quality.uri)?;
+                video_url = reqwest::Url::parse(&video_playlist_url)
+                    .map_err(|error| HlsError::Network(error.to_string()))?;
+                if !(is_audio_only && audio_playlist_url.is_some()) {
+                    video_text = fetch_text(&client, &video_playlist_url, browser_headers)?;
+                } else {
+                    video_text.clear();
+                }
             }
-            if audio_playlist_url.is_none() {
-                audio_playlist_url = default_audio_for_quality(&nested_quality, &audio_renditions)
-                    .map(|uri| resolve_url(&video_url, &uri))
-                    .transpose()?;
-            }
-            video_playlist_url = resolve_url(&video_url, &nested_quality.uri)?;
-            video_url = reqwest::Url::parse(&video_playlist_url)
-                .map_err(|error| HlsError::Network(error.to_string()))?;
-            video_text = fetch_text(&client, &video_playlist_url, browser_headers)?;
         }
-        let Inspection::Media(video_playlist) = parse_playlist(&video_text)? else {
-            return Err(HlsError::InvalidPlaylist);
+        let video = if is_audio_only && audio_playlist_url.is_some() {
+            None
+        } else {
+            let Inspection::Media(video_playlist) = parse_playlist(&video_text)? else {
+                return Err(HlsError::InvalidPlaylist);
+            };
+            Some((video_playlist, video_url))
         };
-        let video = (video_playlist, video_url);
         let audio = if let Some(audio_url) = audio_playlist_url {
             let text = fetch_text(&client, &audio_url, browser_headers)?;
             let url = reqwest::Url::parse(&audio_url)
@@ -291,7 +330,11 @@ impl HlsAdapter {
             .as_nanos();
         let work_dir = std::env::temp_dir().join(format!("intclip-{}-{nonce}", std::process::id()));
         fs::create_dir_all(&work_dir).map_err(io_error)?;
-        let quality_label = quality.as_ref().map(|item| item.label.clone());
+        let quality_label = match output_format {
+            OutputFormat::M4a => Some("Audio only (M4A)".into()),
+            OutputFormat::Mp3 => Some("Audio only (MP3)".into()),
+            OutputFormat::Mp4 => quality.as_ref().map(|item| item.label.clone()),
+        };
         let result = self.download_tracks(
             &async_client,
             request,
@@ -301,6 +344,7 @@ impl HlsAdapter {
             quality_label,
             video,
             audio,
+            output_format,
             &work_dir,
             browser_headers,
         );
@@ -317,15 +361,18 @@ impl HlsAdapter {
         cancelled: &AtomicBool,
         progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
         quality_label: Option<String>,
-        video: (MediaPlaylist, reqwest::Url),
+        video: Option<(MediaPlaylist, reqwest::Url)>,
         audio: Option<(MediaPlaylist, reqwest::Url)>,
+        output_format: OutputFormat,
         work_dir: &Path,
         browser_headers: &HashMap<String, HeaderMap>,
     ) -> Result<DownloadResult, HlsError> {
         let mut tracks = Vec::new();
         let mut tasks = Vec::new();
-        for (name, (playlist, base_url)) in
-            std::iter::once(("video", video)).chain(audio.into_iter().map(|track| ("audio", track)))
+        for (name, (playlist, base_url)) in video
+            .into_iter()
+            .map(|track| ("video", track))
+            .chain(audio.into_iter().map(|track| ("audio", track)))
         {
             let init_path = if let Some(uri) = playlist.init_segment {
                 let path = work_dir.join(format!("{name}-init.segment"));
@@ -462,7 +509,8 @@ impl HlsAdapter {
         }
 
         fs::create_dir_all(&request.output_dir).map_err(io_error)?;
-        let file_name = safe_file_name(&request.file_name);
+        let ext = output_format.extension();
+        let file_name = safe_file_name(&request.file_name, output_format);
         let output_path = request.output_dir.join(&file_name);
         // Keep FFmpeg's staging file on the output volume so the final rename works
         // even when the system temp directory and downloads folder are on different drives.
@@ -472,7 +520,7 @@ impl HlsAdapter {
             .as_nanos();
         let temporary_output = request
             .output_dir
-            .join(format!(".{file_name}.{nonce}.tmp.mp4"));
+            .join(format!(".{file_name}.{nonce}.tmp.{ext}"));
         let ffmpeg = std::env::var_os("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".into());
         let ffmpeg = request.ffmpeg_path.as_deref().unwrap_or(Path::new(&ffmpeg));
         let mut command = Command::new(ffmpeg);
@@ -485,15 +533,29 @@ impl HlsAdapter {
         for (_, path) in &joined {
             command.arg("-i").arg(path);
         }
-        command.args(["-map", "0:v:0?"]);
-        if joined.iter().any(|(name, _)| *name == "audio") {
-            command.args(["-map", "1:a:0?"]);
-        } else {
-            command.args(["-map", "0:a:0?"]);
+        let has_separate_audio =
+            joined.iter().any(|(name, _)| *name == "video")
+                && joined.iter().any(|(name, _)| *name == "audio");
+        match output_format {
+            OutputFormat::Mp4 => {
+                command.args(["-map", "0:v:0?"]);
+                if has_separate_audio {
+                    command.args(["-map", "1:a:0?"]);
+                } else {
+                    command.args(["-map", "0:a:0?"]);
+                }
+                command.args(["-c", "copy", "-movflags", "+faststart"]);
+            }
+            OutputFormat::M4a => {
+                let audio_map = if has_separate_audio { "1:a:0" } else { "0:a:0" };
+                command.args(["-vn", "-map", audio_map, "-c:a", "copy", "-movflags", "+faststart"]);
+            }
+            OutputFormat::Mp3 => {
+                let audio_map = if has_separate_audio { "1:a:0" } else { "0:a:0" };
+                command.args(["-vn", "-map", audio_map, "-c:a", "libmp3lame", "-q:a", "2"]);
+            }
         }
-        command
-            .args(["-c", "copy", "-movflags", "+faststart"])
-            .arg(&temporary_output);
+        command.arg(&temporary_output);
         let output_result = (|| {
             let result = command
                 .output()
@@ -916,23 +978,26 @@ fn validate_source_url(source: &str) -> Result<reqwest::Url, HlsError> {
     Ok(url)
 }
 
-fn safe_file_name(file_name: &str) -> String {
+fn safe_file_name(file_name: &str, format: OutputFormat) -> String {
+    let ext = format.extension();
+    let suffix = format!(".{ext}");
     let cleaned: String = file_name
         .chars()
         .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ".-_ ()".contains(ch) {
-                ch
-            } else {
+            if ch.is_control() || "<>:\"/\\|?*".contains(ch) {
                 '_'
+            } else {
+                ch
             }
         })
         .collect();
-    if cleaned.trim().is_empty() {
-        "download.mp4".into()
-    } else if cleaned.to_lowercase().ends_with(".mp4") {
-        cleaned
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        format!("download{suffix}")
+    } else if trimmed.to_ascii_lowercase().ends_with(&suffix) {
+        trimmed.to_owned()
     } else {
-        format!("{cleaned}.mp4")
+        format!("{trimmed}{suffix}")
     }
 }
 
