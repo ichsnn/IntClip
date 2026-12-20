@@ -34,6 +34,11 @@ let activeSettingsTab = "downloads";
 let downloadDir = "";
 let maxConcurrentJobs = 2;
 let speedLimitKBps = 0;
+let desktopPrefs = {
+  minimizeToTray: false,
+  notificationsEnabled: true,
+  startWithWindows: false
+};
 let deleteIds = [];
 let lastCheckedId = null;
 let addFetchSeq = 0;
@@ -825,6 +830,49 @@ async function updateQueueSettings(patch, okMessage) {
   }
 }
 
+function setDesktopPrefsFeedback(text, variant) {
+  const el = byId("setting-desktop-prefs-feedback");
+  if (!el) return;
+  if (!text) {
+    el.hidden = true;
+    el.textContent = "";
+    el.classList.remove("ok", "error");
+    return;
+  }
+  el.textContent = text;
+  el.classList.remove("ok", "error");
+  if (variant) el.classList.add(variant);
+  el.hidden = false;
+}
+
+function applyDesktopPrefsSnapshot(data) {
+  if (!data) return;
+  desktopPrefs = {
+    minimizeToTray: data.minimizeToTray === true,
+    notificationsEnabled: data.notificationsEnabled !== false,
+    startWithWindows: data.startWithWindows === true
+  };
+}
+
+async function refreshDesktopPrefs() {
+  try {
+    const data = await invoke("get_desktop_prefs");
+    applyDesktopPrefsSnapshot(data);
+  } catch { /* keep previous defaults */ }
+}
+
+async function updateDesktopPrefs(patch, okMessage) {
+  try {
+    const data = await invoke("set_desktop_prefs", patch);
+    applyDesktopPrefsSnapshot(data);
+    syncSettingsUI();
+    setDesktopPrefsFeedback(okMessage, "ok");
+  } catch (error) {
+    syncSettingsUI();
+    setDesktopPrefsFeedback(String(error), "error");
+  }
+}
+
 function syncSettingsUI() {
   byId("setting-workers").value = String(settings.workerCount);
   byId("setting-max-concurrent").value = String(maxConcurrentJobs);
@@ -843,6 +891,9 @@ function syncSettingsUI() {
   byId("setting-remember-filters").checked = settings.rememberFilters;
   byId("setting-auto-select").checked = settings.autoSelectNew;
   byId("setting-auto-check-updates").checked = settings.autoCheckUpdates;
+  byId("setting-minimize-to-tray").checked = desktopPrefs.minimizeToTray;
+  byId("setting-start-with-windows").checked = desktopPrefs.startWithWindows;
+  byId("setting-notifications").checked = desktopPrefs.notificationsEnabled;
   const dirInput = byId("setting-download-dir");
   if (document.activeElement !== dirInput) {
     dirInput.value = downloadDir || engineHealth?.outputDir || "";
@@ -1210,15 +1261,20 @@ async function openSettingsView() {
   setSettingsTab(activeSettingsTab);
   setDirFeedback("");
   setQueueFeedback("");
+  setDesktopPrefsFeedback("");
   renderSelection();
+  const prefsPromise = refreshDesktopPrefs();
   if (online) {
     try {
       const [health, engineSettings] = await Promise.all([
         refreshHealth(),
-        refreshEngineSettings().catch(() => null)
+        refreshEngineSettings().catch(() => null),
+        prefsPromise
       ]);
       downloadDir = engineSettings?.outputDir || health?.outputDir || downloadDir;
     } catch { /* keep previous state */ }
+  } else {
+    await prefsPromise;
   }
   syncSettingsUI();
   if (!installingFfmpeg) byId("setting-ffmpeg-feedback").hidden = true;
@@ -1545,6 +1601,29 @@ byId("setting-auto-select").addEventListener("change", event => {
   settings.autoSelectNew = event.target.checked;
   saveSettings();
 });
+byId("setting-minimize-to-tray").addEventListener("change", event => {
+  const checked = event.target.checked;
+  updateDesktopPrefs(
+    { minimizeToTray: checked },
+    checked
+      ? "Closing the window will minimize IntClip to the system tray."
+      : "Closing the window will exit IntClip and stop the engine."
+  );
+});
+byId("setting-start-with-windows").addEventListener("change", event => {
+  const checked = event.target.checked;
+  updateDesktopPrefs(
+    { startWithWindows: checked },
+    checked ? "IntClip will start with Windows." : "Start with Windows disabled."
+  );
+});
+byId("setting-notifications").addEventListener("change", event => {
+  const checked = event.target.checked;
+  updateDesktopPrefs(
+    { notificationsEnabled: checked },
+    checked ? "Background notifications enabled." : "Background notifications disabled."
+  );
+});
 function applyUpdateProgress(payload) {
   if (!installingUpdate || !payload) return;
   applyToolProgressTo("setting-update", payload);
@@ -1698,6 +1777,17 @@ byId("settings-reset").addEventListener("click", async () => {
   byId("setting-ip").textContent = "Not checked";
   setDirFeedback("");
   setQueueFeedback("");
+  setDesktopPrefsFeedback("");
+  try {
+    const res = await invoke("set_desktop_prefs", {
+      minimizeToTray: false,
+      notificationsEnabled: true,
+      startWithWindows: false
+    });
+    applyDesktopPrefsSnapshot(res);
+  } catch (error) {
+    setDesktopPrefsFeedback(String(error), "error");
+  }
   if (online) {
     try {
       const res = await call("POST", "/settings", {
@@ -1903,6 +1993,7 @@ async function quit(cancel) {
 
 async function initialize() {
   loadSavedFilters();
+  await refreshDesktopPrefs();
   syncSettingsUI();
   await listen("intclip-ffmpeg-progress", event => {
     updateFfmpegProgress(event.payload);
@@ -1927,6 +2018,31 @@ async function initialize() {
     } else {
       byId("engine-status").textContent = "Engine reconnecting…";
       byId("engine-status").classList.remove("online");
+    }
+  });
+  await listen("intclip-focus-job", async event => {
+    const id = event.payload?.id;
+    if (!id) return;
+    if (settingsOpen) closeSettingsView();
+    if (!jobs.some(item => item.id === id)) {
+      await refreshJobs();
+    }
+    const existingRow = rows.get(id);
+    if (!existingRow || existingRow.hidden) {
+      byId("search").value = "";
+      byId("status-filter").value = "all";
+      renderJobs();
+    }
+    if (jobs.some(item => item.id === id)) {
+      selectJob(id);
+      const row = rows.get(id);
+      if (row) {
+        row.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        row.classList.remove("toast-highlight");
+        void row.offsetWidth;
+        row.classList.add("toast-highlight");
+        setTimeout(() => row.classList.remove("toast-highlight"), 1700);
+      }
     }
   });
   await listen("intclip-close-requested", async () => {

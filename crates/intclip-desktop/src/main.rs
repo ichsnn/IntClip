@@ -2,6 +2,7 @@
 
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State, WindowEvent};
 
 struct EngineProcess {
@@ -45,17 +48,491 @@ impl Drop for EngineProcess {
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_UPDATE_REPO: &str = "ichsnn/IntClip";
+const APP_USER_MODEL_ID: &str = "dev.intclip.desktop";
+const TRAY_ICON_ID: &str = "main-tray";
+const APP_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 const DEFAULT_BTBN_FFMPEG_URL: &str =
     "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
 const GYAN_FFMPEG_RELEASE_API: &str =
     "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DesktopPrefs {
+    minimize_to_tray: bool,
+    notifications_enabled: bool,
+}
+
+impl Default for DesktopPrefs {
+    fn default() -> Self {
+        Self {
+            minimize_to_tray: false,
+            notifications_enabled: true,
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 struct DesktopState(Arc<Mutex<Option<EngineProcess>>>);
 
+#[derive(Clone)]
+struct DesktopPrefsState {
+    data_dir: PathBuf,
+    prefs: Arc<Mutex<DesktopPrefs>>,
+}
+
+#[derive(Default, Clone)]
+struct TrayState(Arc<Mutex<Option<MenuItem<tauri::Wry>>>>);
+
+#[derive(Default, Clone)]
+struct ToastChildren(Arc<Mutex<Vec<u32>>>);
+
+fn desktop_prefs_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("desktop-prefs.json")
+}
+
+fn load_desktop_prefs(data_dir: &Path) -> DesktopPrefs {
+    let Ok(raw) = fs::read_to_string(desktop_prefs_path(data_dir)) else {
+        return DesktopPrefs::default();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return DesktopPrefs::default();
+    };
+    DesktopPrefs {
+        minimize_to_tray: parsed["minimizeToTray"].as_bool().unwrap_or(false),
+        notifications_enabled: parsed["notificationsEnabled"].as_bool().unwrap_or(true),
+    }
+}
+
+fn save_desktop_prefs(data_dir: &Path, prefs: &DesktopPrefs) -> Result<(), String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|e| format!("Failed creating settings directory: {e}"))?;
+    let payload = json!({
+        "minimizeToTray": prefs.minimize_to_tray,
+        "notificationsEnabled": prefs.notifications_enabled
+    })
+    .to_string();
+    let target = desktop_prefs_path(data_dir);
+    let tmp = data_dir.join(format!("desktop-prefs.{}.tmp", std::process::id()));
+    fs::write(&tmp, payload).map_err(|e| format!("Failed writing desktop preferences: {e}"))?;
+    replace_file(&tmp, &target, "desktop-prefs.json")
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn format_autostart_value(exe_path: &Path) -> String {
+    format!("\"{}\" --autostart", exe_path.display())
+}
+
+fn get_start_with_windows() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("reg.exe")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "IntClip",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000)
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn set_start_with_windows(enabled: bool) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Could not determine executable path: {e}"))?;
+            let value = format_autostart_value(&exe);
+            let output = Command::new("reg.exe")
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "IntClip",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &value,
+                    "/f",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(0x08000000)
+                .output()
+                .map_err(|e| format!("Failed updating startup setting: {e}"))?;
+            if !output.status.success() {
+                let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                return Err(if err.is_empty() {
+                    "Failed enabling Start with Windows.".into()
+                } else {
+                    err
+                });
+            }
+            Ok(true)
+        } else {
+            let output = Command::new("reg.exe")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "IntClip",
+                    "/f",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(0x08000000)
+                .output()
+                .map_err(|e| format!("Failed updating startup setting: {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+                if !stderr.contains("unable to find") {
+                    return Err("Failed disabling Start with Windows.".into());
+                }
+            }
+            Ok(false)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Start with Windows is only supported on Windows.".into())
+    }
+}
+
+fn desktop_prefs_json(prefs: &DesktopPrefs, start_with_windows: bool) -> Value {
+    json!({
+        "minimizeToTray": prefs.minimize_to_tray,
+        "notificationsEnabled": prefs.notifications_enabled,
+        "startWithWindows": start_with_windows
+    })
+}
+
+fn is_active_status_str(status: &str) -> bool {
+    !matches!(status, "completed" | "error" | "cancelled")
+}
+
+fn format_tray_status(jobs: &[Value]) -> (String, String) {
+    let mut downloading = 0usize;
+    let mut queued = 0usize;
+    for job in jobs {
+        let status = job["status"].as_str().unwrap_or("");
+        if status == "queued" {
+            queued += 1;
+        } else if is_active_status_str(status) {
+            downloading += 1;
+        }
+    }
+    match (downloading, queued) {
+        (0, 0) => ("No active downloads".into(), "IntClip".into()),
+        (d, 0) => (format!("{d} downloading"), format!("IntClip — {d} downloading")),
+        (0, q) => (format!("{q} queued"), format!("IntClip — {q} queued")),
+        (d, q) => (
+            format!("{d} downloading · {q} queued"),
+            format!("IntClip — {d} downloading · {q} queued"),
+        ),
+    }
+}
+
+fn update_tray_status(app: &tauri::AppHandle, menu_text: &str, tooltip: &str) {
+    if let Some(item) = app.state::<TrayState>().0.lock().ok().and_then(|g| g.clone()) {
+        let _ = item.set_text(menu_text);
+    }
+    if let Some(tray) = app.tray_by_id(TRAY_ICON_ID) {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
+fn should_notify_transition(
+    prev_status: Option<&str>,
+    curr_status: &str,
+    is_foreground: bool,
+    notifications_enabled: bool,
+) -> bool {
+    notifications_enabled
+        && !is_foreground
+        && prev_status.is_some_and(is_active_status_str)
+        && matches!(curr_status, "completed" | "error")
+}
+
+fn truncate_chars(input: &str, limit: usize) -> String {
+    let mut chars = input.chars();
+    let out: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        format!("{out}…")
+    } else {
+        out
+    }
+}
+
+fn format_toast_content(status: &str, file_name: &str, error: Option<&str>) -> (String, String) {
+    let name = if file_name.trim().is_empty() {
+        "Download"
+    } else {
+        file_name.trim()
+    };
+    if status == "error" {
+        let body = match error.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(err) => format!("{name} — {}", truncate_chars(err, 120)),
+            None => name.to_owned(),
+        };
+        ("Download failed".into(), body)
+    } else {
+        ("Download completed".into(), name.to_owned())
+    }
+}
+
+fn ensure_toast_icon_and_aumid(data_dir: &Path) {
+    let icon_path = data_dir.join("app-icon.png");
+    if !icon_path.is_file() {
+        let _ = fs::create_dir_all(data_dir);
+        let _ = fs::write(&icon_path, APP_ICON_PNG);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let key = format!(r"HKCU\Software\Classes\AppUserModelId\{APP_USER_MODEL_ID}");
+        let _ = Command::new("reg.exe")
+            .args(["add", &key, "/v", "DisplayName", "/t", "REG_SZ", "/d", "IntClip", "/f"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000)
+            .status();
+        if icon_path.is_file() {
+            let icon_uri = icon_path.to_string_lossy().into_owned();
+            let _ = Command::new("reg.exe")
+                .args(["add", &key, "/v", "IconUri", "/t", "REG_SZ", "/d", &icon_uri, "/f"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x08000000)
+                .status();
+        }
+    }
+}
+
+fn kill_toast_children(state: &ToastChildren) {
+    let pids: Vec<u32> = state
+        .0
+        .lock()
+        .map(|mut guard| guard.drain(..).collect())
+        .unwrap_or_default();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        for pid in pids {
+            let _ = Command::new("taskkill.exe")
+                .args(["/PID", &pid.to_string(), "/F", "/T"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x08000000)
+                .status();
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = pids;
+}
+
+fn show_windows_toast(app: tauri::AppHandle, job_id: String, title: String, body: String) {
+    #[cfg(windows)]
+    {
+        thread::spawn(move || {
+            use std::os::windows::process::CommandExt;
+            let icon_path = app
+                .state::<DesktopPrefsState>()
+                .data_dir
+                .join("app-icon.png");
+            let script = r#"
+$ErrorActionPreference = 'Stop'
+$null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+$null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+$title = [System.Security.SecurityElement]::Escape([string]$env:INTCLIP_TOAST_TITLE)
+$body = [System.Security.SecurityElement]::Escape([string]$env:INTCLIP_TOAST_BODY)
+$iconXml = ''
+if ($env:INTCLIP_TOAST_ICON -and (Test-Path -LiteralPath $env:INTCLIP_TOAST_ICON)) {
+  $iconUri = ([System.Uri]$env:INTCLIP_TOAST_ICON).AbsoluteUri
+  $escapedIcon = [System.Security.SecurityElement]::Escape($iconUri)
+  $iconXml = "<image placement=`"appLogoOverride`" src=`"$escapedIcon`"/>"
+}
+$xmlText = "<toast><visual><binding template=`"ToastGeneric`">$iconXml<text>$title</text><text>$body</text></binding></visual></toast>"
+$doc = New-Object Windows.Data.Xml.Dom.XmlDocument
+$doc.LoadXml($xmlText)
+$toast = [Windows.UI.Notifications.ToastNotification]::new($doc)
+$signal = [System.Threading.ManualResetEventSlim]::new($false)
+$script:activated = $false
+$null = Register-ObjectEvent -InputObject $toast -EventName Activated -Action { $script:activated = $true; $signal.Set() }
+$null = Register-ObjectEvent -InputObject $toast -EventName Dismissed -Action { $signal.Set() }
+$null = Register-ObjectEvent -InputObject $toast -EventName Failed -Action { $signal.Set() }
+try {
+  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:INTCLIP_TOAST_AUMID).Show($toast)
+} catch {
+  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show($toast)
+}
+$null = $signal.Wait(20000)
+if ($script:activated) {
+  [Console]::Out.Write('ACTIVATED')
+}
+"#;
+            let mut cmd = Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-Command", script])
+                .env("INTCLIP_TOAST_TITLE", &title)
+                .env("INTCLIP_TOAST_BODY", &body)
+                .env("INTCLIP_TOAST_AUMID", APP_USER_MODEL_ID)
+                .env(
+                    "INTCLIP_TOAST_ICON",
+                    if icon_path.is_file() {
+                        icon_path.to_string_lossy().into_owned()
+                    } else {
+                        String::new()
+                    },
+                )
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(0x08000000);
+            let Ok(child) = cmd.spawn() else {
+                return;
+            };
+            let pid = child.id();
+            let toast_children = app.state::<ToastChildren>().inner().clone();
+            if let Ok(mut list) = toast_children.0.lock() {
+                list.push(pid);
+            }
+            let output = child.wait_with_output();
+            if let Ok(mut list) = toast_children.0.lock() {
+                list.retain(|&id| id != pid);
+            }
+            if let Ok(out) = output {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if stdout.contains("ACTIVATED") {
+                    show_main_window(&app);
+                    let _ = app.emit("intclip-focus-job", json!({ "id": job_id }));
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, job_id, title, body);
+    }
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn is_main_window_foreground(app: &tauri::AppHandle) -> bool {
+    app.get_webview_window("main").is_some_and(|w| {
+        w.is_visible().unwrap_or(false)
+            && !w.is_minimized().unwrap_or(false)
+            && w.is_focused().unwrap_or(false)
+    })
+}
+
+fn trigger_tray_quit(app: tauri::AppHandle) {
+    thread::spawn(move || {
+        let engine_state = app.state::<DesktopState>().inner().clone();
+        let _ = shutdown_engine_gracefully(&engine_state, true);
+        kill_toast_children(app.state::<ToastChildren>().inner());
+        app.exit(0);
+    });
+}
+
 fn main() {
+    let storage = resolve_storage_paths();
+    let initial_prefs = load_desktop_prefs(&storage.data_dir);
+    let prefs_state = DesktopPrefsState {
+        data_dir: storage.data_dir.clone(),
+        prefs: Arc::new(Mutex::new(initial_prefs)),
+    };
+    let autostart_launch = std::env::args().any(|arg| arg == "--autostart");
+
     let app = tauri::Builder::default()
         .manage(DesktopState::default())
+        .manage(prefs_state)
+        .manage(TrayState::default())
+        .manage(ToastChildren::default())
+        .setup(move |app| {
+            let open_item =
+                MenuItem::with_id(app, "tray-open", "Open IntClip", true, None::<&str>)?;
+            let status_item = MenuItem::with_id(
+                app,
+                "tray-status",
+                "No active downloads",
+                false,
+                None::<&str>,
+            )?;
+            let separator = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, "tray-quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open_item, &status_item, &separator, &quit_item])?;
+
+            if let Ok(mut slot) = app.state::<TrayState>().0.lock() {
+                *slot = Some(status_item);
+            }
+
+            let mut tray_builder = TrayIconBuilder::with_id(TRAY_ICON_ID)
+                .menu(&menu)
+                .tooltip("IntClip")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "tray-open" => show_main_window(app),
+                    "tray-quit" => trigger_tray_quit(app.clone()),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if matches!(
+                        event,
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } | TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        }
+                    ) {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            tray_builder.build(app)?;
+
+            let minimize_on_autostart = app
+                .state::<DesktopPrefsState>()
+                .prefs
+                .lock()
+                .map(|p| p.minimize_to_tray)
+                .unwrap_or(false);
+            if autostart_launch && minimize_on_autostart {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
+
+            let data_dir = app.state::<DesktopPrefsState>().data_dir.clone();
+            thread::spawn(move || ensure_toast_icon_and_aumid(&data_dir));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             engine_start,
             engine_request,
@@ -70,12 +547,25 @@ fn main() {
             open_external_url,
             pick_download_folder,
             open_download_folder,
+            get_desktop_prefs,
+            set_desktop_prefs,
             quit_app
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.emit("intclip-close-requested", ());
+                let minimize_to_tray = window
+                    .app_handle()
+                    .state::<DesktopPrefsState>()
+                    .prefs
+                    .lock()
+                    .map(|p| p.minimize_to_tray)
+                    .unwrap_or(false);
+                if minimize_to_tray {
+                    let _ = window.hide();
+                } else {
+                    let _ = window.emit("intclip-close-requested", ());
+                }
             }
         })
         .build(tauri::generate_context!())
@@ -84,8 +574,58 @@ fn main() {
     app.run(|app, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             stop_engine(&app.state::<DesktopState>());
+            kill_toast_children(app.state::<ToastChildren>().inner());
         }
     });
+}
+
+#[tauri::command]
+async fn get_desktop_prefs(state: State<'_, DesktopPrefsState>) -> Result<Value, String> {
+    let prefs = state
+        .prefs
+        .lock()
+        .map_err(|_| "Preferences unavailable.")?
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let start_with_windows = get_start_with_windows();
+        Ok(desktop_prefs_json(&prefs, start_with_windows))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_desktop_prefs(
+    state: State<'_, DesktopPrefsState>,
+    minimize_to_tray: Option<bool>,
+    notifications_enabled: Option<bool>,
+    start_with_windows: Option<bool>,
+) -> Result<Value, String> {
+    let data_dir = state.data_dir.clone();
+    let prefs_arc = Arc::clone(&state.prefs);
+    tauri::async_runtime::spawn_blocking(move || {
+        let updated = {
+            let mut prefs = prefs_arc
+                .lock()
+                .map_err(|_| "Preferences unavailable.")?;
+            if let Some(val) = minimize_to_tray {
+                prefs.minimize_to_tray = val;
+            }
+            if let Some(val) = notifications_enabled {
+                prefs.notifications_enabled = val;
+            }
+            save_desktop_prefs(&data_dir, &prefs)?;
+            prefs.clone()
+        };
+        let autostart = if let Some(val) = start_with_windows {
+            set_start_with_windows(val)?
+        } else {
+            get_start_with_windows()
+        };
+        Ok(desktop_prefs_json(&updated, autostart))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -235,6 +775,8 @@ fn spawn_sse_bridge(
         };
         let events_url = format!("{base_url}/events");
         let mut announced_offline = false;
+        let mut seen_statuses: HashMap<String, String> = HashMap::new();
+        let mut seeded = false;
 
         while !stop.load(Ordering::Relaxed) {
             let mut req = client
@@ -268,6 +810,61 @@ fn spawn_sse_bridge(
                             if trimmed.is_empty() {
                                 if event_name == "jobs" && !data_buf.is_empty() {
                                     if let Ok(value) = serde_json::from_str::<Value>(&data_buf) {
+                                        if let Some(jobs) = value["jobs"].as_array() {
+                                            let (menu_text, tooltip) = format_tray_status(jobs);
+                                            update_tray_status(&app, &menu_text, &tooltip);
+
+                                            if seeded {
+                                                let is_fg = is_main_window_foreground(&app);
+                                                let notifications_enabled = app
+                                                    .state::<DesktopPrefsState>()
+                                                    .prefs
+                                                    .lock()
+                                                    .map(|p| p.notifications_enabled)
+                                                    .unwrap_or(true);
+                                                for job in jobs {
+                                                    let Some(id) = job["id"].as_str() else {
+                                                        continue;
+                                                    };
+                                                    let Some(status) = job["status"].as_str() else {
+                                                        continue;
+                                                    };
+                                                    let prev =
+                                                        seen_statuses.get(id).map(String::as_str);
+                                                    if should_notify_transition(
+                                                        prev,
+                                                        status,
+                                                        is_fg,
+                                                        notifications_enabled,
+                                                    ) {
+                                                        let file_name = job["fileName"]
+                                                            .as_str()
+                                                            .unwrap_or("Download");
+                                                        let (title, body) = format_toast_content(
+                                                            status,
+                                                            file_name,
+                                                            job["error"].as_str(),
+                                                        );
+                                                        show_windows_toast(
+                                                            app.clone(),
+                                                            id.to_owned(),
+                                                            title,
+                                                            body,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            seen_statuses.clear();
+                                            for job in jobs {
+                                                if let (Some(id), Some(status)) =
+                                                    (job["id"].as_str(), job["status"].as_str())
+                                                {
+                                                    seen_statuses
+                                                        .insert(id.to_owned(), status.to_owned());
+                                                }
+                                            }
+                                            seeded = true;
+                                        }
                                         let _ = app.emit("intclip-jobs-updated", value);
                                     }
                                 }
@@ -294,6 +891,11 @@ fn spawn_sse_bridge(
             }
             if !announced_offline {
                 announced_offline = true;
+                update_tray_status(
+                    &app,
+                    "Engine reconnecting…",
+                    "IntClip — Engine reconnecting…",
+                );
                 let _ = app.emit("intclip-engine-status", json!({ "online": false }));
             }
             for _ in 0..10 {
@@ -348,6 +950,51 @@ async fn show_in_folder(state: State<'_, DesktopState>, id: String) -> Result<()
     .map_err(|e| e.to_string())?
 }
 
+fn shutdown_engine_gracefully(state: &DesktopState, cancel: bool) -> Result<(), String> {
+    if let Ok((base_url, api_token)) = engine_conn(state) {
+        let value = match request("GET", &format!("{base_url}/jobs"), &api_token, None) {
+            Ok(value) => value,
+            Err(error) if !cancel => return Err(format!("Engine unavailable: {error}")),
+            Err(_) => {
+                stop_engine(state);
+                return Ok(());
+            }
+        };
+        let active: Vec<_> = value["jobs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|job| is_active(job))
+            .filter_map(|job| job["id"].as_str())
+            .collect();
+        if !active.is_empty() && !cancel {
+            return Err("Downloads are still active.".into());
+        }
+        for id in active {
+            let _ = request(
+                "POST",
+                &format!("{base_url}/jobs/{id}/cancel"),
+                &api_token,
+                Some(json!({})),
+            );
+        }
+        for _ in 0..100 {
+            let Ok(value) = request("GET", &format!("{base_url}/jobs"), &api_token, None) else {
+                break;
+            };
+            if !value["jobs"]
+                .as_array()
+                .is_some_and(|jobs| jobs.iter().any(is_active))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    stop_engine(state);
+    Ok(())
+}
+
 #[tauri::command]
 async fn quit_app(
     app: tauri::AppHandle,
@@ -355,53 +1002,10 @@ async fn quit_app(
     cancel: bool,
 ) -> Result<(), String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if let Ok((base_url, api_token)) = engine_conn(&state) {
-            let value = match request("GET", &format!("{base_url}/jobs"), &api_token, None) {
-                Ok(value) => value,
-                Err(error) if !cancel => return Err(format!("Engine unavailable: {error}")),
-                Err(_) => {
-                    stop_engine(&state);
-                    return Ok(());
-                }
-            };
-            let active: Vec<_> = value["jobs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|job| is_active(job))
-                .filter_map(|job| job["id"].as_str())
-                .collect();
-            if !active.is_empty() && !cancel {
-                return Err("Downloads are still active.".into());
-            }
-            for id in active {
-                let _ = request(
-                    "POST",
-                    &format!("{base_url}/jobs/{id}/cancel"),
-                    &api_token,
-                    Some(json!({})),
-                );
-            }
-            for _ in 0..100 {
-                let Ok(value) = request("GET", &format!("{base_url}/jobs"), &api_token, None)
-                else {
-                    break;
-                };
-                if !value["jobs"]
-                    .as_array()
-                    .is_some_and(|jobs| jobs.iter().any(is_active))
-                {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-        }
-        stop_engine(&state);
-        Ok::<_, String>(())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    tauri::async_runtime::spawn_blocking(move || shutdown_engine_gracefully(&state, cancel))
+        .await
+        .map_err(|e| e.to_string())??;
+    kill_toast_children(app.state::<ToastChildren>().inner());
     app.exit(0);
     Ok(())
 }
@@ -1715,6 +2319,124 @@ Remove-Item -Recurse -Force -LiteralPath $env:INTCLIP_UPDATE_ROOT -ErrorAction S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_prefs_default_to_exit_on_close_and_persist_roundtrip() {
+        let root = temp_desktop_dir("prefs");
+        let defaults = load_desktop_prefs(&root);
+        assert!(!defaults.minimize_to_tray);
+        assert!(defaults.notifications_enabled);
+
+        let updated = DesktopPrefs {
+            minimize_to_tray: true,
+            notifications_enabled: false,
+        };
+        save_desktop_prefs(&root, &updated).unwrap();
+        let reloaded = load_desktop_prefs(&root);
+        assert_eq!(reloaded, updated);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tray_status_summary_formats_active_and_queued_counts() {
+        assert_eq!(
+            format_tray_status(&[]),
+            ("No active downloads".into(), "IntClip".into())
+        );
+        let jobs_dl = vec![
+            json!({ "status": "downloading_segments" }),
+            json!({ "status": "completed" }),
+        ];
+        assert_eq!(
+            format_tray_status(&jobs_dl),
+            ("1 downloading".into(), "IntClip — 1 downloading".into())
+        );
+        let jobs_q = vec![json!({ "status": "queued" }), json!({ "status": "queued" })];
+        assert_eq!(
+            format_tray_status(&jobs_q),
+            ("2 queued".into(), "IntClip — 2 queued".into())
+        );
+        let jobs_both = vec![
+            json!({ "status": "merging" }),
+            json!({ "status": "queued" }),
+            json!({ "status": "error" }),
+        ];
+        assert_eq!(
+            format_tray_status(&jobs_both),
+            (
+                "1 downloading · 1 queued".into(),
+                "IntClip — 1 downloading · 1 queued".into()
+            )
+        );
+    }
+
+    #[test]
+    fn toast_notification_triggers_only_when_backgrounded_on_completion_or_failure() {
+        // Backgrounded transitions from active -> completed/error fire.
+        assert!(should_notify_transition(
+            Some("downloading_segments"),
+            "completed",
+            false,
+            true
+        ));
+        assert!(should_notify_transition(
+            Some("queued"),
+            "error",
+            false,
+            true
+        ));
+        // Foreground window suppresses notifications.
+        assert!(!should_notify_transition(
+            Some("downloading_segments"),
+            "completed",
+            true,
+            true
+        ));
+        // Disabled notifications suppress.
+        assert!(!should_notify_transition(
+            Some("downloading_segments"),
+            "completed",
+            false,
+            false
+        ));
+        // Unseeded (None) or already-terminal or cancelled do not fire.
+        assert!(!should_notify_transition(None, "completed", false, true));
+        assert!(!should_notify_transition(
+            Some("completed"),
+            "completed",
+            false,
+            true
+        ));
+        assert!(!should_notify_transition(
+            Some("downloading_segments"),
+            "cancelled",
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn build_autostart_command_quotes_exe_path_and_adds_flag() {
+        let path = Path::new(r"C:\Program Files\IntClip\intclip-desktop.exe");
+        assert_eq!(
+            format_autostart_value(path),
+            r#""C:\Program Files\IntClip\intclip-desktop.exe" --autostart"#
+        );
+    }
+
+    #[test]
+    fn toast_body_truncates_and_formats_completed_and_failed_messages() {
+        let (title_ok, body_ok) = format_toast_content("completed", "video.mp4", None);
+        assert_eq!(title_ok, "Download completed");
+        assert_eq!(body_ok, "video.mp4");
+
+        let long_err = "x".repeat(150);
+        let (title_err, body_err) = format_toast_content("error", "clip.mp4", Some(&long_err));
+        assert_eq!(title_err, "Download failed");
+        assert!(body_err.starts_with("clip.mp4 — "));
+        assert!(body_err.ends_with('…'));
+        assert!(body_err.chars().count() < 140);
+    }
 
     #[test]
     fn allowed_route_permits_retry_and_cancel_with_valid_ids() {

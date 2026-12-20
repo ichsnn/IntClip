@@ -253,6 +253,24 @@
                   <span>Open Details panel when starting a new download</span>
                 </label>
               </div>
+
+              <div class="settings-section">
+                <h3 class="settings-section-title">Background &amp; Notifications</h3>
+                <label class="checkbox-label">
+                  <input id="setting-minimize-to-tray" type="checkbox">
+                  <span>Minimize to tray on close</span>
+                </label>
+                <label class="checkbox-label">
+                  <input id="setting-start-with-windows" type="checkbox">
+                  <span>Start with Windows</span>
+                </label>
+                <label class="checkbox-label">
+                  <input id="setting-notifications" type="checkbox" checked>
+                  <span>Show Windows notifications when backgrounded</span>
+                </label>
+                <p id="setting-desktop-prefs-feedback" class="settings-feedback" role="status" hidden></p>
+                <p class="settings-note">When minimize to tray is disabled, closing the window exits IntClip and stops the local engine.</p>
+              </div>
             </div>
 
             <div class="settings-panel" data-settings-panel="network" hidden>

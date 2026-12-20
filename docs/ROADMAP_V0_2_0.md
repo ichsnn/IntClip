@@ -106,9 +106,9 @@ Make IntClip feel like a native Windows background utility when paired with the 
   - Trigger native Windows toast notifications on download completion or failure when the window is unfocused or minimized to tray.
 
 ### Verification Checklist
-- [ ] With minimize-to-tray disabled (default), closing the window terminates both `intclip-desktop.exe` and `intclip-engine.exe`.
-- [ ] With minimize-to-tray enabled, closing the window keeps `intclip-engine` and extension SSE connection alive, and **Quit** from the tray menu terminates both cleanly.
-- [ ] Toast notification fires only when backgrounded/unfocused and opens or highlights the relevant download on click.
+- [x] With minimize-to-tray disabled (default), closing the window terminates both `intclip-desktop.exe` and `intclip-engine.exe`.
+- [x] With minimize-to-tray enabled, closing the window keeps `intclip-engine` and extension SSE connection alive, and **Quit** from the tray menu terminates both cleanly.
+- [x] Toast notification fires only when backgrounded/unfocused and opens or highlights the relevant download on click.
 
 ---
 

@@ -309,6 +309,13 @@ button.icon-button.spinning .refresh-icon { animation: spin .65s linear infinite
   box-shadow: inset 3px 0 0 var(--accent);
 }
 .job-row[data-selected=true]:hover { background: rgba(56, 189, 248, .11); }
+@keyframes toast-flash {
+  0% { background: rgba(56, 189, 248, .24); box-shadow: inset 3px 0 0 var(--accent-2); }
+  100% { background: rgba(56, 189, 248, .08); box-shadow: inset 3px 0 0 var(--accent); }
+}
+.job-row.toast-highlight {
+  animation: toast-flash 1.6s ease-out;
+}
 
 /* File cell */
 .file-cell {
@@ -1471,5 +1478,6 @@ dialog.tools-dialog { width: min(500px, 94vw); }
   .job-row { transition: none; }
   .status-pill[data-active=true]::before,
   .loading-spinner,
+  .job-row.toast-highlight,
   button.icon-button.spinning .refresh-icon { animation: none; }
 }
