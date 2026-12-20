@@ -4,6 +4,8 @@ const isTabPlaying = tabId => (playingFramesByTab.get(tabId)?.size || 0) > 0;
 const streamsByTab = new Map();
 const sessionHeadersByTab = new Map();
 let useBrowserSession = false;
+const KNOWN_VIDEO_PAGE_RE = /^https?:\/\/([^/]+\.)?(youtube\.com\/(watch|shorts|live)|youtu\.be\/|vimeo\.com\/\d+|twitch\.tv\/|dailymotion\.com\/video\/|tiktok\.com\/|bilibili\.com\/video\/)/i;
+const SEARCH_ENGINE_PAGE_RE = /^https?:\/\/([^/]+\.)?(google\.[a-z.]+(?:\/(?:$|search|webhp|imghp))|bing\.com\/(?:$|search)|duckduckgo\.com\/|search\.yahoo\.com\/)/i;
 const MAX_STREAMS_PER_TAB = 30;
 const JOB_IDS_KEY = "trackedJobIds";
 const JOBS_KEY = "downloadJobs";
@@ -229,7 +231,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         || null;
       let pageInfo = {};
       if (tab?.url && /^https?:\/\//i.test(tab.url)) {
-        try { pageInfo = (await chrome.tabs.sendMessage(message.tabId, { type: "GET_VIDEO_INFO" })) || {}; } catch { /* Restricted tabs have no content script. */ }
+        try { pageInfo = (await chrome.tabs.sendMessage(message.tabId, { type: "GET_VIDEO_INFO" }, { frameId: 0 })) || {}; } catch { /* Restricted tabs have no content script. */ }
       }
       if (streams.length) {
         try {
@@ -247,8 +249,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       let resultStreams = streams;
       if (!resultStreams.length && tab?.url && /^https?:\/\//i.test(tab.url)) {
-        const isVideoPage = Boolean(pageInfo.hasVideo || pageInfo.videoFrame || pageInfo.poster || isTabPlaying(message.tabId))
-          || /^https?:\/\/([^/]+\.)?(youtube\.com\/(watch|shorts|live)|youtu\.be\/|vimeo\.com\/\d+|twitch\.tv\/|dailymotion\.com\/video\/|tiktok\.com\/|bilibili\.com\/video\/)/i.test(tab.url);
+        const isKnownVideoPage = KNOWN_VIDEO_PAGE_RE.test(tab.url);
+        const isSearchPage = SEARCH_ENGINE_PAGE_RE.test(tab.url);
+        const isVideoPage = isKnownVideoPage || (!isSearchPage && Boolean(pageInfo.hasVideo || pageInfo.videoFrame));
         if (isVideoPage) {
           const posterUrl = pageInfo.poster && /^(https?:|data:image\/)/i.test(pageInfo.poster) ? pageInfo.poster : null;
           resultStreams = [{
@@ -327,7 +330,7 @@ chrome.tabs.onRemoved.addListener(tabId => {
   sessionRemove(`hlsStreams:${tabId}`);
 });
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.status === "loading") {
+  if (changeInfo.status === "loading" || Boolean(changeInfo.url)) {
     playingFramesByTab.delete(tabId);
     streamsByTab.delete(tabId);
     sessionHeadersByTab.delete(tabId);

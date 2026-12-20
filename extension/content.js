@@ -8,12 +8,20 @@
   };
   const playing = new WeakSet();
 
+  const isPlayableVideo = (v) => {
+    if (!v) return false;
+    const hasSource = Boolean(v.currentSrc || v.src || v.querySelector("source[src]") || v.readyState >= 2);
+    if (!hasSource) return false;
+    const rect = v.getBoundingClientRect();
+    return (v.videoWidth >= 160 && v.videoHeight >= 90) || (rect.width >= 160 && rect.height >= 90);
+  };
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type !== "GET_VIDEO_INFO") return;
-    const video = [...document.querySelectorAll("video")].find(v => v.currentSrc || v.src) || document.querySelector("video");
-    // Let the top frame or a frame that actually hosts a <video> answer first.
+    const video = [...document.querySelectorAll("video")].find(isPlayableVideo) || null;
+    // Let the top frame or a frame that actually hosts a playable <video> answer first.
     if (window !== window.top && !video) return;
-    const title = video?.getAttribute("title") || video?.getAttribute("aria-label") || document.querySelector('meta[property="og:title"]')?.content || document.title;
+    const title = document.querySelector('meta[property="og:title"]')?.content || document.title || video?.getAttribute("title") || video?.getAttribute("aria-label") || "";
     const rawPoster = video?.poster || document.querySelector('meta[property="og:image"]')?.content || null;
     let poster = null;
     try { if (rawPoster) poster = new URL(rawPoster, location.href).href; } catch { /* Ignore malformed poster URLs. */ }
@@ -34,6 +42,7 @@
     if (video.__hlsDetectAttached) return;
     video.__hlsDetectAttached = true;
     video.addEventListener("playing", () => {
+      if (!isPlayableVideo(video)) return;
       playing.add(video);
       notify("VIDEO_PLAYING");
     }, true);
