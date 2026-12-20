@@ -165,15 +165,15 @@ function refreshStreams(manual = false) {
           thumbnail.append(img);
         } else thumbnail.classList.add("no-thumbnail");
         const detail = document.createElement("div"); detail.className = "card-detail";
-        const title = document.createElement("strong"); title.className = "video-title"; title.textContent = item.title || "HLS video"; title.title = title.textContent;
-        const meta = document.createElement("span"); meta.className = "stream-meta"; meta.textContent = hostOf(item.url);
-        const url = document.createElement("span"); url.className = "stream-url"; url.textContent = item.url; url.title = item.url;
         let qualityState = qualityCache.get(item.url);
         if (!qualityState) {
           qualityState = { loading: true, qualities: [], selected: null };
           qualityCache.set(item.url, qualityState);
           loadQualityOptions(item);
         }
+        const title = document.createElement("strong"); title.className = "video-title"; title.textContent = qualityState.title || item.title || "HLS video"; title.title = title.textContent;
+        const meta = document.createElement("span"); meta.className = "stream-meta"; meta.textContent = hostOf(item.url);
+        const url = document.createElement("span"); url.className = "stream-url"; url.textContent = item.url; url.title = item.url;
         const needsYtdlp = requiresYtdlp(item, qualityState);
         const ytdlpMissing = needsYtdlp && ytdlpAvailable === false;
         if (streamIndex < 3 && item.sourceType !== "web" && !thumbnailCache.has(item.url) && !thumbnailRequests.has(item.url)) loadPlaylistThumbnail(item);
@@ -242,6 +242,7 @@ function loadQualityOptions(item) {
     state.qualities = data.qualities || [];
     state.selectedId = data.selectedId;
     if (data.sourceType) state.sourceType = data.sourceType;
+    if (typeof data.title === "string" && data.title.trim()) state.title = data.title.trim();
     if (data.thumbnail && !thumbnailCache.has(url)) thumbnailCache.set(url, data.thumbnail);
   })().catch(error => {
     const state = qualityCache.get(url);
@@ -397,7 +398,7 @@ async function startDownload(item, button) {
         url: item.url,
         sourceType: qualityState?.sourceType || item.sourceType,
         concurrency: Number(settings.workerCount) || 8,
-        outputName: item.title || "HLS video",
+        outputName: qualityState?.title || item.title || "HLS video",
         qualityId,
         qualityLabel: selectedChoice?.label || undefined,
         useProxy: settings.networkRoute === "proxy",

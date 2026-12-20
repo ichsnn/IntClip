@@ -16,12 +16,31 @@
     return (v.videoWidth >= 160 && v.videoHeight >= 90) || (rect.width >= 160 && rect.height >= 90);
   };
 
+  const extractPageTitle = (video) => {
+    const clean = (raw) => String(raw || "").trim();
+    const host = location.hostname.toLowerCase();
+    if (host === "youtube.com" || host.endsWith(".youtube.com")) {
+      const watchTitle = clean(document.querySelector("ytd-watch-metadata h1, #title h1")?.textContent);
+      if (watchTitle && watchTitle.toLowerCase() !== "youtube") return watchTitle;
+      const docTitle = clean(document.title)
+        .replace(/^\(\d+\)\s+/, "")
+        .replace(/\s+-\s+YouTube$/i, "")
+        .trim();
+      if (docTitle && docTitle.toLowerCase() !== "youtube") return docTitle;
+    }
+    const docTitle = clean(document.title);
+    if (docTitle) return docTitle;
+    const ogTitle = clean(document.querySelector('meta[property="og:title"]')?.content);
+    if (ogTitle) return ogTitle;
+    return clean(video?.getAttribute("title") || video?.getAttribute("aria-label"));
+  };
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type !== "GET_VIDEO_INFO") return;
     const video = [...document.querySelectorAll("video")].find(isPlayableVideo) || null;
     // Let the top frame or a frame that actually hosts a playable <video> answer first.
     if (window !== window.top && !video) return;
-    const title = document.querySelector('meta[property="og:title"]')?.content || document.title || video?.getAttribute("title") || video?.getAttribute("aria-label") || "";
+    const title = extractPageTitle(video);
     const rawPoster = video?.poster || document.querySelector('meta[property="og:image"]')?.content || null;
     let poster = null;
     try { if (rawPoster) poster = new URL(rawPoster, location.href).href; } catch { /* Ignore malformed poster URLs. */ }
