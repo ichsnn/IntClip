@@ -416,7 +416,10 @@ fn allowed_route(method: &str, path: &str) -> bool {
         | ("POST", "/qualities" | "/thumbnail" | "/download" | "/settings") => true,
         ("POST", path) => path
             .strip_prefix("/jobs/")
-            .and_then(|id| id.strip_suffix("/cancel"))
+            .and_then(|rest| {
+                rest.strip_suffix("/cancel")
+                    .or_else(|| rest.strip_suffix("/retry"))
+            })
             .is_some_and(valid_id),
         _ => false,
     }
@@ -1712,6 +1715,17 @@ Remove-Item -Recurse -Force -LiteralPath $env:INTCLIP_UPDATE_ROOT -ErrorAction S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allowed_route_permits_retry_and_cancel_with_valid_ids() {
+        assert!(allowed_route("POST", "/jobs/12345-abc/cancel"));
+        assert!(allowed_route("POST", "/jobs/12345-abc/retry"));
+        assert!(!allowed_route("POST", "/jobs/../evil/retry"));
+        assert!(!allowed_route("POST", "/jobs/bad!id/retry"));
+        assert!(!allowed_route("GET", "/jobs/12345-abc/retry"));
+        assert!(allowed_route("GET", "/settings"));
+        assert!(allowed_route("POST", "/settings"));
+    }
 
     #[test]
     fn parses_and_compares_semver() {

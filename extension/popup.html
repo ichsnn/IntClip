@@ -41,6 +41,10 @@
     <div class="settings-card">
       <label for="workers">Parallel workers</label>
       <select id="workers"><option>4</option><option selected>8</option><option>12</option><option>16</option><option>24</option><option>32</option></select>
+      <label for="maxConcurrent">Max concurrent downloads</label>
+      <select id="maxConcurrent"><option>1</option><option selected>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select>
+      <label for="speedLimit">Speed limit (KB/s per download, 0 = unlimited)</label>
+      <input id="speedLimit" class="number-input" type="number" min="0" max="1000000" step="50" value="0" inputmode="numeric">
       <label for="route">Network connection</label>
       <select id="route"><option value="direct">Direct connection</option><option value="proxy">Use engine proxy (fail closed)</option></select>
       <label class="session-option"><input id="useBrowserSession" type="checkbox"> Use browser session for protected streams</label>

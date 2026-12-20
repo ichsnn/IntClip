@@ -1,8 +1,18 @@
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const JOB_SCHEMA_VERSION: u32 = 1;
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 2;
+pub const MIN_MAX_CONCURRENT_JOBS: usize = 1;
+pub const MAX_MAX_CONCURRENT_JOBS: usize = 6;
+pub const DEFAULT_SPEED_LIMIT_KBPS: u64 = 0;
+pub const MAX_SPEED_LIMIT_KBPS: u64 = 1_000_000;
+
+fn default_max_concurrent_jobs() -> usize {
+    DEFAULT_MAX_CONCURRENT_JOBS
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,6 +87,10 @@ pub struct AppConfig {
     pub concurrency: usize,
     pub output_dir: Option<String>,
     pub route: NetworkRoute,
+    #[serde(default = "default_max_concurrent_jobs")]
+    pub max_concurrent_jobs: usize,
+    #[serde(default)]
+    pub speed_limit_kbps: u64,
 }
 
 impl Default for AppConfig {
@@ -86,7 +100,82 @@ impl Default for AppConfig {
             concurrency: 8,
             output_dir: None,
             route: NetworkRoute::Direct,
+            max_concurrent_jobs: DEFAULT_MAX_CONCURRENT_JOBS,
+            speed_limit_kbps: DEFAULT_SPEED_LIMIT_KBPS,
         }
+    }
+}
+
+/// Deterministic FIFO scheduler enforcing max concurrent active runs
+/// while preventing overlapping runs for the same job ID.
+#[derive(Debug, Clone)]
+pub struct FifoQueue {
+    max_concurrent: usize,
+    active_runs: HashMap<u64, String>,
+    pending: VecDeque<(String, u64)>,
+}
+
+impl FifoQueue {
+    pub fn new(max_concurrent: usize) -> Self {
+        Self {
+            max_concurrent: max_concurrent.clamp(MIN_MAX_CONCURRENT_JOBS, MAX_MAX_CONCURRENT_JOBS),
+            active_runs: HashMap::new(),
+            pending: VecDeque::new(),
+        }
+    }
+
+    pub fn max_concurrent(&self) -> usize {
+        self.max_concurrent
+    }
+
+    pub fn set_max_concurrent(&mut self, max_concurrent: usize) {
+        self.max_concurrent = max_concurrent.clamp(MIN_MAX_CONCURRENT_JOBS, MAX_MAX_CONCURRENT_JOBS);
+    }
+
+    pub fn enqueue(&mut self, job_id: impl Into<String>, run_id: u64) {
+        self.pending.push_back((job_id.into(), run_id));
+    }
+
+    pub fn next_dispatchable(&mut self) -> Option<(String, u64)> {
+        if self.active_runs.len() >= self.max_concurrent {
+            return None;
+        }
+        let pos = self
+            .pending
+            .iter()
+            .position(|(job_id, _)| !self.is_active_job(job_id))?;
+        let (job_id, run_id) = self.pending.remove(pos)?;
+        self.active_runs.insert(run_id, job_id.clone());
+        Some((job_id, run_id))
+    }
+
+    pub fn finish(&mut self, run_id: u64) -> Option<String> {
+        self.active_runs.remove(&run_id)
+    }
+
+    pub fn cancel_queued(&mut self, job_id: &str) -> Vec<u64> {
+        let mut removed = Vec::new();
+        self.pending.retain(|(id, run_id)| {
+            if id == job_id {
+                removed.push(*run_id);
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active_runs.len()
+    }
+
+    pub fn queued_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn is_active_job(&self, job_id: &str) -> bool {
+        self.active_runs.values().any(|active_id| active_id == job_id)
     }
 }
 
@@ -236,6 +325,29 @@ impl Job {
         }
         Ok(())
     }
+
+    pub fn requeue(&mut self) -> Result<(), CoreError> {
+        if !matches!(self.status, JobStatus::Error | JobStatus::Cancelled) {
+            return Err(CoreError::InvalidTransition {
+                from: self.status,
+                to: JobStatus::Queued,
+            });
+        }
+        self.status = JobStatus::Queued;
+        self.phase = JobStatus::Queued.as_str().to_owned();
+        self.progress = 0;
+        self.started_at_ms = None;
+        self.finished_at_ms = None;
+        self.speed_bytes_per_sec = None;
+        self.elapsed_ms = None;
+        self.downloaded_bytes = 0;
+        self.error = None;
+        self.output = None;
+        self.completed_segments = None;
+        self.total_segments = None;
+        self.updated_at_ms = now_ms();
+        Ok(())
+    }
 }
 
 fn now_ms() -> u64 {
@@ -301,5 +413,124 @@ mod tests {
         assert!(value.get("createdAtMs").is_none());
         assert!(value.get("created_at_ms").is_none());
         assert_eq!(value["output"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn fifo_queue_enforces_order_and_releases_slots_on_finish() {
+        let mut q = FifoQueue::new(2);
+        q.enqueue("j1", 1);
+        q.enqueue("j2", 2);
+        q.enqueue("j3", 3);
+
+        assert_eq!(q.next_dispatchable(), Some(("j1".into(), 1)));
+        assert_eq!(q.next_dispatchable(), Some(("j2".into(), 2)));
+        assert_eq!(q.next_dispatchable(), None);
+        assert_eq!(q.active_count(), 2);
+        assert_eq!(q.queued_count(), 1);
+
+        assert_eq!(q.finish(1), Some("j1".into()));
+        assert_eq!(q.next_dispatchable(), Some(("j3".into(), 3)));
+        assert_eq!(q.active_count(), 2);
+        assert_eq!(q.queued_count(), 0);
+    }
+
+    #[test]
+    fn fifo_queue_cancel_queued_removes_job_without_blocking_others() {
+        let mut q = FifoQueue::new(1);
+        q.enqueue("j1", 1);
+        q.enqueue("j2", 2);
+        q.enqueue("j3", 3);
+
+        assert_eq!(q.next_dispatchable(), Some(("j1".into(), 1)));
+        assert_eq!(q.cancel_queued("j2"), vec![2]);
+        assert_eq!(q.queued_count(), 1);
+
+        assert_eq!(q.finish(1), Some("j1".into()));
+        assert_eq!(q.next_dispatchable(), Some(("j3".into(), 3)));
+        assert_eq!(q.queued_count(), 0);
+    }
+
+    #[test]
+    fn fifo_queue_prevents_overlapping_runs_for_same_job_id() {
+        let mut q = FifoQueue::new(2);
+        q.enqueue("j1", 1);
+        assert_eq!(q.next_dispatchable(), Some(("j1".into(), 1)));
+
+        // Rapid retry of j1 while run 1 is still unwinding must wait, while j2 may run.
+        q.enqueue("j1", 2);
+        q.enqueue("j2", 3);
+        assert_eq!(q.next_dispatchable(), Some(("j2".into(), 3)));
+        assert_eq!(q.next_dispatchable(), None);
+
+        assert_eq!(q.finish(1), Some("j1".into()));
+        assert_eq!(q.next_dispatchable(), Some(("j1".into(), 2)));
+    }
+
+    #[test]
+    fn fifo_queue_dynamic_limit_increase_allows_immediate_dispatch() {
+        let mut q = FifoQueue::new(1);
+        q.enqueue("j1", 1);
+        q.enqueue("j2", 2);
+        q.enqueue("j3", 3);
+
+        assert_eq!(q.next_dispatchable(), Some(("j1".into(), 1)));
+        assert_eq!(q.next_dispatchable(), None);
+
+        q.set_max_concurrent(3);
+        assert_eq!(q.max_concurrent(), 3);
+        assert_eq!(q.next_dispatchable(), Some(("j2".into(), 2)));
+        assert_eq!(q.next_dispatchable(), Some(("j3".into(), 3)));
+        assert_eq!(q.next_dispatchable(), None);
+
+        // Bounds clamped to 1..=6.
+        q.set_max_concurrent(0);
+        assert_eq!(q.max_concurrent(), MIN_MAX_CONCURRENT_JOBS);
+        q.set_max_concurrent(99);
+        assert_eq!(q.max_concurrent(), MAX_MAX_CONCURRENT_JOBS);
+    }
+
+    #[test]
+    fn job_requeue_resets_failed_and_cancelled_jobs_only() {
+        let mut failed = Job::new("j-fail", "hls", "clip.mp4");
+        failed.transition(JobStatus::DownloadingPlaylist).unwrap();
+        failed.error = Some("network failed".into());
+        failed.downloaded_bytes = 4096;
+        failed.transition(JobStatus::Error).unwrap();
+        failed.requeue().unwrap();
+        assert_eq!(failed.status, JobStatus::Queued);
+        assert_eq!(failed.phase, "queued");
+        assert_eq!(failed.progress, 0);
+        assert_eq!(failed.downloaded_bytes, 0);
+        assert!(failed.started_at_ms.is_none());
+        assert!(failed.finished_at_ms.is_none());
+        assert!(failed.error.is_none());
+
+        let mut cancelled = Job::new("j-cancel", "hls", "clip.mp4");
+        cancelled.transition(JobStatus::Cancelled).unwrap();
+        cancelled.requeue().unwrap();
+        assert_eq!(cancelled.status, JobStatus::Queued);
+
+        let mut queued = Job::new("j-queued", "hls", "clip.mp4");
+        assert!(matches!(
+            queued.requeue(),
+            Err(CoreError::InvalidTransition {
+                from: JobStatus::Queued,
+                to: JobStatus::Queued
+            })
+        ));
+
+        let mut completed = Job::new("j-done", "hls", "clip.mp4");
+        completed.transition(JobStatus::DownloadingPlaylist).unwrap();
+        completed.transition(JobStatus::DownloadingSegments).unwrap();
+        completed.transition(JobStatus::Merging).unwrap();
+        completed.transition(JobStatus::Remuxing).unwrap();
+        completed.transition(JobStatus::Completed).unwrap();
+        assert!(matches!(
+            completed.requeue(),
+            Err(CoreError::InvalidTransition {
+                from: JobStatus::Completed,
+                to: JobStatus::Queued
+            })
+        ));
     }
 }

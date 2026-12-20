@@ -32,6 +32,8 @@ let selectedId = null;
 let settingsOpen = false;
 let activeSettingsTab = "downloads";
 let downloadDir = "";
+let maxConcurrentJobs = 2;
+let speedLimitKBps = 0;
 let deleteIds = [];
 let lastCheckedId = null;
 let addFetchSeq = 0;
@@ -54,6 +56,17 @@ const message = text => {
 };
 
 const active = job => !["completed", "error", "cancelled"].includes(job.status);
+const canRetry = job => ["error", "cancelled"].includes(job.status) && job.canRetry !== false;
+
+async function retryJob(id) {
+  if (!id) return;
+  try {
+    await call("POST", `/jobs/${id}/retry`, {});
+    await refreshJobs();
+  } catch (error) {
+    message(error);
+  }
+}
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -169,6 +182,9 @@ function pluralFiles(count) {
 }
 
 function buildRowSubtitle(job) {
+  if (job.status === "queued") {
+    return { text: "Waiting in queue…", isError: false };
+  }
   if (active(job)) {
     const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 0)));
     const parts = [`${pct}%`];
@@ -245,6 +261,7 @@ function selectJob(id) {
 
 const iconPaths = {
   play: "M8 5l12 7-12 7z",
+  retry: "M21 12a9 9 0 1 1-2.64-6.36L21 8M21 3v5h-5",
   folder: "M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
   delete: "M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"
 };
@@ -344,7 +361,12 @@ function syncSelectionUI() {
     .map(id => jobs.find(item => item.id === id))
     .filter(Boolean);
   const activeCount = selectedJobs.filter(active).length;
+  const retryableCount = selectedJobs.filter(canRetry).length;
   const deletableCount = selectedJobs.length - activeCount;
+
+  const retryBtn = byId("bulk-retry");
+  retryBtn.hidden = retryableCount === 0;
+  retryBtn.textContent = retryableCount === 1 ? "Retry (1)" : `Retry (${retryableCount})`;
 
   const cancelBtn = byId("bulk-cancel");
   cancelBtn.hidden = activeCount === 0;
@@ -378,10 +400,12 @@ function renderSelection() {
 
   byId("detail-name").textContent = job.fileName || "Download";
   const viewStatus = displayStatus(job);
+  const isActive = active(job);
+  const isQueued = job.status === "queued";
   const status = byId("detail-status");
   status.textContent = formatStatus(viewStatus);
   status.dataset.status = viewStatus;
-  status.dataset.active = String(active(job));
+  status.dataset.active = String(isActive && !isQueued);
 
   const pct = Math.max(0, Math.min(100, Number(job.progress) || 0));
   const progress = byId("detail-progress");
@@ -390,14 +414,14 @@ function renderSelection() {
   byId("detail-progress-value").textContent = `${Math.round(pct)}%`;
   byId("detail-progress-label").textContent = viewStatus === "missing"
     ? "File missing"
-    : job.status === "completed" ? "Completed" : "Progress";
+    : isQueued ? "Queued" : job.status === "completed" ? "Completed" : "Progress";
 
   const date = job.createdAt ? new Date(job.createdAt).toLocaleString() : "—";
   const fields = [
     ["Added", date],
     ["Size", formatSize(job.fileSize ?? job.output?.sizeBytes)],
     ["Downloaded", formatSize(job.downloadedBytes)],
-    ["Speed", active(job) ? `${formatSize(job.speedBytesPerSec || 0)}/s` : "—"],
+    ["Speed", isActive && !isQueued ? `${formatSize(job.speedBytesPerSec || 0)}/s` : "—"],
     ["Segments", job.sourceType === "web" && !job.totalSegments ? "—" : `${job.completedSegments || 0} / ${job.totalSegments || 0}`],
     ["Quality", job.qualityLabel || "—"],
     ["Connection", job.route || "—"],
@@ -412,7 +436,8 @@ function renderSelection() {
   byId("detail-error").hidden = !job.error;
   byId("detail-error").textContent = job.error || "";
 
-  const isActive = active(job);
+  const retryable = canRetry(job);
+  byId("detail-retry").hidden = !retryable;
   byId("detail-play").hidden = !job.fileAvailable;
   byId("show-folder").hidden = !job.fileAvailable;
   byId("detail-delete").hidden = isActive;
@@ -492,6 +517,7 @@ function renderJobs() {
 
       const actions = element("div", undefined, "row-actions");
       actions.append(
+        rowAction("retry", "Retry download", () => retryJob(job.id)),
         rowAction("play", "Play video", () => invoke("play_job", { id: job.id })),
         rowAction("folder", "Show in folder", () => invoke("show_in_folder", { id: job.id })),
         rowAction("delete", "Delete download", () => openDelete(job.id))
@@ -511,9 +537,17 @@ function renderJobs() {
     row.dataset.selected = String(selectedId === job.id);
     row.querySelector(".file-cell").setAttribute("aria-pressed", String(selectedId === job.id));
 
-    const buttons = row.querySelectorAll(".row-action");
-    buttons[0].disabled = buttons[1].disabled = !job.fileAvailable;
-    buttons[2].disabled = isActive;
+    const retryable = canRetry(job);
+    const isQueued = job.status === "queued";
+    const retryBtn = row.querySelector(".row-action.retry");
+    const playBtn = row.querySelector(".row-action.play");
+    const folderBtn = row.querySelector(".row-action.folder");
+    const deleteBtn = row.querySelector(".row-action.delete");
+    retryBtn.hidden = !retryable;
+    playBtn.hidden = retryable;
+    folderBtn.hidden = retryable;
+    playBtn.disabled = folderBtn.disabled = !job.fileAvailable;
+    deleteBtn.disabled = isActive;
 
     const nameEl = row.querySelector(".file-name");
     nameEl.textContent = fileName;
@@ -528,14 +562,14 @@ function renderJobs() {
     subEl.classList.toggle("error-text", sub.isError);
 
     const progEl = row.querySelector(".row-progress");
-    progEl.hidden = !isActive;
-    if (isActive) progEl.value = Math.max(0, Math.min(100, Number(job.progress) || 0));
+    progEl.hidden = !isActive || isQueued;
+    if (isActive && !isQueued) progEl.value = Math.max(0, Math.min(100, Number(job.progress) || 0));
 
     const viewStatus = displayStatus(job);
     const pill = row.querySelector(".status-pill");
     pill.textContent = formatStatus(viewStatus);
     pill.dataset.status = viewStatus;
-    pill.dataset.active = String(isActive);
+    pill.dataset.active = String(isActive && !isQueued);
 
     row.querySelector(".size").textContent = formatSize(job.fileSize ?? job.output?.sizeBytes);
     paintThumbnail(row.querySelector(".thumbnail"), job.id);
@@ -743,8 +777,68 @@ async function refreshHealth() {
   return health;
 }
 
+function setQueueFeedback(text, variant) {
+  const el = byId("setting-queue-feedback");
+  if (!el) return;
+  if (!text) {
+    el.hidden = true;
+    el.textContent = "";
+    el.classList.remove("ok", "error");
+    return;
+  }
+  el.textContent = text;
+  el.classList.remove("ok", "error");
+  if (variant) el.classList.add(variant);
+  el.hidden = false;
+}
+
+function applyEngineSettingsSnapshot(data) {
+  if (!data) return;
+  if (typeof data.outputDir === "string" && data.outputDir) {
+    downloadDir = data.outputDir;
+  }
+  if (Number.isInteger(data.maxConcurrentJobs)) {
+    maxConcurrentJobs = Math.max(1, Math.min(6, data.maxConcurrentJobs));
+  }
+  if (typeof data.speedLimitKBps === "number" && Number.isFinite(data.speedLimitKBps)) {
+    speedLimitKBps = Math.max(0, Math.min(1_000_000, Math.round(data.speedLimitKBps)));
+  }
+}
+
+async function refreshEngineSettings() {
+  if (!online) return null;
+  const data = await call("GET", "/settings");
+  applyEngineSettingsSnapshot(data);
+  return data;
+}
+
+async function updateQueueSettings(patch, okMessage) {
+  if (!online) return;
+  try {
+    const res = await call("POST", "/settings", patch);
+    applyEngineSettingsSnapshot(res);
+    syncSettingsUI();
+    setQueueFeedback(okMessage, "ok");
+  } catch (error) {
+    syncSettingsUI();
+    setQueueFeedback(String(error), "error");
+  }
+}
+
 function syncSettingsUI() {
   byId("setting-workers").value = String(settings.workerCount);
+  byId("setting-max-concurrent").value = String(maxConcurrentJobs);
+  byId("setting-max-concurrent").disabled = !online;
+  const speedInput = byId("setting-speed-limit");
+  if (document.activeElement !== speedInput) {
+    speedInput.value = String(speedLimitKBps);
+  }
+  speedInput.disabled = !online;
+  document.querySelectorAll(".speed-preset-btn").forEach(btn => {
+    const preset = Number(btn.dataset.speedPreset);
+    btn.classList.toggle("active", preset === speedLimitKBps);
+    btn.disabled = !online;
+  });
   byId("setting-route").value = settings.defaultRoute;
   byId("setting-remember-filters").checked = settings.rememberFilters;
   byId("setting-auto-select").checked = settings.autoSelectNew;
@@ -1115,12 +1209,13 @@ async function openSettingsView() {
   byId("settings-view").hidden = false;
   setSettingsTab(activeSettingsTab);
   setDirFeedback("");
+  setQueueFeedback("");
   renderSelection();
   if (online) {
     try {
       const [health, engineSettings] = await Promise.all([
         refreshHealth(),
-        call("GET", "/settings").catch(() => null)
+        refreshEngineSettings().catch(() => null)
       ]);
       downloadDir = engineSettings?.outputDir || health?.outputDir || downloadDir;
     } catch { /* keep previous state */ }
@@ -1408,6 +1503,34 @@ byId("setting-workers").addEventListener("change", event => {
   settings.workerCount = Number(event.target.value) || DEFAULT_SETTINGS.workerCount;
   saveSettings();
 });
+byId("setting-max-concurrent").addEventListener("change", event => {
+  const next = Math.max(1, Math.min(6, Math.round(Number(event.target.value) || 2)));
+  updateQueueSettings({ maxConcurrentJobs: next }, `Max concurrent downloads set to ${next}.`);
+});
+byId("setting-speed-limit").addEventListener("keydown", event => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    event.target.blur();
+  }
+});
+byId("setting-speed-limit").addEventListener("change", event => {
+  const raw = Math.round(Number(event.target.value));
+  const next = Number.isFinite(raw) ? Math.max(0, Math.min(1_000_000, raw)) : speedLimitKBps;
+  event.target.value = String(next);
+  updateQueueSettings(
+    { speedLimitKBps: next },
+    next === 0 ? "Speed limit removed (unlimited)." : `Speed limit set to ${next} KB/s per download.`
+  );
+});
+document.querySelectorAll(".speed-preset-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const next = Math.max(0, Math.min(1_000_000, Number(btn.dataset.speedPreset) || 0));
+    updateQueueSettings(
+      { speedLimitKBps: next },
+      next === 0 ? "Speed limit removed (unlimited)." : `Speed limit set to ${next} KB/s per download.`
+    );
+  });
+});
 byId("setting-route").addEventListener("change", event => {
   settings.defaultRoute = event.target.value === "proxy" ? "proxy" : "direct";
   byId("setting-ip").textContent = "Not checked";
@@ -1574,10 +1697,15 @@ byId("settings-reset").addEventListener("click", async () => {
   saveFilters();
   byId("setting-ip").textContent = "Not checked";
   setDirFeedback("");
+  setQueueFeedback("");
   if (online) {
     try {
-      const res = await call("POST", "/settings", { outputDir: null });
-      downloadDir = res?.outputDir || downloadDir;
+      const res = await call("POST", "/settings", {
+        outputDir: null,
+        maxConcurrentJobs: 2,
+        speedLimitKBps: 0
+      });
+      applyEngineSettingsSnapshot(res);
     } catch (error) {
       setDirFeedback(String(error), "error");
     }
@@ -1641,6 +1769,22 @@ byId("bulk-clear").addEventListener("click", () => {
 byId("bulk-delete").addEventListener("click", () => {
   openDelete([...checkedIds]);
 });
+byId("bulk-retry").addEventListener("click", async () => {
+  const targets = [...checkedIds]
+    .map(id => jobs.find(item => item.id === id))
+    .filter(job => job && canRetry(job));
+  if (!targets.length) return;
+  const btn = byId("bulk-retry");
+  btn.disabled = true;
+  const errors = [];
+  for (const job of targets) {
+    try { await call("POST", `/jobs/${job.id}/retry`, {}); }
+    catch (error) { errors.push(String(error)); }
+  }
+  btn.disabled = false;
+  if (errors.length) message(errors[0]);
+  await refreshJobs();
+});
 byId("bulk-cancel").addEventListener("click", async () => {
   const targets = [...checkedIds]
     .map(id => jobs.find(item => item.id === id))
@@ -1687,6 +1831,14 @@ byId("delete-confirm").addEventListener("click", async () => {
 });
 
 byId("close-details").addEventListener("click", () => selectJob(null));
+byId("detail-retry").addEventListener("click", async () => {
+  const id = selectedId;
+  if (!id) return;
+  const btn = byId("detail-retry");
+  btn.disabled = true;
+  try { await retryJob(id); }
+  finally { btn.disabled = false; }
+});
 byId("detail-play").addEventListener("click", async () => {
   const id = selectedId;
   if (!id) return;
@@ -1791,7 +1943,10 @@ async function initialize() {
     byId("engine-status").title = url;
     byId("engine-status").classList.add("online");
     try {
-      await refreshHealth();
+      await Promise.all([
+        refreshHealth(),
+        refreshEngineSettings().catch(() => null)
+      ]);
     } catch {
       engineHealth = null;
       proxyConfigured = false;

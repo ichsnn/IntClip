@@ -87,9 +87,9 @@ Give users deterministic control over concurrent jobs, network bandwidth, and fa
   - Add `Queued` status pill styling and **Retry** actions on list rows, Details sidebar, and bulk action bar.
 
 ### Verification Checklist
-- [ ] Unit tests for FIFO queue ordering, slot release on completion/failure, and cancelling a `Queued` job.
-- [ ] Rate-limiter test verifying cancellation still interrupts throttled downloads promptly.
-- [ ] Retry test confirming cross-restart retry works for regular jobs without exposing `sourceUrl` in API responses or persisting browser-session headers.
+- [x] Unit tests for FIFO queue ordering, slot release on completion/failure, and cancelling a `Queued` job.
+- [x] Rate-limiter test verifying cancellation still interrupts throttled downloads promptly.
+- [x] Retry test confirming cross-restart retry works for regular jobs without exposing `sourceUrl` in API responses or persisting browser-session headers.
 
 ---
 

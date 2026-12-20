@@ -108,6 +108,7 @@
       <div id="bulk-bar" class="bulk-bar" role="region" aria-label="Bulk actions" hidden>
         <span id="bulk-count" class="bulk-count"></span>
         <div class="bulk-actions">
+          <button id="bulk-retry" class="primary" type="button" hidden>Retry</button>
           <button id="bulk-cancel" class="cancel-btn" type="button" hidden>Cancel active</button>
           <button id="bulk-delete" class="danger-outline" type="button" hidden>Delete</button>
           <button id="bulk-clear" class="subtle-btn" type="button">Clear</button>
@@ -183,6 +184,44 @@
                   <p id="setting-dir-feedback" class="settings-feedback" role="status" hidden></p>
                   <p class="settings-note">Applies to new downloads from both the desktop app and browser extension.</p>
                 </div>
+              </div>
+
+              <div class="settings-section">
+                <h3 class="settings-section-title">Queue &amp; Speed</h3>
+                <div class="form-grid">
+                  <div class="form-field">
+                    <label for="setting-max-concurrent">Max concurrent downloads</label>
+                    <div class="select-wrap full-width">
+                      <select id="setting-max-concurrent">
+                        <option value="1">1</option>
+                        <option value="2" selected>2</option>
+                        <option value="3">3</option>
+                        <option value="4">4</option>
+                        <option value="5">5</option>
+                        <option value="6">6</option>
+                      </select>
+                      <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="m6 9 6 6 6-6"/>
+                      </svg>
+                    </div>
+                  </div>
+                  <div class="form-field">
+                    <label for="setting-speed-limit">Speed limit (per download)</label>
+                    <div class="unit-input-wrap">
+                      <input id="setting-speed-limit" class="text-input" type="number" min="0" max="1000000" step="50" value="0" inputmode="numeric">
+                      <span class="unit-suffix" aria-hidden="true">KB/s</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="speed-presets" role="group" aria-label="Speed limit presets">
+                  <button class="speed-preset-btn" type="button" data-speed-preset="0">Unlimited</button>
+                  <button class="speed-preset-btn" type="button" data-speed-preset="500">500 KB/s</button>
+                  <button class="speed-preset-btn" type="button" data-speed-preset="1024">1 MB/s</button>
+                  <button class="speed-preset-btn" type="button" data-speed-preset="2048">2 MB/s</button>
+                  <button class="speed-preset-btn" type="button" data-speed-preset="5120">5 MB/s</button>
+                </div>
+                <p id="setting-queue-feedback" class="settings-feedback" role="status" hidden></p>
+                <p class="settings-note">0 = unlimited. Applies per active download for both HLS and yt-dlp.</p>
               </div>
 
               <div class="settings-section">
@@ -408,6 +447,13 @@
           <p id="detail-error" class="error-banner" hidden></p>
         </div>
         <div id="detail-actions" class="detail-actions" hidden>
+          <button id="detail-retry" class="primary" type="button" hidden>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/>
+              <path d="M21 3v5h-5"/>
+            </svg>
+            Retry
+          </button>
           <button id="detail-play" class="primary" type="button" hidden>
             <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
               <path fill="currentColor" d="M4.5 3.6c0-.8.87-1.3 1.56-.88l7.06 4.4c.65.4.65 1.36 0 1.76l-7.06 4.4c-.69.43-1.56-.07-1.56-.88z"/>

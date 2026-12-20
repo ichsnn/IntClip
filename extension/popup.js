@@ -12,7 +12,8 @@ const launching = new Set();
 let toastTimer = null;
 let streamRefreshPromise = null;
 let ytdlpAvailable = null;
-let eventSource = null;
+let sseAbortController = null;
+let sseReconnectTimer = null;
 let sseConnected = false;
 const DEFAULTS = { workerCount: 8, networkRoute: "proxy", useBrowserSession: false };
 const UPDATE_INFO_KEY = "extensionUpdateInfo";
@@ -27,6 +28,55 @@ const qualityCache = new Map();
 const qualityRequests = new Map();
 const thumbnailCache = new Map();
 const thumbnailRequests = new Map();
+const historyThumbCache = new Map();
+const historyThumbRequests = new Map();
+
+function loadHistoryThumbnail(jobId, thumbEl) {
+  const cached = historyThumbCache.get(jobId);
+  if (typeof cached === "string") {
+    const img = document.createElement("img");
+    img.alt = "";
+    img.src = cached;
+    img.addEventListener("error", () => {
+      img.remove();
+      thumbEl.classList.add("no-thumbnail");
+    }, { once: true });
+    thumbEl.replaceChildren(img);
+    return;
+  }
+  if (cached === null) {
+    thumbEl.classList.add("no-thumbnail");
+    return;
+  }
+  thumbEl.classList.add("no-thumbnail");
+  if (historyThumbRequests.has(jobId)) return;
+  const req = apiFetch(`/jobs/${jobId}/thumbnail`)
+    .then(async response => {
+      if (!response.ok) throw new Error();
+      const blob = await response.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      historyThumbCache.set(jobId, objectUrl);
+      const live = document.querySelector(`.history-thumb[data-job-id="${jobId}"]`);
+      if (live) {
+        live.classList.remove("no-thumbnail");
+        const img = document.createElement("img");
+        img.alt = "";
+        img.src = objectUrl;
+        img.addEventListener("error", () => {
+          img.remove();
+          live.classList.add("no-thumbnail");
+        }, { once: true });
+        live.replaceChildren(img);
+      }
+    })
+    .catch(() => {
+      historyThumbCache.set(jobId, null);
+    })
+    .finally(() => {
+      historyThumbRequests.delete(jobId);
+    });
+  historyThumbRequests.set(jobId, req);
+}
 
 async function localGet(keysOrDefaults) {
   if (chrome.storage?.local) return chrome.storage.local.get(keysOrDefaults);
@@ -232,7 +282,52 @@ async function loadSettings() {
   $("useBrowserSession").checked = saved.useBrowserSession === true;
   chrome.runtime.sendMessage({ type: "SET_BROWSER_SESSION", enabled: $("useBrowserSession").checked }).catch(() => {});
 }
+async function loadEngineSettings() {
+  try {
+    const response = await apiFetch("/settings");
+    if (!response.ok) return;
+    const data = await response.json();
+    if (Number.isInteger(data.maxConcurrentJobs)) {
+      $("maxConcurrent").value = String(Math.max(1, Math.min(6, data.maxConcurrentJobs)));
+    }
+    if (typeof data.speedLimitKBps === "number" && Number.isFinite(data.speedLimitKBps) && document.activeElement !== $("speedLimit")) {
+      $("speedLimit").value = String(Math.max(0, Math.min(1_000_000, Math.round(data.speedLimitKBps))));
+    }
+  } catch { /* Engine may be offline */ }
+}
+
+async function saveEngineSetting(patch, okText) {
+  try {
+    const response = await apiFetch("/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch)
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || "Could not update engine setting.");
+    if (Number.isInteger(data.maxConcurrentJobs)) {
+      $("maxConcurrent").value = String(data.maxConcurrentJobs);
+    }
+    if (typeof data.speedLimitKBps === "number" && Number.isFinite(data.speedLimitKBps)) {
+      $("speedLimit").value = String(Math.round(data.speedLimitKBps));
+    }
+    $("footerStatus").textContent = okText;
+  } catch (error) {
+    $("footerStatus").textContent = error.message;
+  }
+}
+
 $("workers").addEventListener("change", () => localSet({ workerCount: Number($("workers").value) }));
+$("maxConcurrent").addEventListener("change", () => {
+  const next = Math.max(1, Math.min(6, Math.round(Number($("maxConcurrent").value) || 2)));
+  saveEngineSetting({ maxConcurrentJobs: next }, `Max concurrent set to ${next}`);
+});
+$("speedLimit").addEventListener("change", () => {
+  const raw = Math.round(Number($("speedLimit").value));
+  const next = Number.isFinite(raw) ? Math.max(0, Math.min(1_000_000, raw)) : 0;
+  $("speedLimit").value = String(next);
+  saveEngineSetting({ speedLimitKBps: next }, next === 0 ? "Speed limit: unlimited" : `Speed limit: ${next} KB/s`);
+});
 $("route").addEventListener("change", async () => {
   await localSet({ networkRoute: $("route").value });
   qualityCache.clear(); qualityRequests.clear();
@@ -262,6 +357,7 @@ async function checkEngine() {
     $("connection").title = data.proxyConfigured ? "Engine connected · Proxy ready" : "Engine connected · Proxy not configured";
     $("connection").classList.add("online");
     $("footerStatus").textContent = "Ready to download";
+    loadEngineSettings();
     if (prevYtdlp !== ytdlpAvailable) refreshStreams();
   } catch {
     ytdlpAvailable = null;
@@ -365,6 +461,16 @@ async function cancelJob(jobId) {
   } catch { $("footerStatus").textContent = "Could not cancel download"; }
 }
 
+async function retryJob(jobId) {
+  try {
+    const response = await apiFetch(`/jobs/${jobId}/retry`, { method: "POST" });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || "Could not retry download.");
+    $("footerStatus").textContent = "Download re-queued";
+    await refreshJobs();
+  } catch (error) { $("footerStatus").textContent = error.message || "Could not retry download"; }
+}
+
 function confirmRemoveJob(job) {
   const dialog = $("removeDialog");
   const checkbox = $("deleteFileCheckbox");
@@ -421,42 +527,41 @@ async function openJobAction(jobId, action, failMessage) {
 }
 
 function makeJobCard(job, history = false) {
+  const isQueued = !history && job.status === "queued";
   const row = document.createElement("article"); row.className = history ? "job-card history-card" : "job-card";
+  row.dataset.status = history ? "completed" : job.status;
   const detail = document.createElement("div"); detail.className = "job-top";
   const name = document.createElement("strong"); name.className = "video-title"; name.textContent = job.fileName || "HLS video"; name.title = name.textContent;
   const phase = document.createElement("span"); phase.className = "job-phase";
+  phase.dataset.status = history ? "completed" : job.status;
   phase.textContent = history ? "completed" : job.status.replaceAll("_", " ");
   detail.append(name, phase);
   const stats = document.createElement("div"); stats.className = "job-stats";
   const progress = document.createElement("span");
   if (history) {
     progress.textContent = job.qualityLabel || "MP4";
+  } else if (isQueued) {
+    progress.textContent = "Waiting in queue";
   } else {
     const pct = Number.isFinite(job.progress) ? job.progress : 0;
     const segmentsText = job.totalSegments > 0 ? ` · ${job.completedSegments || 0}/${job.totalSegments} segments` : "";
     progress.textContent = `${job.qualityLabel ? `${job.qualityLabel} · ` : ""}${pct}%${segmentsText}`;
   }
-  const speed = document.createElement("span"); speed.textContent = history ? (job.fileSize ? `${(job.fileSize / 1_000_000).toFixed(1)} MB` : "Complete") : speedText(job.speedBytesPerSec);
-  const elapsed = document.createElement("span"); elapsed.className = "elapsed-time"; elapsed.textContent = `Elapsed ${elapsedText(job)}`;
-  if (!history && isActiveJob(job)) {
+  const speed = document.createElement("span"); speed.textContent = history ? (job.fileSize ? `${(job.fileSize / 1_000_000).toFixed(1)} MB` : "Complete") : (isQueued ? "" : speedText(job.speedBytesPerSec));
+  const elapsed = document.createElement("span"); elapsed.className = "elapsed-time"; elapsed.textContent = isQueued ? "" : `Elapsed ${elapsedText(job)}`;
+  if (!history && !isQueued && isActiveJob(job)) {
     const startedAt = Number(job.startedAt || job.createdAt || 0);
     if (startedAt > 0) elapsed.dataset.startedAt = String(startedAt);
   }
-  stats.append(progress, speed, elapsed);
+  stats.append(progress);
+  if (speed.textContent) stats.append(speed);
+  if (elapsed.textContent) stats.append(elapsed);
   if (history) {
     const main = document.createElement("div"); main.className = "history-main";
     const thumb = document.createElement("div"); thumb.className = "history-thumb";
+    thumb.dataset.jobId = job.id;
     if (job.fileAvailable) {
-      const img = document.createElement("img");
-      img.alt = "";
-      img.loading = "lazy";
-      img.crossOrigin = "anonymous";
-      img.src = `${API}/jobs/${job.id}/thumbnail`;
-      img.addEventListener("error", () => {
-        img.remove();
-        thumb.classList.add("no-thumbnail");
-      }, { once: true });
-      thumb.append(img);
+      loadHistoryThumbnail(job.id, thumb);
     } else {
       thumb.classList.add("no-thumbnail");
     }
@@ -484,6 +589,11 @@ function makeJobCard(job, history = false) {
   } else if (["queued", "downloading_playlist", "downloading_segments", "merging", "remuxing", "running"].includes(job.status)) {
     const cancel = document.createElement("button"); cancel.className = "cancel-button"; cancel.textContent = "Cancel";
     cancel.addEventListener("click", () => cancelJob(job.id)); actions.append(cancel);
+  }
+  if (["error", "cancelled"].includes(job.status) && job.canRetry !== false) {
+    const retry = document.createElement("button"); retry.className = "retry-button"; retry.textContent = "Retry";
+    retry.title = "Re-queue this download";
+    retry.addEventListener("click", () => retryJob(job.id)); actions.append(retry);
   }
   if (["completed", "error", "cancelled"].includes(job.status)) {
     const remove = document.createElement("button"); remove.className = "remove-button"; remove.textContent = "Remove";
@@ -527,34 +637,91 @@ async function refreshJobs() {
   }
 }
 
-function connectEvents() {
-  if (eventSource) {
-    eventSource.close();
-    eventSource = null;
+function stopEvents() {
+  if (sseReconnectTimer) {
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
   }
+  if (sseAbortController) {
+    sseAbortController.abort();
+    sseAbortController = null;
+  }
+  sseConnected = false;
+}
+
+function scheduleEventsReconnect() {
+  if (sseReconnectTimer) return;
+  sseReconnectTimer = setTimeout(() => {
+    sseReconnectTimer = null;
+    connectEvents();
+  }, 2000);
+}
+
+async function connectEvents() {
+  stopEvents();
+  const controller = new AbortController();
+  sseAbortController = controller;
   try {
-    eventSource = new EventSource(`${API}/events`);
-    eventSource.addEventListener("open", () => {
-      const wasDisconnected = !sseConnected;
-      sseConnected = true;
-      if (wasDisconnected) checkEngine();
+    const response = await apiFetch("/events", {
+      headers: { Accept: "text/event-stream" },
+      signal: controller.signal
     });
-    eventSource.addEventListener("jobs", event => {
-      sseConnected = true;
-      try {
-        const payload = JSON.parse(event.data);
-        applyJobsUpdate(Array.isArray(payload.jobs) ? payload.jobs : []);
-      } catch { /* ignore malformed event */ }
-    });
-    eventSource.addEventListener("error", () => { sseConnected = false; });
+    if (!response.ok || !response.body) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    const wasDisconnected = !sseConnected;
+    sseConnected = true;
+    if (wasDisconnected) checkEngine();
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let eventName = "";
+    let dataLines = [];
+
+    while (!controller.signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newlineIdx;
+      while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, newlineIdx).replace(/\r$/, "");
+        buffer = buffer.slice(newlineIdx + 1);
+        if (!line) {
+          if (eventName === "jobs" && dataLines.length) {
+            try {
+              const payload = JSON.parse(dataLines.join("\n"));
+              applyJobsUpdate(Array.isArray(payload.jobs) ? payload.jobs : []);
+            } catch { /* ignore malformed event */ }
+          }
+          eventName = "";
+          dataLines = [];
+        } else if (line.startsWith(":")) {
+          continue;
+        } else if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          const piece = line.slice(5);
+          dataLines.push(piece.startsWith(" ") ? piece.slice(1) : piece);
+        }
+      }
+    }
   } catch {
+    if (controller.signal.aborted) return;
+  }
+  if (sseAbortController === controller) {
+    sseAbortController = null;
     sseConnected = false;
+    scheduleEventsReconnect();
   }
 }
 
 window.addEventListener("unload", () => {
-  eventSource?.close();
-  eventSource = null;
+  stopEvents();
+  for (const url of historyThumbCache.values()) {
+    if (typeof url === "string") URL.revokeObjectURL(url);
+  }
+  historyThumbCache.clear();
 });
 
 async function clearHistory() {
@@ -580,7 +747,7 @@ function showPage(page) {
   $("refreshStreams").classList.toggle("hidden", page !== "home");
 }
 
-$("openSettings").addEventListener("click", () => showPage("settings"));
+$("openSettings").addEventListener("click", () => { showPage("settings"); loadEngineSettings(); });
 $("backHome").addEventListener("click", () => showPage("home"));
 $("openHistory").addEventListener("click", () => showPage("history"));
 $("historyBack").addEventListener("click", () => showPage("home"));

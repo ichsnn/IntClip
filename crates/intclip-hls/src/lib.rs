@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +63,7 @@ pub struct DownloadRequest {
     pub file_name: String,
     pub selected_quality_id: Option<String>,
     pub ffmpeg_path: Option<PathBuf>,
+    pub speed_limit_kbps: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -361,6 +362,11 @@ impl HlsAdapter {
         let completed = Arc::new(AtomicUsize::new(0));
         let downloaded_bytes = Arc::new(AtomicU64::new(0));
         let transferred_bytes = Arc::new(AtomicU64::new(0));
+        let limiter = (request.speed_limit_kbps > 0).then(|| {
+            Arc::new(TokenBucket::new(
+                request.speed_limit_kbps.saturating_mul(1024),
+            ))
+        });
         let worker_count = context.concurrency.min(task_count as usize).max(1);
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -383,6 +389,7 @@ impl HlsAdapter {
                 let progress = Arc::clone(&progress);
                 let runtime = Arc::clone(&runtime);
                 let browser_headers = browser_headers.clone();
+                let limiter = limiter.clone();
                 scope.spawn(move || {
                     loop {
                         if cancelled.load(Ordering::Relaxed) || failure.lock().unwrap().is_some() {
@@ -411,6 +418,7 @@ impl HlsAdapter {
                             cancelled,
                             Arc::clone(&transferred_bytes),
                             transfer_callback,
+                            limiter.clone(),
                         )) {
                             Ok(bytes) => {
                                 downloaded_bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -746,6 +754,68 @@ fn base64_encode(bytes: &[u8]) -> String {
     encoded
 }
 
+struct BucketState {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+struct TokenBucket {
+    bytes_per_sec: f64,
+    max_burst_bytes: f64,
+    state: Mutex<BucketState>,
+}
+
+impl TokenBucket {
+    fn new(bytes_per_sec: u64) -> Self {
+        let rate = bytes_per_sec.max(1) as f64;
+        let max_burst_bytes = rate.max(16.0 * 1024.0);
+        let initial_tokens = (rate * 0.25).min(32.0 * 1024.0);
+        Self {
+            bytes_per_sec: rate,
+            max_burst_bytes,
+            state: Mutex::new(BucketState {
+                tokens: initial_tokens,
+                last_refill: Instant::now(),
+            }),
+        }
+    }
+
+    fn reserve(&self, bytes: usize) -> Duration {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        let elapsed = now.duration_since(state.last_refill).as_secs_f64();
+        state.last_refill = now;
+        state.tokens = (state.tokens + elapsed * self.bytes_per_sec).min(self.max_burst_bytes);
+        state.tokens -= bytes as f64;
+        if state.tokens >= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64((-state.tokens) / self.bytes_per_sec)
+        }
+    }
+
+    async fn acquire(&self, bytes: usize, cancelled: &AtomicBool) -> Result<(), String> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("download cancelled".to_owned());
+        }
+        let wait = self.reserve(bytes);
+        if wait.is_zero() {
+            return Ok(());
+        }
+        tokio::select! {
+            _ = wait_for_cancel(cancelled) => Err("download cancelled".to_owned()),
+            _ = tokio::time::sleep(wait) => {
+                if cancelled.load(Ordering::Relaxed) {
+                    Err("download cancelled".to_owned())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn download_with_retry(
     client: &reqwest::Client,
     url: &str,
@@ -754,6 +824,7 @@ async fn download_with_retry(
     cancelled: &AtomicBool,
     transferred_bytes: Arc<AtomicU64>,
     transfer_progress: Arc<dyn Fn(u64) + Send + Sync>,
+    limiter: Option<Arc<TokenBucket>>,
 ) -> Result<u64, String> {
     let mut last_error = String::new();
     for attempt in 0..3 {
@@ -787,6 +858,9 @@ async fn download_with_retry(
                     .fetch_add(chunk.len() as u64, Ordering::Relaxed)
                     + chunk.len() as u64;
                 transfer_progress(total_received);
+                if let Some(limiter) = limiter.as_deref() {
+                    limiter.acquire(chunk.len(), cancelled).await?;
+                }
             }
             if downloaded == 0 {
                 return Err("Segmen kosong.".to_owned());
@@ -803,7 +877,11 @@ async fn download_with_retry(
                     return Err("download cancelled".into());
                 }
                 if attempt < 2 {
-                    std::thread::sleep(Duration::from_millis(150 * (attempt + 1)));
+                    let backoff = Duration::from_millis(150 * (attempt + 1));
+                    tokio::select! {
+                        _ = wait_for_cancel(cancelled) => return Err("download cancelled".into()),
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
                 }
             }
         }
@@ -1411,6 +1489,7 @@ mod tests {
                 file_name: "clip".into(),
                 selected_quality_id: None,
                 ffmpeg_path: None,
+                speed_limit_kbps: 0,
             };
             assert_eq!(
                 HlsAdapter.download_to(
@@ -1458,5 +1537,35 @@ mod tests {
             make_proxy("not a url").err().unwrap(),
             HlsError::Network("Proxy URL tidak valid.".into())
         );
+    }
+
+    #[test]
+    fn token_bucket_throttles_and_cancels_promptly() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        // Pacing check: 10 KiB/s starts with 2560 initial tokens; requesting 4560 bytes
+        // requires ~200ms wait.
+        let bucket = TokenBucket::new(10 * 1024);
+        let cancelled = AtomicBool::new(false);
+        let start = Instant::now();
+        rt.block_on(bucket.acquire(4560, &cancelled)).unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(120));
+
+        // Cancellation check: requesting 100 KiB at 1 KiB/s would wait ~100s,
+        // but setting cancelled must abort promptly.
+        let slow_bucket = Arc::new(TokenBucket::new(1024));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel_flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+        let cancel_start = Instant::now();
+        let res = rt.block_on(slow_bucket.acquire(100 * 1024, &cancel_flag));
+        assert_eq!(res, Err("download cancelled".to_owned()));
+        assert!(cancel_start.elapsed() < Duration::from_millis(500));
     }
 }

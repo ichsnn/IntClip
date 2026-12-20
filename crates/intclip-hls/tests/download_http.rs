@@ -88,6 +88,7 @@ fn download_request(playlist_url: String, output_dir: std::path::PathBuf) -> Dow
         file_name: "smoke.mp4".into(),
         selected_quality_id: None,
         ffmpeg_path: None,
+        speed_limit_kbps: 0,
     }
 }
 
@@ -676,6 +677,7 @@ fn remuxes_hls_with_explicit_managed_ffmpeg_path() {
         file_name: "managed-ffmpeg.mp4".into(),
         selected_quality_id: None,
         ffmpeg_path: Some(managed_ffmpeg),
+        speed_limit_kbps: 0,
     };
     let result = HlsAdapter
         .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -683,4 +685,129 @@ fn remuxes_hls_with_explicit_managed_ffmpeg_path() {
     assert_eq!(server.join().unwrap(), 2);
     assert_playable_mp4(&result.path, false);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn cancellation_interrupts_a_throttled_download_promptly() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let playlist = "#EXTM3U\n#EXTINF:1,\nbig.ts\n#EXT-X-ENDLIST\n";
+        let payload = vec![0x47u8; 64 * 1024];
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req = [0u8; 2048];
+            let Ok(n) = stream.read(&mut req) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&req[..n]);
+            if text.contains("/media.m3u8") {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    playlist.len(),
+                    playlist
+                );
+            } else {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(&payload);
+                let _ = stream.flush();
+            }
+        }
+    });
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let trigger = Arc::clone(&cancelled);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        trigger.store(true, Ordering::Relaxed);
+    });
+    let mut request = download_request(format!("http://{address}/media.m3u8"), output_dir());
+    request.speed_limit_kbps = 1;
+    let started = std::time::Instant::now();
+    let result = HlsAdapter.download_to(
+        &request,
+        &direct_context(),
+        &cancelled,
+        Arc::new(|_, _| {}),
+    );
+    assert!(matches!(result, Err(intclip_hls::HlsError::Cancelled)));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "throttled download took {:?} to cancel",
+        started.elapsed()
+    );
+    drop(server);
+}
+
+#[test]
+fn speed_limit_throttles_segment_download_duration() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let chunk_count = 3usize;
+    let repeated_segment = VIDEO_SEGMENT.repeat(2);
+    let total_bytes = repeated_segment.len() * chunk_count;
+    // Wait until we serve a segment large enough to require meaningful pacing at 32 KiB/s.
+    let speed_limit_kbps = ((total_bytes as f64 / 1024.0) / 1.5).max(1.0).ceil() as u64;
+    let server = std::thread::spawn(move || {
+        let mut playlist = String::from("#EXTM3U\n");
+        for i in 0..chunk_count {
+            playlist.push_str(&format!("#EXTINF:1,\n{i}.ts\n"));
+        }
+        playlist.push_str("#EXT-X-ENDLIST\n");
+        for _ in 0..=chunk_count {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req = [0u8; 2048];
+            let Ok(n) = stream.read(&mut req) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&req[..n]);
+            if text.contains("/media.m3u8") {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    playlist.len(),
+                    playlist
+                );
+            } else {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    repeated_segment.len()
+                );
+                let _ = stream.write_all(&repeated_segment);
+                let _ = stream.flush();
+            }
+        }
+    });
+    let dir = output_dir();
+    let mut request = download_request(format!("http://{address}/media.m3u8"), dir.clone());
+    request.speed_limit_kbps = speed_limit_kbps;
+    let started = std::time::Instant::now();
+    let result = HlsAdapter
+        .download_to(
+            &request,
+            &direct_context(),
+            &AtomicBool::new(false),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+    let elapsed = started.elapsed();
+    let _ = server.join();
+    assert_eq!(result.downloaded_bytes, total_bytes as u64);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(400),
+        "expected throttling at {speed_limit_kbps} KiB/s for {total_bytes} bytes, finished in {elapsed:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }

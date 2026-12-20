@@ -281,6 +281,7 @@ fn build_ytdlp_download_args(
     selector: &str,
     concurrency: usize,
     ffmpeg_path: Option<&Path>,
+    speed_limit_kbps: u64,
     use_proxy: bool,
     proxy_url: Option<&str>,
 ) -> Result<Vec<std::ffi::OsString>, String> {
@@ -301,6 +302,10 @@ fn build_ytdlp_download_args(
     .map(std::ffi::OsString::from)
     .collect();
     args.push(fragments.into());
+    if speed_limit_kbps > 0 {
+        args.push("--limit-rate".into());
+        args.push(format!("{speed_limit_kbps}K").into());
+    }
     if let Some(dir) = ffmpeg_location_dir(ffmpeg_path) {
         args.push("--ffmpeg-location".into());
         args.push(dir.as_os_str().to_owned());
@@ -324,11 +329,13 @@ fn build_ytdlp_download_args(
     Ok(args)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn download_ytdlp(
     url: &str,
     out_path: &Path,
     quality_id: Option<&str>,
     concurrency: usize,
+    speed_limit_kbps: u64,
     use_proxy: bool,
     proxy_url: Option<&str>,
     cancel: &Arc<AtomicBool>,
@@ -346,6 +353,7 @@ pub fn download_ytdlp(
         &selector,
         concurrency,
         ffmpeg.as_deref(),
+        speed_limit_kbps,
         use_proxy,
         proxy_url,
     )?;
@@ -948,6 +956,7 @@ mod tests {
             "best",
             4,
             Some(&ffmpeg),
+            0,
             false,
             None,
         )
@@ -964,10 +973,46 @@ mod tests {
             "best",
             4,
             None,
+            0,
             false,
             None,
         )
         .unwrap();
         assert!(!args_without.iter().any(|a| a == "--ffmpeg-location"));
+    }
+
+    #[test]
+    fn ytdlp_download_args_include_limit_rate_when_nonzero() {
+        let out = PathBuf::from(r"C:\Downloads\video.mp4");
+
+        let limited = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            4,
+            None,
+            1024,
+            false,
+            None,
+        )
+        .unwrap();
+        let pos = limited
+            .iter()
+            .position(|a| a == "--limit-rate")
+            .expect("expected --limit-rate");
+        assert_eq!(limited[pos + 1], "1024K");
+
+        let unlimited = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            4,
+            None,
+            0,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!unlimited.iter().any(|a| a == "--limit-rate"));
     }
 }

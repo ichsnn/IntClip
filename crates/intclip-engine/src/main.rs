@@ -1,9 +1,14 @@
 mod web;
 
-use intclip_core::{CoreError, NetworkRoute, OperationContext, RoutingConfig, SourceAdapter};
+use intclip_core::{
+    CoreError, DEFAULT_MAX_CONCURRENT_JOBS, DEFAULT_SPEED_LIMIT_KBPS, FifoQueue,
+    MAX_MAX_CONCURRENT_JOBS, MAX_SPEED_LIMIT_KBPS, MIN_MAX_CONCURRENT_JOBS, NetworkRoute,
+    OperationContext, RoutingConfig, SourceAdapter,
+};
 use intclip_hls::{DownloadRequest, HlsAdapter};
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -11,14 +16,74 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ENGINE_NAME: &str = "IntClip Rust Engine";
 const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 type Jobs = Arc<Mutex<HashMap<String, Value>>>;
-type Cancels = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+type Cancels = Arc<Mutex<HashMap<String, (u64, Arc<AtomicBool>)>>>;
+type SessionHeaders = HashMap<String, HeaderMap>;
+
+fn default_max_concurrent_jobs() -> usize {
+    DEFAULT_MAX_CONCURRENT_JOBS
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredEngineConfig {
+    #[serde(default)]
+    output_dir: Option<String>,
+    #[serde(default = "default_max_concurrent_jobs")]
+    max_concurrent_jobs: usize,
+    #[serde(default)]
+    speed_limit_kbps: u64,
+}
+
+#[derive(Debug, Clone)]
+struct EngineSettings {
+    output_dir: PathBuf,
+    custom_output_dir: Option<PathBuf>,
+    max_concurrent_jobs: usize,
+    speed_limit_kbps: u64,
+}
+
+#[derive(Debug, Clone)]
+struct DownloadParams {
+    url: String,
+    source_type: String,
+    quality_id: Option<String>,
+    concurrency: usize,
+    use_proxy: bool,
+    output_name: String,
+    output_dir: Option<PathBuf>,
+    browser_headers: SessionHeaders,
+}
+
+struct PendingTask {
+    job_id: String,
+    run_id: u64,
+    params: DownloadParams,
+    cancel: Arc<AtomicBool>,
+}
+
+struct SchedulerState {
+    queue: FifoQueue,
+    pending_tasks: HashMap<u64, PendingTask>,
+}
+
+struct SlotGuard {
+    app: Arc<App>,
+    job_id: String,
+    run_id: u64,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        finish_run(&self.app, &self.job_id, self.run_id);
+    }
+}
 
 struct EventHub {
     seq: Mutex<u64>,
@@ -57,11 +122,15 @@ impl EventHub {
 struct App {
     jobs: Jobs,
     cancels: Cancels,
+    scheduler: Mutex<SchedulerState>,
+    next_run_id: AtomicU64,
+    job_run_ids: Mutex<HashMap<String, u64>>,
+    session_headers: Mutex<HashMap<String, SessionHeaders>>,
     thumbnails: Mutex<HashMap<String, Vec<u8>>>,
     data_dir: PathBuf,
     job_dir: PathBuf,
     default_output_dir: PathBuf,
-    output_dir: RwLock<PathBuf>,
+    settings: RwLock<EngineSettings>,
     events: EventHub,
     api_token: String,
     require_token: bool,
@@ -225,6 +294,8 @@ fn authorize_request<'a>(
 
     let has_valid_token = header_value(header, "x-intclip-token")
         .is_some_and(|t| constant_time_eq(t.as_bytes(), app_token.as_bytes()));
+    let has_extension_client_header = header_value(header, "x-intclip-client")
+        .is_some_and(|v| v.eq_ignore_ascii_case("extension"));
 
     if !has_valid_token && cors_origin.is_none() {
         if let Some(referer) = header_value(header, "referer") {
@@ -251,7 +322,9 @@ fn authorize_request<'a>(
     let authorized = if require_token {
         has_valid_token
     } else {
-        has_valid_token || cors_origin.is_some()
+        has_valid_token
+            || cors_origin.is_some()
+            || (has_extension_client_header && allowed_ids.is_empty())
     };
     if authorized {
         Ok(cors_origin)
@@ -262,7 +335,17 @@ fn authorize_request<'a>(
 
 impl App {
     fn output_dir(&self) -> PathBuf {
-        self.output_dir.read().unwrap().clone()
+        self.settings.read().unwrap().output_dir.clone()
+    }
+
+    fn settings_snapshot(&self) -> Value {
+        let s = self.settings.read().unwrap();
+        json!({
+            "outputDir": s.output_dir.to_string_lossy(),
+            "defaultOutputDir": self.default_output_dir.to_string_lossy(),
+            "maxConcurrentJobs": s.max_concurrent_jobs,
+            "speedLimitKBps": s.speed_limit_kbps
+        })
     }
 
     fn jobs_snapshot(&self) -> Value {
@@ -279,6 +362,10 @@ impl App {
     fn notify_jobs(&self) {
         self.events.notify();
     }
+
+    fn alloc_run_id(&self) -> u64 {
+        self.next_run_id.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -291,7 +378,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let default_output_dir = std::env::var_os("INTCLIP_OUTPUT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| data_dir.clone());
-    let output_dir = load_configured_output_dir(&data_dir).unwrap_or_else(|| default_output_dir.clone());
+    let engine_settings = load_engine_config(&data_dir, &default_output_dir);
+    let output_dir = engine_settings.output_dir.clone();
     let job_dir = data_dir.join(".jobs");
     fs::create_dir_all(&job_dir)?;
     fs::create_dir_all(&data_dir)?;
@@ -313,7 +401,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         data_dir.clone(),
         job_dir,
         default_output_dir,
-        output_dir,
+        engine_settings,
         &legacy_dir,
     )?);
     if std::env::var("INTCLIP_WATCH_PARENT_STDIN").is_ok_and(|v| v == "1") {
@@ -326,7 +414,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(0) | Err(_) => {
                         eprintln!("[engine] parent desktop exited; shutting down");
                         if let Ok(map) = cancels.lock() {
-                            for flag in map.values() {
+                            for (_, flag) in map.values() {
                                 flag.store(true, Ordering::Relaxed);
                             }
                         }
@@ -383,19 +471,27 @@ fn load_app(
     data_dir: PathBuf,
     job_dir: PathBuf,
     default_output_dir: PathBuf,
-    output_dir: PathBuf,
+    settings: EngineSettings,
     legacy_dir: &Path,
 ) -> Result<App, Box<dyn std::error::Error>> {
     let mut jobs = HashMap::new();
     restore_records(&job_dir, legacy_dir, &mut jobs)?;
+    let max_concurrent = settings.max_concurrent_jobs;
     Ok(App {
         jobs: Arc::new(Mutex::new(jobs)),
         cancels: Arc::new(Mutex::new(HashMap::new())),
+        scheduler: Mutex::new(SchedulerState {
+            queue: FifoQueue::new(max_concurrent),
+            pending_tasks: HashMap::new(),
+        }),
+        next_run_id: AtomicU64::new(1),
+        job_run_ids: Mutex::new(HashMap::new()),
+        session_headers: Mutex::new(HashMap::new()),
         thumbnails: Mutex::new(HashMap::new()),
         data_dir,
         job_dir,
         default_output_dir,
-        output_dir: RwLock::new(output_dir),
+        settings: RwLock::new(settings),
         events: EventHub::new(),
         api_token: generate_session_token(),
         require_token: std::env::var("INTCLIP_REQUIRE_TOKEN").is_ok_and(|v| v == "1"),
@@ -407,23 +503,68 @@ fn config_path(data_dir: &Path) -> PathBuf {
     data_dir.join("config.json")
 }
 
-fn load_configured_output_dir(data_dir: &Path) -> Option<PathBuf> {
-    let raw = fs::read_to_string(config_path(data_dir)).ok()?;
-    let parsed: Value = serde_json::from_str(&raw).ok()?;
-    let dir = parsed["outputDir"].as_str()?.trim();
-    if dir.is_empty() {
-        return None;
+fn load_engine_config(data_dir: &Path, default_output_dir: &Path) -> EngineSettings {
+    let parsed = fs::read_to_string(config_path(data_dir))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<StoredEngineConfig>(&raw).ok());
+    match parsed {
+        Some(cfg) => {
+            let custom_output_dir = cfg
+                .output_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let output_dir = custom_output_dir
+                .clone()
+                .unwrap_or_else(|| default_output_dir.to_path_buf());
+            EngineSettings {
+                output_dir,
+                custom_output_dir,
+                max_concurrent_jobs: cfg
+                    .max_concurrent_jobs
+                    .clamp(MIN_MAX_CONCURRENT_JOBS, MAX_MAX_CONCURRENT_JOBS),
+                speed_limit_kbps: cfg.speed_limit_kbps.min(MAX_SPEED_LIMIT_KBPS),
+            }
+        }
+        None => EngineSettings {
+            output_dir: default_output_dir.to_path_buf(),
+            custom_output_dir: None,
+            max_concurrent_jobs: DEFAULT_MAX_CONCURRENT_JOBS,
+            speed_limit_kbps: DEFAULT_SPEED_LIMIT_KBPS,
+        },
     }
-    Some(PathBuf::from(dir))
 }
 
-fn save_configured_output_dir(data_dir: &Path, output_dir: Option<&Path>) -> std::io::Result<()> {
-    let path = config_path(data_dir);
-    let value = match output_dir {
-        Some(dir) => json!({ "outputDir": dir.to_string_lossy() }),
-        None => json!({ "outputDir": Value::Null }),
+fn save_engine_config(data_dir: &Path, settings: &EngineSettings) -> std::io::Result<()> {
+    fs::create_dir_all(data_dir)?;
+    let stored = StoredEngineConfig {
+        output_dir: settings
+            .custom_output_dir
+            .as_ref()
+            .map(|dir| dir.to_string_lossy().into_owned()),
+        max_concurrent_jobs: settings
+            .max_concurrent_jobs
+            .clamp(MIN_MAX_CONCURRENT_JOBS, MAX_MAX_CONCURRENT_JOBS),
+        speed_limit_kbps: settings.speed_limit_kbps.min(MAX_SPEED_LIMIT_KBPS),
     };
-    fs::write(path, value.to_string())
+    let payload = serde_json::to_string(&stored)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let target = config_path(data_dir);
+    let tmp = data_dir.join(format!("config.{}.tmp", std::process::id()));
+    fs::write(&tmp, payload)?;
+    match fs::rename(&tmp, &target) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if target.exists() {
+                fs::remove_file(&target)?;
+                fs::rename(&tmp, &target)
+            } else {
+                let _ = fs::remove_file(&tmp);
+                Err(first)
+            }
+        }
+    }
 }
 
 fn restore_records(
@@ -616,14 +757,7 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
         );
     }
     if method == "GET" && path == "/settings" {
-        return response(
-            &mut stream,
-            200,
-            json!({
-                "outputDir": app.output_dir().to_string_lossy(),
-                "defaultOutputDir": app.default_output_dir.to_string_lossy()
-            }),
-        );
+        return response(&mut stream, 200, app.settings_snapshot());
     }
     if method == "POST" && path == "/settings" {
         return update_settings(&mut stream, &payload, &app);
@@ -659,6 +793,11 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
         if let Some(id) = id.strip_suffix("/cancel") {
             if method == "POST" {
                 return cancel_job(&mut stream, id, &app);
+            }
+        }
+        if let Some(id) = id.strip_suffix("/retry") {
+            if method == "POST" {
+                return retry_job(&mut stream, id, &app);
             }
         }
         if let Some(id) = id.strip_suffix("/play") {
@@ -977,6 +1116,102 @@ fn thumbnail(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
     }
 }
 
+fn is_current_run(app: &App, job_id: &str, run_id: u64) -> bool {
+    app.job_run_ids
+        .lock()
+        .unwrap()
+        .get(job_id)
+        .copied()
+        == Some(run_id)
+}
+
+fn enqueue_task(app: &Arc<App>, task: PendingTask) {
+    let job_id = task.job_id.clone();
+    let run_id = task.run_id;
+    let cancel = Arc::clone(&task.cancel);
+    app.job_run_ids.lock().unwrap().insert(job_id.clone(), run_id);
+    app.cancels.lock().unwrap().insert(job_id.clone(), (run_id, cancel));
+    {
+        let mut sched = app.scheduler.lock().unwrap();
+        sched.pending_tasks.insert(run_id, task);
+        sched.queue.enqueue(job_id, run_id);
+    }
+    dispatch_queued(app);
+}
+
+fn dispatch_queued(app: &Arc<App>) {
+    dispatch_queued_with(app, |task, state| {
+        std::thread::spawn(move || run_download(task, state));
+    });
+}
+
+fn dispatch_queued_with(
+    app: &Arc<App>,
+    mut launcher: impl FnMut(PendingTask, Arc<App>),
+) {
+    let mut to_launch = Vec::new();
+    {
+        let mut sched = app.scheduler.lock().unwrap();
+        while let Some((_job_id, run_id)) = sched.queue.next_dispatchable() {
+            let Some(task) = sched.pending_tasks.remove(&run_id) else {
+                sched.queue.finish(run_id);
+                continue;
+            };
+            if task.cancel.load(Ordering::Relaxed) {
+                sched.queue.finish(run_id);
+                continue;
+            }
+            to_launch.push(task);
+        }
+    }
+    for task in to_launch {
+        let started_at = now();
+        let mut notified = false;
+        {
+            let mut jobs = app.jobs.lock().unwrap();
+            if is_current_run(app, &task.job_id, task.run_id) {
+                if let Some(job) = jobs.get_mut(&task.job_id) {
+                    if !matches!(
+                        job["status"].as_str(),
+                        Some("completed" | "error" | "cancelled")
+                    ) {
+                        job["status"] = json!("downloading_playlist");
+                        job["phase"] = json!("downloading_playlist");
+                        job["startedAt"] = json!(started_at);
+                        job["updatedAt"] = json!(started_at);
+                        let _ = persist(&app.job_dir, job);
+                        notified = true;
+                    }
+                }
+            }
+        }
+        if notified {
+            app.notify_jobs();
+            launcher(task, Arc::clone(app));
+        } else {
+            finish_run(app, &task.job_id, task.run_id);
+        }
+    }
+}
+
+fn finish_run(app: &Arc<App>, job_id: &str, run_id: u64) {
+    {
+        let mut sched = app.scheduler.lock().unwrap();
+        sched.queue.finish(run_id);
+        sched.pending_tasks.remove(&run_id);
+    }
+    {
+        let mut cancels = app.cancels.lock().unwrap();
+        if cancels
+            .get(job_id)
+            .is_some_and(|(active_run_id, _)| *active_run_id == run_id)
+        {
+            cancels.remove(job_id);
+        }
+    }
+    dispatch_queued(app);
+}
+
 fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io::Result<()> {
     let Some(url) = p["url"].as_str() else {
         return response(
@@ -989,42 +1224,227 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         return response(stream, 400, json!({"error":e}));
     }
     let id = format!("{}-{}", now_nanos(), std::process::id());
-    let name = safe_name(p["outputName"].as_str().unwrap_or("hls-video"));
-    let now = now();
+    let output_name = safe_name(p["outputName"].as_str().unwrap_or("hls-video"));
+    let now_ts = now();
+    let use_proxy = p["useProxy"].as_bool().unwrap_or(false);
+    let concurrency = (p["concurrency"].as_u64().unwrap_or(8) as usize).clamp(1, 32);
+    let quality_id = p["qualityId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let output_dir = p["outputDir"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let source_type = if p["sourceType"].as_str() == Some("web")
-        || p["qualityId"].as_str().is_some_and(|q| q.starts_with("web-"))
+        || quality_id.as_deref().is_some_and(|q| q.starts_with("web-"))
     {
-        "web"
+        "web".to_owned()
     } else {
-        "hls"
+        "hls".to_owned()
     };
-    let job = json!({"id":id,"schemaVersion":1,"sourceType":source_type,"status":"queued","phase":"queued","progress":0,"downloadedBytes":0,"totalSegments":0,"completedSegments":0,"speedBytesPerSec":0,"error":null,"route":if p["useProxy"].as_bool().unwrap_or(false){"proxy"}else{"direct"},"egressIp":null,"fileName":format!("{name}.mp4"),"createdAt":now,"updatedAt":now,"startedAt":now,"sourceUrl":url,"useProxy":p["useProxy"].as_bool().unwrap_or(false),"elapsedMs":0,"qualityLabel":null});
+    let parsed_headers = browser_headers(p);
+    let job = json!({
+        "id": id,
+        "schemaVersion": 1,
+        "sourceType": source_type,
+        "status": "queued",
+        "phase": "queued",
+        "progress": 0,
+        "downloadedBytes": 0,
+        "totalSegments": 0,
+        "completedSegments": 0,
+        "speedBytesPerSec": 0,
+        "error": null,
+        "route": if use_proxy { "proxy" } else { "direct" },
+        "egressIp": null,
+        "fileName": format!("{output_name}.mp4"),
+        "outputName": output_name,
+        "outputDir": output_dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
+        "createdAt": now_ts,
+        "updatedAt": now_ts,
+        "startedAt": null,
+        "finishedAt": null,
+        "output": null,
+        "fileSize": null,
+        "fileUrl": null,
+        "sourceUrl": url,
+        "selectedQualityId": quality_id,
+        "concurrency": concurrency,
+        "useProxy": use_proxy,
+        "elapsedMs": 0,
+        "qualityLabel": null
+    });
     persist(&app.job_dir, &job).map_err(|_| std::io::Error::other("job persistence failed"))?;
     app.jobs.lock().unwrap().insert(id.clone(), job);
+    if !parsed_headers.is_empty() {
+        // Strictly memory-only; never persisted to disk.
+        app.session_headers
+            .lock()
+            .unwrap()
+            .insert(id.clone(), parsed_headers.clone());
+    }
     app.notify_jobs();
-    let flag = Arc::new(AtomicBool::new(false));
-    app.cancels
+    let route = if use_proxy { "proxy" } else { "direct" };
+    println!("[job {id}] queued (route={route})");
+    let run_id = app.alloc_run_id();
+    let task = PendingTask {
+        job_id: id.clone(),
+        run_id,
+        params: DownloadParams {
+            url: url.to_owned(),
+            source_type,
+            quality_id,
+            concurrency,
+            use_proxy,
+            output_name,
+            output_dir,
+            browser_headers: parsed_headers,
+        },
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+    enqueue_task(app, task);
+    response(stream, 202, json!({"id": id}))
+}
+
+fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16, String)> {
+    let mut jobs = app.jobs.lock().unwrap();
+    let Some(job) = jobs.get_mut(id) else {
+        return Err((404, "Job tidak ditemukan.".into()));
+    };
+    let status = job["status"].as_str().unwrap_or("");
+    if !matches!(status, "error" | "cancelled") {
+        return Err((409, "Only failed or cancelled downloads can be retried.".into()));
+    }
+    let Some(url) = job["sourceUrl"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return Err((400, "Retry unavailable: source URL was not stored for this job.".into()));
+    };
+    if let Err(err) = validate_url(&url) {
+        return Err((400, err));
+    }
+    let quality_id = job["selectedQualityId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let source_type = match job["sourceType"].as_str() {
+        Some("web") => "web".to_owned(),
+        Some("hls") => "hls".to_owned(),
+        _ if quality_id.as_deref().is_some_and(|q| q.starts_with("web-")) => "web".to_owned(),
+        _ => "hls".to_owned(),
+    };
+    let concurrency = (job["concurrency"].as_u64().unwrap_or(8) as usize).clamp(1, 32);
+    let use_proxy = job["useProxy"].as_bool().unwrap_or(false);
+    let fallback_name = job["fileName"]
+        .as_str()
+        .map(|s| s.strip_suffix(".mp4").unwrap_or(s))
+        .unwrap_or("hls-video");
+    let output_name = safe_name(job["outputName"].as_str().unwrap_or(fallback_name));
+    let output_dir = job["outputDir"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let headers = app
+        .session_headers
         .lock()
         .unwrap()
-        .insert(id.clone(), Arc::clone(&flag));
-    let route = if p["useProxy"].as_bool().unwrap_or(false) {
+        .get(id)
+        .cloned()
+        .unwrap_or_default();
+
+    let now_ts = now();
+    job["status"] = json!("queued");
+    job["phase"] = json!("queued");
+    job["progress"] = json!(0);
+    job["downloadedBytes"] = json!(0);
+    job["completedSegments"] = json!(0);
+    job["totalSegments"] = json!(0);
+    job["speedBytesPerSec"] = json!(0);
+    job["elapsedMs"] = json!(0);
+    job["error"] = Value::Null;
+    job["output"] = Value::Null;
+    job["fileSize"] = Value::Null;
+    job["fileUrl"] = Value::Null;
+    job["egressIp"] = Value::Null;
+    job["startedAt"] = Value::Null;
+    job["finishedAt"] = Value::Null;
+    job["updatedAt"] = json!(now_ts);
+    job["route"] = json!(if use_proxy { "proxy" } else { "direct" });
+    job["sourceType"] = json!(source_type);
+    job["concurrency"] = json!(concurrency);
+    job["useProxy"] = json!(use_proxy);
+    job["outputName"] = json!(output_name);
+
+    persist(&app.job_dir, job)
+        .map_err(|_| (500, "Failed saving retry job state.".into()))?;
+    let payload = public_job(job, &app.output_dir());
+    let run_id = app.alloc_run_id();
+    let task = PendingTask {
+        job_id: id.to_owned(),
+        run_id,
+        params: DownloadParams {
+            url,
+            source_type,
+            quality_id,
+            concurrency,
+            use_proxy,
+            output_name,
+            output_dir,
+            browser_headers: headers,
+        },
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+    Ok((task, payload))
+}
+
+fn retry_job(stream: &mut TcpStream, id: &str, app: &Arc<App>) -> std::io::Result<()> {
+    let (task, mut payload) = match prepare_retry_task(app, id) {
+        Ok(res) => res,
+        Err((status, msg)) => return response(stream, status, json!({"error": msg})),
+    };
+    let route = if task.params.use_proxy {
         "proxy"
     } else {
         "direct"
     };
-    println!("[job {id}] queued (route={route})");
-    let state = Arc::clone(app);
-    let args = p.clone();
-    let job_id = id.clone();
-    std::thread::spawn(move || run_download(job_id, args, state, flag));
-    response(stream, 202, json!({"id":id}))
+    println!("[job {id}] retry queued (route={route})");
+    app.notify_jobs();
+    enqueue_task(app, task);
+    if let Some(latest) = app.jobs.lock().unwrap().get(id) {
+        payload = public_job(latest, &app.output_dir());
+    }
+    response(stream, 202, payload)
 }
-fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
+
+fn run_download(task: PendingTask, app: Arc<App>) {
+    let _slot_guard = SlotGuard {
+        app: Arc::clone(&app),
+        job_id: task.job_id.clone(),
+        run_id: task.run_id,
+    };
+    let id = task.job_id;
+    let run_id = task.run_id;
+    let params = task.params;
+    let cancel = task.cancel;
+
+    if cancel.load(Ordering::Relaxed) || !is_current_run(&app, &id, run_id) {
+        return;
+    }
+
     let started = std::time::Instant::now();
-    let proxy = p["useProxy"].as_bool().unwrap_or(false);
-    let browser_headers = browser_headers(&p);
+    let proxy = params.use_proxy;
+    let speed_limit_kbps = app.settings.read().unwrap().speed_limit_kbps;
+    let browser_headers = params.browser_headers;
     let result = (|| -> Result<intclip_hls::DownloadResult, String> {
-        let ctx = context(proxy, p["concurrency"].as_u64().unwrap_or(8) as usize)?;
+        let ctx = context(proxy, params.concurrency)?;
         let client = request_client(proxy, 15)?;
         let ip = client
             .get("https://api.ipify.org")
@@ -1044,6 +1464,9 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
         if cancel.load(Ordering::Relaxed) {
             return Err("Download cancelled.".into());
         }
+        if !is_current_run(&app, &id, run_id) {
+            return Err("Download cancelled.".into());
+        }
         let mut j = app.jobs.lock().unwrap();
         if let Some(job) = j.get_mut(&id) {
             job["egressIp"] = json!(ip);
@@ -1054,33 +1477,25 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
         drop(j);
         app.notify_jobs();
         println!("[job {id}] egress check passed; resolving playlist");
-        let target_output_dir = p["outputDir"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
+        let target_output_dir = params
+            .output_dir
+            .clone()
             .unwrap_or_else(|| app.output_dir());
         let _ = fs::create_dir_all(&target_output_dir);
         let out = target_output_dir.join(format!(
             "{id}-{}.mp4",
-            safe_name(p["outputName"].as_str().unwrap_or("hls-video"))
+            safe_name(&params.output_name)
         ));
-        let source_type = if p["sourceType"].as_str() == Some("web")
-            || p["qualityId"].as_str().is_some_and(|q| q.starts_with("web-"))
-        {
-            "web"
-        } else {
-            "hls"
-        };
-        if source_type == "web" {
+        if params.source_type == "web" {
             let proxy_url = std::env::var("HLS_PROXY_URL").ok();
             let last_persist = Arc::new(Mutex::new(std::time::Instant::now()));
             let last_emit = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(1)));
             let out_res = web::download_ytdlp(
-                p["url"].as_str().unwrap_or_default(),
+                &params.url,
                 &out,
-                p["qualityId"].as_str(),
-                p["concurrency"].as_u64().unwrap_or(8) as usize,
+                params.quality_id.as_deref(),
+                params.concurrency,
+                speed_limit_kbps,
                 proxy,
                 proxy_url.as_deref(),
                 &cancel,
@@ -1088,6 +1503,9 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
                     let app = Arc::clone(&app);
                     let id = id.clone();
                     move |wp| {
+                        if !is_current_run(&app, &id, run_id) {
+                            return;
+                        }
                         let now_instant = std::time::Instant::now();
                         let persist_now = {
                             let mut last = last_persist.lock().unwrap();
@@ -1148,11 +1566,12 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
             });
         }
         let req = DownloadRequest {
-            playlist_url: p["url"].as_str().unwrap_or_default().into(),
+            playlist_url: params.url.clone(),
             output_dir: target_output_dir.clone(),
             file_name: out.file_name().unwrap().to_string_lossy().into_owned(),
-            selected_quality_id: p["qualityId"].as_str().map(str::to_owned),
+            selected_quality_id: params.quality_id.clone(),
             ffmpeg_path: web::find_ffmpeg(),
+            speed_limit_kbps,
         };
         HlsAdapter
             .download_to_with_browser_headers(
@@ -1167,6 +1586,9 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
                     let last_emit = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(1)));
                     let last_log = Arc::new(Mutex::new(std::time::Instant::now()));
                     move |done, total, bytes| {
+                        if !is_current_run(&app, &id, run_id) {
+                            return;
+                        }
                         let now_instant = std::time::Instant::now();
                         let persist_now = {
                             let mut last = last_persist.lock().unwrap();
@@ -1225,10 +1647,17 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
             )
             .map_err(|e| e.message())
     })();
+
+    if !is_current_run(&app, &id, run_id) {
+        return;
+    }
+
+    let mut completed_ok = false;
     let mut jobs = app.jobs.lock().unwrap();
     if let Some(job) = jobs.get_mut(&id) {
         match result {
             Ok(r) => {
+                completed_ok = true;
                 job["status"] = json!("completed");
                 job["phase"] = json!("completed");
                 job["progress"] = json!(100);
@@ -1267,9 +1696,12 @@ fn run_download(id: String, p: Value, app: Arc<App>, cancel: Arc<AtomicBool>) {
         let _ = persist(&app.job_dir, job);
     }
     drop(jobs);
-    app.cancels.lock().unwrap().remove(&id);
+    if completed_ok {
+        app.session_headers.lock().unwrap().remove(&id);
+    }
     app.notify_jobs();
 }
+
 fn cancel_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     let mut jobs = a.jobs.lock().unwrap();
     let Some(j) = jobs.get_mut(id) else {
@@ -1281,13 +1713,21 @@ fn cancel_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     ) {
         return response(s, 409, json!({"error":"Job sudah selesai."}));
     }
-    if let Some(c) = a.cancels.lock().unwrap().get(id) {
-        c.store(true, Ordering::Relaxed)
+    if let Some((_, c)) = a.cancels.lock().unwrap().get(id) {
+        c.store(true, Ordering::Relaxed);
+    }
+    {
+        let mut sched = a.scheduler.lock().unwrap();
+        let removed_runs = sched.queue.cancel_queued(id);
+        for run_id in removed_runs {
+            sched.pending_tasks.remove(&run_id);
+        }
     }
     j["status"] = json!("cancelled");
     j["phase"] = json!("cancelled");
     j["error"] = json!("Download cancelled.");
     j["finishedAt"] = json!(now());
+    j["updatedAt"] = json!(now());
     persist(&a.job_dir, j).ok();
     let payload = public_job(j, &a.output_dir());
     drop(jobs);
@@ -1295,50 +1735,121 @@ fn cancel_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     println!("[job {id}] cancellation requested");
     response(s, 200, payload)
 }
-fn update_settings(s: &mut TcpStream, p: &Value, a: &App) -> std::io::Result<()> {
-    let next_dir = match &p["outputDir"] {
-        Value::Null => None,
-        Value::String(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(trimmed))
-            }
-        }
-        _ => {
-            return response(
-                s,
-                400,
-                json!({"error":"outputDir must be a folder path string or null."}),
-            );
-        }
+
+fn apply_settings_update(a: &Arc<App>, p: &Value) -> Result<Value, (u16, String)> {
+    let Some(obj) = p.as_object() else {
+        return Err((400, "Invalid settings payload.".into()));
     };
-    let resolved = next_dir.clone().unwrap_or_else(|| a.default_output_dir.clone());
-    if let Err(err) = fs::create_dir_all(&resolved) {
-        return response(
-            s,
-            400,
-            json!({"error":format!("Cannot create or access folder: {err}")}),
-        );
+    let mut next = a.settings.read().unwrap().clone();
+    let mut dir_changed = false;
+    let mut max_concurrent_changed = false;
+
+    if let Some(raw_dir) = obj.get("outputDir") {
+        let next_custom = match raw_dir {
+            Value::Null => None,
+            Value::String(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                }
+            }
+            _ => {
+                return Err((400, "outputDir must be a folder path string or null.".into()));
+            }
+        };
+        let resolved = next_custom
+            .clone()
+            .unwrap_or_else(|| a.default_output_dir.clone());
+        fs::create_dir_all(&resolved)
+            .map_err(|err| (400, format!("Cannot create or access folder: {err}")))?;
+        next.custom_output_dir = next_custom;
+        next.output_dir = resolved;
+        dir_changed = true;
     }
-    if let Err(err) = save_configured_output_dir(&a.data_dir, next_dir.as_deref()) {
-        return response(
-            s,
-            500,
-            json!({"error":format!("Failed saving engine settings: {err}")}),
-        );
+
+    if let Some(raw_max) = obj.get("maxConcurrentJobs") {
+        let parsed = match raw_max {
+            Value::Null => DEFAULT_MAX_CONCURRENT_JOBS,
+            Value::Number(num) => {
+                let Some(val) = num.as_u64() else {
+                    return Err((
+                        400,
+                        "maxConcurrentJobs must be an integer between 1 and 6.".into(),
+                    ));
+                };
+                if !(MIN_MAX_CONCURRENT_JOBS as u64..=MAX_MAX_CONCURRENT_JOBS as u64)
+                    .contains(&val)
+                {
+                    return Err((
+                        400,
+                        "maxConcurrentJobs must be an integer between 1 and 6.".into(),
+                    ));
+                }
+                val as usize
+            }
+            _ => {
+                return Err((
+                    400,
+                    "maxConcurrentJobs must be an integer between 1 and 6.".into(),
+                ));
+            }
+        };
+        if next.max_concurrent_jobs != parsed {
+            max_concurrent_changed = true;
+        }
+        next.max_concurrent_jobs = parsed;
     }
-    *a.output_dir.write().unwrap() = resolved.clone();
-    println!("[engine] output directory updated: {}", resolved.display());
-    response(
-        s,
-        200,
-        json!({
-            "outputDir": resolved.to_string_lossy(),
-            "defaultOutputDir": a.default_output_dir.to_string_lossy()
-        }),
-    )
+
+    if let Some(raw_limit) = obj.get("speedLimitKBps") {
+        let parsed = match raw_limit {
+            Value::Null => DEFAULT_SPEED_LIMIT_KBPS,
+            Value::Number(num) => {
+                let Some(val) = num.as_u64() else {
+                    return Err((
+                        400,
+                        "speedLimitKBps must be an integer between 0 and 1000000.".into(),
+                    ));
+                };
+                if val > MAX_SPEED_LIMIT_KBPS {
+                    return Err((
+                        400,
+                        "speedLimitKBps must be an integer between 0 and 1000000.".into(),
+                    ));
+                }
+                val
+            }
+            _ => {
+                return Err((
+                    400,
+                    "speedLimitKBps must be an integer between 0 and 1000000.".into(),
+                ));
+            }
+        };
+        next.speed_limit_kbps = parsed;
+    }
+
+    save_engine_config(&a.data_dir, &next)
+        .map_err(|err| (500, format!("Failed saving engine settings: {err}")))?;
+    let next_max = next.max_concurrent_jobs;
+    let next_dir = next.output_dir.clone();
+    *a.settings.write().unwrap() = next;
+    a.scheduler.lock().unwrap().queue.set_max_concurrent(next_max);
+    if dir_changed {
+        println!("[engine] output directory updated: {}", next_dir.display());
+    }
+    if max_concurrent_changed {
+        dispatch_queued(a);
+    }
+    Ok(a.settings_snapshot())
+}
+
+fn update_settings(s: &mut TcpStream, p: &Value, a: &Arc<App>) -> std::io::Result<()> {
+    match apply_settings_update(a, p) {
+        Ok(snapshot) => response(s, 200, snapshot),
+        Err((status, msg)) => response(s, status, json!({"error": msg})),
+    }
 }
 fn delete_job(s: &mut TcpStream, id: &str, a: &App, delete_file: bool) -> std::io::Result<()> {
     let mut jobs = a.jobs.lock().unwrap();
@@ -1371,6 +1882,8 @@ fn delete_job(s: &mut TcpStream, id: &str, a: &App, delete_file: bool) -> std::i
     }
     jobs.remove(id);
     drop(jobs);
+    a.job_run_ids.lock().unwrap().remove(id);
+    a.session_headers.lock().unwrap().remove(id);
     a.thumbnails.lock().unwrap().remove(id);
     let _ = fs::remove_file(a.job_dir.join(format!("{id}.json")));
     a.notify_jobs();
@@ -1559,12 +2072,19 @@ fn ip_check(s: &mut TcpStream, proxy: bool) -> std::io::Result<()> {
 }
 fn public_job(job: &Value, output_dir: &Path) -> Value {
     let mut v = job.clone();
+    let has_source_url = job["sourceUrl"]
+        .as_str()
+        .is_some_and(|u| !u.trim().is_empty());
+    let can_retry =
+        has_source_url && matches!(job["status"].as_str(), Some("error" | "cancelled"));
     if let Some(o) = v.as_object_mut() {
         o.remove("sourceUrl");
+        o.remove("browserHeadersByOrigin");
     }
     let available = job["status"] == "completed"
         && job_output_path(job, output_dir).is_some_and(|p| p.is_file());
     v["fileAvailable"] = json!(available);
+    v["canRetry"] = json!(can_retry);
     v
 }
 fn job_output_path(job: &Value, output_dir: &Path) -> Option<PathBuf> {
@@ -1869,5 +2389,288 @@ mod tests {
             authorize_request(req_plain, "GET", "/jobs", token, false, &empty),
             Err((401, "Authentication required."))
         );
+
+        // Chromium MV3 host_permissions GET omits Origin, sending X-IntClip-Client: extension.
+        let req_mv3_get = "GET /jobs HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nX-IntClip-Client: extension\r\nSec-Fetch-Site: none\r\n\r\n";
+        assert_eq!(
+            authorize_request(req_mv3_get, "GET", "/jobs", token, false, &empty),
+            Ok(None)
+        );
+        // Denied when strict token mode is enabled or when extension ID allowlist is configured.
+        assert_eq!(
+            authorize_request(req_mv3_get, "GET", "/jobs", token, true, &empty),
+            Err((401, "Authentication required."))
+        );
+        let allowlist = vec!["allowed-id".to_owned()];
+        assert_eq!(
+            authorize_request(req_mv3_get, "GET", "/jobs", token, false, &allowlist),
+            Err((401, "Authentication required."))
+        );
+        // Still rejected with 403 if a web Origin, web Referer, or cross-site Fetch Metadata is present.
+        let req_mv3_evil_origin = "GET /jobs HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nX-IntClip-Client: extension\r\nOrigin: https://evil.example\r\n\r\n";
+        assert_eq!(
+            authorize_request(req_mv3_evil_origin, "GET", "/jobs", token, false, &empty),
+            Err((403, "Origin not allowed."))
+        );
+        let req_mv3_evil_ref = "GET /jobs HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nX-IntClip-Client: extension\r\nReferer: https://evil.example/page\r\n\r\n";
+        assert_eq!(
+            authorize_request(req_mv3_evil_ref, "GET", "/jobs", token, false, &empty),
+            Err((403, "Cross-origin referer not allowed."))
+        );
+        let req_mv3_cross_site = "GET /jobs HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nX-IntClip-Client: extension\r\nSec-Fetch-Site: cross-site\r\n\r\n";
+        assert_eq!(
+            authorize_request(req_mv3_cross_site, "GET", "/jobs", token, false, &empty),
+            Err((403, "Cross-site request not allowed."))
+        );
+    }
+
+    fn temp_engine_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "intclip-engine-{label}-{}-{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_app(root: &Path, max_concurrent_jobs: usize) -> Arc<App> {
+        let data_dir = root.join("data");
+        let job_dir = data_dir.join(".jobs");
+        let default_output_dir = root.join("downloads");
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::create_dir_all(&default_output_dir).unwrap();
+        let settings = EngineSettings {
+            output_dir: default_output_dir.clone(),
+            custom_output_dir: None,
+            max_concurrent_jobs,
+            speed_limit_kbps: 0,
+        };
+        Arc::new(load_app(data_dir, job_dir, default_output_dir, settings, &root.join("legacy")).unwrap())
+    }
+
+    #[test]
+    fn settings_persist_and_validate_queue_and_speed_limit() {
+        let root = temp_engine_dir("settings");
+        let app = test_app(&root, 2);
+
+        // Partial update changes only maxConcurrentJobs while preserving outputDir.
+        let snap = apply_settings_update(&app, &json!({ "maxConcurrentJobs": 4 })).unwrap();
+        assert_eq!(snap["maxConcurrentJobs"], 4);
+        assert_eq!(snap["speedLimitKBps"], 0);
+        assert_eq!(
+            snap["outputDir"].as_str().unwrap(),
+            app.default_output_dir.to_string_lossy()
+        );
+
+        // Partial update changes only speedLimitKBps while preserving maxConcurrentJobs.
+        let snap = apply_settings_update(&app, &json!({ "speedLimitKBps": 1500 })).unwrap();
+        assert_eq!(snap["maxConcurrentJobs"], 4);
+        assert_eq!(snap["speedLimitKBps"], 1500);
+
+        // Reject invalid bounds.
+        assert_eq!(
+            apply_settings_update(&app, &json!({ "maxConcurrentJobs": 0 })).unwrap_err().0,
+            400
+        );
+        assert_eq!(
+            apply_settings_update(&app, &json!({ "maxConcurrentJobs": 7 })).unwrap_err().0,
+            400
+        );
+        assert_eq!(
+            apply_settings_update(&app, &json!({ "speedLimitKBps": -1 })).unwrap_err().0,
+            400
+        );
+        assert_eq!(
+            apply_settings_update(&app, &json!({ "speedLimitKBps": 2_000_000 })).unwrap_err().0,
+            400
+        );
+
+        // Reload from disk and verify persistence.
+        let reloaded = load_engine_config(&app.data_dir, &app.default_output_dir);
+        assert_eq!(reloaded.max_concurrent_jobs, 4);
+        assert_eq!(reloaded.speed_limit_kbps, 1500);
+
+        // Backward compatibility with legacy {"outputDir": "..."} config.json.
+        let legacy_dir = root.join("legacy-out");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            config_path(&app.data_dir),
+            json!({ "outputDir": legacy_dir.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        let legacy = load_engine_config(&app.data_dir, &app.default_output_dir);
+        assert_eq!(legacy.output_dir, legacy_dir);
+        assert_eq!(legacy.max_concurrent_jobs, DEFAULT_MAX_CONCURRENT_JOBS);
+        assert_eq!(legacy.speed_limit_kbps, DEFAULT_SPEED_LIMIT_KBPS);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scheduler_enforces_fifo_slots_and_cancels_queued_jobs() {
+        let root = temp_engine_dir("scheduler");
+        let app = test_app(&root, 1);
+
+        let mut launched = Vec::new();
+        let make_task = |job_id: &str| {
+            let job = json!({
+                "id": job_id,
+                "schemaVersion": 1,
+                "sourceType": "hls",
+                "status": "queued",
+                "phase": "queued",
+                "progress": 0,
+                "fileName": format!("{job_id}.mp4"),
+                "createdAt": now(),
+                "updatedAt": now(),
+                "sourceUrl": "https://example.test/media.m3u8"
+            });
+            persist(&app.job_dir, &job).unwrap();
+            app.jobs.lock().unwrap().insert(job_id.to_owned(), job);
+            let run_id = app.alloc_run_id();
+            PendingTask {
+                job_id: job_id.to_owned(),
+                run_id,
+                params: DownloadParams {
+                    url: "https://example.test/media.m3u8".into(),
+                    source_type: "hls".into(),
+                    quality_id: None,
+                    concurrency: 4,
+                    use_proxy: false,
+                    output_name: job_id.to_owned(),
+                    output_dir: None,
+                    browser_headers: HashMap::new(),
+                },
+                cancel: Arc::new(AtomicBool::new(false)),
+            }
+        };
+
+        let t1 = make_task("a1");
+        let t2 = make_task("a2");
+        let t3 = make_task("a3");
+        let r1 = t1.run_id;
+
+        for t in [t1, t2, t3] {
+            let job_id = t.job_id.clone();
+            let run_id = t.run_id;
+            app.job_run_ids.lock().unwrap().insert(job_id.clone(), run_id);
+            app.cancels
+                .lock()
+                .unwrap()
+                .insert(job_id.clone(), (run_id, Arc::clone(&t.cancel)));
+            let mut sched = app.scheduler.lock().unwrap();
+            sched.pending_tasks.insert(run_id, t);
+            sched.queue.enqueue(job_id, run_id);
+        }
+
+        dispatch_queued_with(&app, |task, _state| {
+            launched.push((task.job_id, task.run_id));
+        });
+        assert_eq!(launched, vec![("a1".to_owned(), 1)]);
+        assert_eq!(app.jobs.lock().unwrap()["a1"]["status"], "downloading_playlist");
+        assert_eq!(app.jobs.lock().unwrap()["a2"]["status"], "queued");
+        assert_eq!(app.jobs.lock().unwrap()["a3"]["status"], "queued");
+
+        // Cancel queued job a2 before slot opens.
+        {
+            let mut sched = app.scheduler.lock().unwrap();
+            for run_id in sched.queue.cancel_queued("a2") {
+                sched.pending_tasks.remove(&run_id);
+            }
+        }
+        app.jobs.lock().unwrap().get_mut("a2").unwrap()["status"] = json!("cancelled");
+
+        // Finish a1 slot and dispatch next queued job (must be a3, skipping cancelled a2).
+        {
+            let mut sched = app.scheduler.lock().unwrap();
+            sched.queue.finish(r1);
+        }
+        dispatch_queued_with(&app, |task, _state| {
+            launched.push((task.job_id, task.run_id));
+        });
+        assert_eq!(launched, vec![("a1".to_owned(), 1), ("a3".to_owned(), 3)]);
+        assert_eq!(app.jobs.lock().unwrap()["a3"]["status"], "downloading_playlist");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retry_across_restart_preserves_params_without_exposing_url_or_persisting_headers() {
+        let root = temp_engine_dir("retry-restart");
+        let data_dir = root.join("data");
+        let job_dir = data_dir.join(".jobs");
+        let default_output_dir = root.join("downloads");
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::create_dir_all(&default_output_dir).unwrap();
+
+        let job_id = "12345-678";
+        let secret_url = "https://example.test/private/stream.m3u8?token=abc";
+        let persisted_job = json!({
+            "id": job_id,
+            "schemaVersion": 1,
+            "sourceType": "hls",
+            "status": "error",
+            "phase": "error",
+            "progress": 33,
+            "downloadedBytes": 2048,
+            "fileName": "demo.mp4",
+            "outputName": "demo",
+            "createdAt": 1000,
+            "updatedAt": 1000,
+            "finishedAt": 1500,
+            "error": "Network request failed.",
+            "sourceUrl": secret_url,
+            "selectedQualityId": "3",
+            "concurrency": 12,
+            "useProxy": true
+        });
+        persist(&job_dir, &persisted_job).unwrap();
+
+        // Confirm on-disk JSON contains no browser headers.
+        let disk_raw = fs::read_to_string(job_dir.join(format!("{job_id}.json"))).unwrap();
+        assert!(!disk_raw.contains("browserHeadersByOrigin"));
+        assert!(!disk_raw.to_ascii_lowercase().contains("authorization"));
+        assert!(!disk_raw.to_ascii_lowercase().contains("cookie"));
+
+        // Simulate engine restart by loading a brand-new App from disk.
+        let settings = load_engine_config(&data_dir, &default_output_dir);
+        let restarted = Arc::new(
+            load_app(
+                data_dir,
+                job_dir,
+                default_output_dir.clone(),
+                settings,
+                &root.join("legacy"),
+            )
+            .unwrap(),
+        );
+
+        let public = {
+            let jobs = restarted.jobs.lock().unwrap();
+            public_job(&jobs[job_id], &default_output_dir)
+        };
+        assert!(public.get("sourceUrl").is_none());
+        assert!(public.get("browserHeadersByOrigin").is_none());
+        assert_eq!(public["canRetry"], true);
+
+        let (task, retried_public) = prepare_retry_task(&restarted, job_id).unwrap();
+        assert_eq!(task.params.url, secret_url);
+        assert_eq!(task.params.quality_id.as_deref(), Some("3"));
+        assert_eq!(task.params.concurrency, 12);
+        assert!(task.params.use_proxy);
+        assert!(task.params.browser_headers.is_empty());
+        assert_eq!(retried_public["status"], "queued");
+        assert!(retried_public.get("sourceUrl").is_none());
+        assert_eq!(retried_public["canRetry"], false);
+
+        // Retrying a queued job must be rejected with 409.
+        assert_eq!(prepare_retry_task(&restarted, job_id).err().unwrap().0, 409);
+
+        // Retrying a completed job must also be rejected with 409.
+        restarted.jobs.lock().unwrap().get_mut(job_id).unwrap()["status"] = json!("completed");
+        assert_eq!(prepare_retry_task(&restarted, job_id).err().unwrap().0, 409);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
