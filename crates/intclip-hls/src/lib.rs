@@ -11,6 +11,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+static TEMP_NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_nonce() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TEMP_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{seq}", std::process::id())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Quality {
@@ -324,11 +335,8 @@ impl HlsAdapter {
             None
         };
 
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let work_dir = std::env::temp_dir().join(format!("intclip-{}-{nonce}", std::process::id()));
+        let nonce = unique_nonce();
+        let work_dir = std::env::temp_dir().join(format!("intclip-{nonce}"));
         fs::create_dir_all(&work_dir).map_err(io_error)?;
         let quality_label = match output_format {
             OutputFormat::M4a => Some("Audio only (M4A)".into()),
@@ -514,10 +522,7 @@ impl HlsAdapter {
         let output_path = request.output_dir.join(&file_name);
         // Keep FFmpeg's staging file on the output volume so the final rename works
         // even when the system temp directory and downloads folder are on different drives.
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let nonce = unique_nonce();
         let temporary_output = request
             .output_dir
             .join(format!(".{file_name}.{nonce}.tmp.{ext}"));
@@ -631,12 +636,8 @@ impl HlsAdapter {
             combined.append(&mut sample);
             sample = combined;
         }
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let work_dir =
-            std::env::temp_dir().join(format!("intclip-preview-{}-{nonce}", std::process::id()));
+        let nonce = unique_nonce();
+        let work_dir = std::env::temp_dir().join(format!("intclip-preview-{nonce}"));
         fs::create_dir_all(&work_dir).map_err(io_error)?;
         let sample_path = work_dir.join(if is_fmp4 { "sample.mp4" } else { "sample.ts" });
         let result = (|| {

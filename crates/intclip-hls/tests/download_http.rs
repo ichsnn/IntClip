@@ -74,11 +74,13 @@ fn direct_context() -> OperationContext {
 }
 
 fn output_dir() -> std::path::PathBuf {
+    static OUTPUT_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("intclip-test-{nonce}"))
+    let seq = OUTPUT_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("intclip-test-{}-{nonce}-{seq}", std::process::id()))
 }
 
 fn download_request(playlist_url: String, output_dir: std::path::PathBuf) -> DownloadRequest {
