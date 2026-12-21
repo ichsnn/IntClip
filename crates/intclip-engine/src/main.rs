@@ -1,11 +1,11 @@
 mod web;
 
 use intclip_core::{
-    CoreError, DEFAULT_FILENAME_TEMPLATE, DEFAULT_MAX_CONCURRENT_JOBS, DEFAULT_SPEED_LIMIT_KBPS,
-    FifoQueue, MAX_MAX_CONCURRENT_JOBS, MAX_SPEED_LIMIT_KBPS, MIN_MAX_CONCURRENT_JOBS,
-    NetworkRoute, OperationContext, OutputFormat, RoutingConfig, SourceAdapter,
-    is_valid_filename_template, render_filename_template, sanitize_filename_stem,
-    unique_output_path,
+    ClipRange, CoreError, DEFAULT_FILENAME_TEMPLATE, DEFAULT_MAX_CONCURRENT_JOBS,
+    DEFAULT_SPEED_LIMIT_KBPS, FifoQueue, MAX_MAX_CONCURRENT_JOBS, MAX_SPEED_LIMIT_KBPS,
+    MIN_MAX_CONCURRENT_JOBS, NetworkRoute, OperationContext, OutputFormat, RoutingConfig,
+    SourceAdapter, is_valid_filename_template, render_filename_template_with_clip,
+    sanitize_filename_stem, unique_output_path,
 };
 use intclip_hls::{DownloadRequest, HlsAdapter};
 use reqwest::blocking::Client;
@@ -85,6 +85,7 @@ struct DownloadParams {
     output_dir: Option<PathBuf>,
     browser_headers: SessionHeaders,
     prior_elapsed_ms: u64,
+    clip: Option<ClipRange>,
 }
 
 struct PendingTask {
@@ -1224,28 +1225,55 @@ fn network_error(e: &reqwest::Error) -> String {
         "Network request failed.".into()
     }
 }
-fn inspect_hls_text(text: &str, use_proxy: bool) -> Result<(Vec<Value>, String), String> {
+fn inspect_hls_text(
+    text: &str,
+    base_url: &str,
+    use_proxy: bool,
+    headers: &HashMap<String, HeaderMap>,
+) -> Result<(Vec<Value>, String, Option<f64>), String> {
     let ctx = context(use_proxy, 8)?;
-    let mut qualities = match HlsAdapter.inspect(text, &ctx).map_err(|e| e.message())? {
-        intclip_hls::Inspection::Master { qualities, .. } => qualities
-            .into_iter()
-            .map(|q| {
-                json!({
-                    "id": q.id,
-                    "label": q.label,
-                    "bandwidth": q.bandwidth.unwrap_or(0),
-                    "width": q.width.unwrap_or(0),
-                    "height": q.height.unwrap_or(0)
+    let parsed = HlsAdapter.inspect(text, &ctx).map_err(|e| e.message())?;
+    let mut duration_secs: Option<f64> = None;
+    let mut qualities = match parsed {
+        intclip_hls::Inspection::Master { qualities, .. } => {
+            if let Some(first) = qualities.first() {
+                if let Ok(base) = reqwest::Url::parse(base_url) {
+                    if let Ok(variant_url) = base.join(&first.uri) {
+                        if let Ok((variant_text, _)) =
+                            fetch_playlist(variant_url.as_str(), use_proxy, headers)
+                        {
+                            if let Ok(intclip_hls::Inspection::Media(media)) =
+                                HlsAdapter.inspect(&variant_text, &ctx)
+                            {
+                                duration_secs = media.total_duration_seconds();
+                            }
+                        }
+                    }
+                }
+            }
+            qualities
+                .into_iter()
+                .map(|q| {
+                    json!({
+                        "id": q.id,
+                        "label": q.label,
+                        "bandwidth": q.bandwidth.unwrap_or(0),
+                        "width": q.width.unwrap_or(0),
+                        "height": q.height.unwrap_or(0)
+                    })
                 })
-            })
-            .collect::<Vec<_>>(),
-        intclip_hls::Inspection::Media(_) => vec![json!({
-            "id": "source",
-            "label": "Source playlist quality",
-            "bandwidth": 0,
-            "width": 0,
-            "height": 0
-        })],
+                .collect::<Vec<_>>()
+        }
+        intclip_hls::Inspection::Media(media) => {
+            duration_secs = media.total_duration_seconds();
+            vec![json!({
+                "id": "source",
+                "label": "Source playlist quality",
+                "bandwidth": 0,
+                "width": 0,
+                "height": 0
+            })]
+        }
     };
     let selected = qualities
         .first()
@@ -1268,7 +1296,7 @@ fn inspect_hls_text(text: &str, use_proxy: bool) -> Result<(Vec<Value>, String),
         "height": 0,
         "format": "mp3"
     }));
-    Ok((qualities, selected))
+    Ok((qualities, selected, duration_secs))
 }
 
 fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
@@ -1289,10 +1317,12 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
     let result: Result<Value, String> = (|| {
         if web::is_m3u8_url(url) {
             let (text, final_url) = fetch_playlist(url, use_proxy, &headers)?;
-            let (q, selected) = inspect_hls_text(&text, use_proxy)?;
+            let (q, selected, duration_secs) =
+                inspect_hls_text(&text, &final_url, use_proxy, &headers)?;
             return Ok(json!({
                 "sourceType": "hls",
                 "resolvedUrl": final_url,
+                "durationSecs": duration_secs,
                 "qualities": q,
                 "selectedId": selected
             }));
@@ -1304,17 +1334,20 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
                 Err(e) => return Err(fallback_err.unwrap_or(e)),
             };
             if web::is_hls_body(&text) {
-                let (q, selected) = inspect_hls_text(&text, use_proxy)?;
+                let (q, selected, duration_secs) =
+                    inspect_hls_text(&text, &final_url, use_proxy, &headers)?;
                 return Ok(json!({
                     "sourceType": "hls",
                     "resolvedUrl": final_url,
+                    "durationSecs": duration_secs,
                     "qualities": q,
                     "selectedId": selected
                 }));
             }
             if let Some(found) = web::extract_hls_from_html(&text, &final_url) {
                 let (hls_text, resolved) = fetch_playlist(&found.m3u8_url, use_proxy, &headers)?;
-                let (q, selected) = inspect_hls_text(&hls_text, use_proxy)?;
+                let (q, selected, duration_secs) =
+                    inspect_hls_text(&hls_text, &resolved, use_proxy, &headers)?;
                 let thumbnail = found.poster_url.as_deref().and_then(|poster| {
                     let client = request_client(use_proxy, 10).ok()?;
                     web::fetch_thumbnail_data_url(&client, poster)
@@ -1324,6 +1357,7 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
                     "resolvedUrl": resolved,
                     "title": found.title,
                     "thumbnail": thumbnail,
+                    "durationSecs": duration_secs,
                     "qualities": q,
                     "selectedId": selected
                 }));
@@ -1573,6 +1607,47 @@ fn release_job_reservation(app: &App, job_id: &str) {
     }
 }
 
+fn parse_optional_seconds(value: Option<&Value>, label: &str) -> Result<Option<f64>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(num)) => num
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("{label} must be a finite number.")),
+        Some(_) => Err(format!("{label} must be a number or null.")),
+    }
+}
+
+fn parse_clip_range_from_payload(p: &Value) -> Result<Option<ClipRange>, String> {
+    let start_seconds = parse_optional_seconds(p.get("clipStartSeconds"), "clipStartSeconds")?;
+    let end_seconds = parse_optional_seconds(p.get("clipEndSeconds"), "clipEndSeconds")?;
+    let accurate = p.get("clipAccurate").and_then(Value::as_bool).unwrap_or(false);
+    let duration_secs = parse_optional_seconds(p.get("durationSecs"), "durationSecs")
+        .ok()
+        .flatten();
+    ClipRange {
+        start_seconds,
+        end_seconds,
+        accurate,
+    }
+    .validate(duration_secs)
+}
+
+fn clip_range_from_job(job: &Value) -> Option<ClipRange> {
+    let start_seconds = job["clipStartSeconds"].as_f64();
+    let end_seconds = job["clipEndSeconds"].as_f64();
+    let accurate = job["clipAccurate"].as_bool().unwrap_or(false);
+    ClipRange {
+        start_seconds,
+        end_seconds,
+        accurate,
+    }
+    .validate(None)
+    .ok()
+    .flatten()
+}
+
 fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io::Result<()> {
     let Some(url) = p["url"].as_str() else {
         return response(
@@ -1583,6 +1658,17 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
     };
     if let Err(e) = validate_url(url) {
         return response(stream, 400, json!({"error":e}));
+    }
+    let clip = match parse_clip_range_from_payload(p) {
+        Ok(c) => c,
+        Err(e) => return response(stream, 400, json!({"error": e})),
+    };
+    if clip.is_some() && web::find_ffmpeg().is_none() {
+        return response(
+            stream,
+            400,
+            json!({"error":"FFmpeg is required for clip trimming. Open Settings -> Engine & Tools to install FFmpeg, or add it to PATH."}),
+        );
     }
     let id = format!("{}-{}", now_nanos(), std::process::id());
     let raw_output_name = sanitize_filename_stem(p["outputName"].as_str().unwrap_or("hls-video"));
@@ -1609,11 +1695,14 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
     let template = app.settings.read().unwrap().filename_template.clone();
     let quality_token = compact_quality_token(quality_id.as_deref(), quality_label.as_deref());
     let date_token = utc_date_iso();
-    let templated_stem = render_filename_template(
+    let clip_token = clip.and_then(|c| c.filename_token());
+    let clip_label = clip.and_then(|c| c.display_label());
+    let templated_stem = render_filename_template_with_clip(
         &template,
         &raw_output_name,
         quality_token.as_deref(),
         Some(&date_token),
+        clip_token.as_deref(),
     );
     let (file_name, res_key) =
         reserve_unique_file_name(app, &effective_dir, &templated_stem, output_format.extension());
@@ -1646,6 +1735,10 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         "outputDir": output_dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
         "reservationKey": res_key,
         "requiresBrowserSession": requires_browser_session,
+        "clipStartSeconds": clip.and_then(|c| c.start_seconds),
+        "clipEndSeconds": clip.and_then(|c| c.end_seconds),
+        "clipAccurate": clip.is_some_and(|c| c.accurate),
+        "clipLabel": clip_label,
         "createdAt": now_ts,
         "updatedAt": now_ts,
         "startedAt": null,
@@ -1687,6 +1780,7 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
             output_dir,
             browser_headers: parsed_headers,
             prior_elapsed_ms: 0,
+            clip,
         },
         control: RunControl::new(),
     };
@@ -1744,11 +1838,14 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
     let template = app.settings.read().unwrap().filename_template.clone();
     let quality_token = compact_quality_token(quality_id.as_deref(), quality_label.as_deref());
     let date_token = utc_date_iso();
-    let templated_stem = render_filename_template(
+    let clip = clip_range_from_job(job);
+    let clip_token = clip.and_then(|c| c.filename_token());
+    let templated_stem = render_filename_template_with_clip(
         &template,
         &output_name,
         quality_token.as_deref(),
         Some(&date_token),
+        clip_token.as_deref(),
     );
     drop(jobs);
     let (file_name, res_key) =
@@ -1810,6 +1907,7 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
             output_dir,
             browser_headers: headers,
             prior_elapsed_ms: 0,
+            clip,
         },
         control: RunControl::new(),
     };
@@ -1965,6 +2063,7 @@ fn prepare_resume_task(
         .unwrap_or_else(|| reservation_key(&effective_dir, &file_name));
     app.reserved_outputs.lock().unwrap().insert(res_key.clone());
 
+    let clip = clip_range_from_job(job);
     let prior_elapsed_ms = job["elapsedMs"].as_u64().unwrap_or(0);
     job["status"] = json!("queued");
     job["phase"] = json!("queued");
@@ -2000,6 +2099,7 @@ fn prepare_resume_task(
             output_dir,
             browser_headers: resolved_headers,
             prior_elapsed_ms,
+            clip,
         },
         control: RunControl::new(),
     };
@@ -2128,6 +2228,7 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                 proxy,
                 proxy_url.as_deref(),
                 Some(&partial_dir),
+                params.clip.as_ref(),
                 &cancel,
                 &pause,
                 {
@@ -2210,6 +2311,9 @@ fn run_download(task: PendingTask, app: Arc<App>) {
             ffmpeg_path: web::find_ffmpeg(),
             speed_limit_kbps,
             partial_dir: Some(partial_dir.clone()),
+            clip_start_seconds: params.clip.and_then(|c| c.start_seconds),
+            clip_end_seconds: params.clip.and_then(|c| c.end_seconds),
+            clip_accurate: params.clip.is_some_and(|c| c.accurate),
         };
         let session_base_bytes = Arc::new(Mutex::new(None::<u64>));
         HlsAdapter
@@ -3282,6 +3386,7 @@ mod tests {
                     output_dir: None,
                     browser_headers: HashMap::new(),
                     prior_elapsed_ms: 0,
+                    clip: None,
                 },
                 control: RunControl::new(),
             }
@@ -3649,6 +3754,7 @@ mod tests {
                     output_dir: None,
                     browser_headers: HashMap::new(),
                     prior_elapsed_ms: 0,
+                    clip: None,
                 },
                 control: RunControl::new(),
             };
@@ -3753,6 +3859,113 @@ mod tests {
 
         cleanup_job_partial_dir(&portable_data, "a1b2-1");
         assert!(!active_dir.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clip_range_payload_validation_and_filename_token_rendering() {
+        let valid = parse_clip_range_from_payload(&json!({
+            "clipStartSeconds": 70.0,
+            "clipEndSeconds": 165.0,
+            "clipAccurate": true,
+            "durationSecs": 300.0
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(valid.start_seconds, Some(70.0));
+        assert_eq!(valid.end_seconds, Some(165.0));
+        assert!(valid.accurate);
+        assert_eq!(valid.filename_token().as_deref(), Some("01m10s-02m45s"));
+
+        // Clamp end beyond durationSecs.
+        let clamped = parse_clip_range_from_payload(&json!({
+            "clipStartSeconds": 10.0,
+            "clipEndSeconds": 999.0,
+            "durationSecs": 120.0
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(clamped.end_seconds, Some(120.0));
+
+        // Reject invalid ranges.
+        assert!(parse_clip_range_from_payload(&json!({ "clipStartSeconds": -1 })).is_err());
+        assert!(parse_clip_range_from_payload(&json!({ "clipStartSeconds": 50, "clipEndSeconds": 50 })).is_err());
+        assert!(parse_clip_range_from_payload(&json!({ "clipStartSeconds": 200, "durationSecs": 120 })).is_err());
+        assert!(parse_clip_range_from_payload(&json!({ "clipStartSeconds": "bad" })).is_err());
+
+        // Filename template with {clip} token persists and validates.
+        let root = temp_engine_dir("clip-tpl");
+        let app = test_app(&root, 2);
+        let snap = apply_settings_update(&app, &json!({ "filenameTemplate": "{title} [{clip}]" })).unwrap();
+        assert_eq!(snap["filenameTemplate"], "{title} [{clip}]");
+        let rendered = render_filename_template_with_clip(
+            "{title} [{clip}]",
+            "My Video",
+            Some("1080p"),
+            None,
+            valid.filename_token().as_deref(),
+        );
+        assert_eq!(rendered, "My Video [01m10s-02m45s]");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retry_and_resume_preserve_clip_range_metadata() {
+        let root = temp_engine_dir("clip-retry-resume");
+        let data_dir = root.join("data");
+        let job_dir = data_dir.join(".jobs");
+        let default_output_dir = root.join("downloads");
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::create_dir_all(&default_output_dir).unwrap();
+
+        let job_id = "44556-778";
+        let persisted = json!({
+            "id": job_id,
+            "schemaVersion": 1,
+            "sourceType": "hls",
+            "status": "paused",
+            "phase": "paused",
+            "progress": 50,
+            "fileName": "demo [00m10s-00m30s].mp4",
+            "outputName": "demo",
+            "clipStartSeconds": 10.0,
+            "clipEndSeconds": 30.0,
+            "clipAccurate": true,
+            "clipLabel": "00:10 – 00:30",
+            "createdAt": 1000,
+            "updatedAt": 1000,
+            "sourceUrl": "https://example.test/vod/media.m3u8",
+            "concurrency": 4,
+            "useProxy": false
+        });
+        persist(&job_dir, &persisted).unwrap();
+
+        let settings = load_engine_config(&data_dir, &default_output_dir);
+        let restarted = Arc::new(
+            load_app(data_dir, job_dir, default_output_dir, settings, &root.join("legacy")).unwrap(),
+        );
+
+        let (resume_task, _) = prepare_resume_task(&restarted, job_id, &json!({})).unwrap();
+        assert_eq!(
+            resume_task.params.clip,
+            Some(ClipRange {
+                start_seconds: Some(10.0),
+                end_seconds: Some(30.0),
+                accurate: true,
+            })
+        );
+
+        restarted.jobs.lock().unwrap().get_mut(job_id).unwrap()["status"] = json!("error");
+        let (retry_task, _) = prepare_retry_task(&restarted, job_id).unwrap();
+        assert_eq!(
+            retry_task.params.clip,
+            Some(ClipRange {
+                start_seconds: Some(10.0),
+                end_seconds: Some(30.0),
+                accurate: true,
+            })
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

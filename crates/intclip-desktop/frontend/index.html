@@ -264,6 +264,8 @@
                       <option value="{title} [{quality}]">Title [quality] (video [1080p].mp4)</option>
                       <option value="{title} - {quality}">Title - quality (video - 1080p.mp4)</option>
                       <option value="{title} ({date})">Title (date) (video (2026-12-20).mp4)</option>
+                      <option value="{title} [{clip}]">Title [clip] (video [01m10s-02m45s].mp4)</option>
+                      <option value="{title} [{quality}] [{clip}]">Title [quality] [clip] (video [1080p] [01m10s-02m45s].mp4)</option>
                     </select>
                     <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <path d="m6 9 6 6 6-6"/>
@@ -636,6 +638,36 @@
           </div>
         </div>
         <p id="add-route-hint" class="field-hint" hidden></p>
+
+        <details id="add-clip-details" class="clip-section">
+          <summary class="clip-summary">
+            <span>Clip range (optional)</span>
+            <span id="add-clip-badge" class="clip-badge" hidden></span>
+          </summary>
+          <div class="clip-body">
+            <p id="add-clip-ffmpeg-warn" class="info-banner" hidden>
+              FFmpeg is required to trim clips. Open <strong>Settings → Engine &amp; Tools</strong> to install FFmpeg.
+            </p>
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="add-clip-start">Start</label>
+                <input id="add-clip-start" class="text-input mono-input" type="text" placeholder="00:00" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="form-field">
+                <label for="add-clip-end">End</label>
+                <input id="add-clip-end" class="text-input mono-input" type="text" placeholder="End of video" autocomplete="off" spellcheck="false">
+              </div>
+            </div>
+            <div class="clip-footer-row">
+              <label class="checkbox-label">
+                <input id="add-clip-accurate" type="checkbox">
+                <span>Exact cut (re-encode)</span>
+              </label>
+              <button id="add-clip-reset" class="subtle-btn compact-btn" type="button">Reset</button>
+            </div>
+            <p id="add-clip-summary" class="clip-summary-note">Leave blank to download the full video. Accepts SS, MM:SS, or HH:MM:SS.</p>
+          </div>
+        </details>
       </div>
     </div>
 

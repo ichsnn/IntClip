@@ -92,6 +92,9 @@ fn download_request(playlist_url: String, output_dir: std::path::PathBuf) -> Dow
         ffmpeg_path: None,
         speed_limit_kbps: 0,
         partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
     }
 }
 
@@ -830,6 +833,9 @@ fn remuxes_hls_with_explicit_managed_ffmpeg_path() {
         ffmpeg_path: Some(managed_ffmpeg),
         speed_limit_kbps: 0,
         partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
     };
     let result = HlsAdapter
         .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1030,6 +1036,9 @@ fn exports_audio_only_m4a_skipping_video_segments() {
         ffmpeg_path: None,
         speed_limit_kbps: 0,
         partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
     };
     let result = HlsAdapter
         .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1069,6 +1078,9 @@ fn exports_audio_only_mp3_via_ffmpeg_transcode() {
         ffmpeg_path: None,
         speed_limit_kbps: 0,
         partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
     };
     let result = HlsAdapter
         .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1156,6 +1168,9 @@ fn pause_mid_download_and_resume_skips_completed_segments_and_remuxes_mp4() {
         ffmpeg_path: None,
         speed_limit_kbps: 0,
         partial_dir: Some(partial_dir.clone()),
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
     };
     let mut ctx = direct_context();
     ctx.concurrency = 1;
@@ -1260,6 +1275,9 @@ fn resume_redownloads_truncated_or_missing_segment_file() {
         ffmpeg_path: None,
         speed_limit_kbps: 0,
         partial_dir: Some(partial_dir.clone()),
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
     };
     let mut ctx = direct_context();
     ctx.concurrency = 1;
@@ -1306,5 +1324,227 @@ fn resume_redownloads_truncated_or_missing_segment_file() {
 
     assert_playable_mp4(&res2.path, false);
     assert!(!partial_dir.exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn generate_4s_hls_routes(dir: &std::path::Path) -> HashMap<String, (&'static str, Vec<u8>)> {
+    std::fs::create_dir_all(dir).unwrap();
+    let playlist_path = dir.join("media.m3u8");
+    let seg_pattern = dir.join("seg%d.ts");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=4:size=320x240:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-keyint_min",
+            "25",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-f",
+            "hls",
+            "-hls_time",
+            "1",
+            "-hls_list_size",
+            "0",
+            "-hls_segment_filename",
+        ])
+        .arg(&seg_pattern)
+        .arg(&playlist_path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "ffmpeg failed generating 4s HLS clip fixture");
+
+    let mut routes = HashMap::new();
+    let m3u8_bytes = std::fs::read(&playlist_path).unwrap();
+    routes.insert(
+        "/media.m3u8".into(),
+        ("application/vnd.apple.mpegurl", m3u8_bytes),
+    );
+    for i in 0..4 {
+        let seg_file = dir.join(format!("seg{i}.ts"));
+        let bytes = std::fs::read(&seg_file).unwrap();
+        routes.insert(format!("/seg{i}.ts"), ("video/mp2t", bytes));
+    }
+    routes
+}
+
+fn probe_duration_seconds(path: &std::path::Path) -> f64 {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .unwrap()
+}
+
+#[test]
+fn clip_trim_fetches_only_overlapping_segments_and_matches_duration() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let root = output_dir();
+    let routes = generate_4s_hls_routes(&root.join("fixture"));
+    let (base_url, hits, stop, server) = serve_counting_routes(routes);
+
+    // 1. Fast stream-copy cut [1.0, 3.0] -> only seg1.ts & seg2.ts requested, duration ~2.0s.
+    let fast_out = root.join("fast");
+    let fast_req = DownloadRequest {
+        playlist_url: format!("{base_url}/media.m3u8"),
+        output_dir: fast_out,
+        file_name: "clip-fast.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: Some(1.0),
+        clip_end_seconds: Some(3.0),
+        clip_accurate: false,
+    };
+    let fast_res = HlsAdapter
+        .download_to(
+            &fast_req,
+            &direct_context(),
+            &AtomicBool::new(false),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+    assert_playable_mp4(&fast_res.path, true);
+    let fast_dur = probe_duration_seconds(&fast_res.path);
+    assert!(
+        (fast_dur - 2.0).abs() < 0.35,
+        "expected fast clip ~2.0s, got {fast_dur:.3}s"
+    );
+    {
+        let h = hits.lock().unwrap();
+        assert_eq!(h.get("/seg0.ts").copied().unwrap_or(0), 0, "seg0 must be pruned");
+        assert_eq!(h.get("/seg3.ts").copied().unwrap_or(0), 0, "seg3 must be pruned");
+        assert_eq!(h.get("/seg1.ts").copied().unwrap_or(0), 1);
+        assert_eq!(h.get("/seg2.ts").copied().unwrap_or(0), 1);
+    }
+
+    // 2. Accurate re-encode cut [1.2, 2.7] -> only seg1.ts & seg2.ts requested again, duration ~1.5s.
+    let acc_out = root.join("accurate");
+    let acc_req = DownloadRequest {
+        playlist_url: format!("{base_url}/media.m3u8"),
+        output_dir: acc_out,
+        file_name: "clip-accurate.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: Some(1.2),
+        clip_end_seconds: Some(2.7),
+        clip_accurate: true,
+    };
+    let acc_res = HlsAdapter
+        .download_to(
+            &acc_req,
+            &direct_context(),
+            &AtomicBool::new(false),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+    assert_playable_mp4(&acc_res.path, true);
+    let acc_dur = probe_duration_seconds(&acc_res.path);
+    assert!(
+        (acc_dur - 1.5).abs() < 0.25,
+        "expected accurate clip ~1.5s, got {acc_dur:.3}s"
+    );
+    {
+        let h = hits.lock().unwrap();
+        assert_eq!(h.get("/seg0.ts").copied().unwrap_or(0), 0, "seg0 must stay pruned");
+        assert_eq!(h.get("/seg3.ts").copied().unwrap_or(0), 0, "seg3 must stay pruned");
+        assert_eq!(h.get("/seg1.ts").copied().unwrap_or(0), 2);
+        assert_eq!(h.get("/seg2.ts").copied().unwrap_or(0), 2);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn clip_trim_audio_only_m4a_and_mp3_produces_trimmed_audio() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let root = output_dir();
+    let routes = generate_4s_hls_routes(&root.join("fixture-audio"));
+    let (base_url, hits, stop, server) = serve_counting_routes(routes);
+
+    for (quality_id, ext, file_name) in [
+        ("audio-m4a", "m4a", "clip.m4a"),
+        ("audio-mp3", "mp3", "clip.mp3"),
+    ] {
+        let req = DownloadRequest {
+            playlist_url: format!("{base_url}/media.m3u8"),
+            output_dir: root.join(ext),
+            file_name: file_name.into(),
+            selected_quality_id: Some(quality_id.into()),
+            ffmpeg_path: None,
+            speed_limit_kbps: 0,
+            partial_dir: None,
+            clip_start_seconds: Some(1.0),
+            clip_end_seconds: Some(3.0),
+            clip_accurate: false,
+        };
+        let res = HlsAdapter
+            .download_to(
+                &req,
+                &direct_context(),
+                &AtomicBool::new(false),
+                Arc::new(|_, _| {}),
+            )
+            .unwrap();
+        assert_audio_only_output(&res.path, ext);
+        let dur = probe_duration_seconds(&res.path);
+        assert!(
+            (dur - 2.0).abs() < 0.35,
+            "expected trimmed {ext} ~2.0s, got {dur:.3}s"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+
+    let h = hits.lock().unwrap();
+    assert_eq!(h.get("/seg0.ts").copied().unwrap_or(0), 0);
+    assert_eq!(h.get("/seg3.ts").copied().unwrap_or(0), 0);
+    assert_eq!(h.get("/seg1.ts").copied().unwrap_or(0), 2);
+    assert_eq!(h.get("/seg2.ts").copied().unwrap_or(0), 2);
     let _ = std::fs::remove_dir_all(root);
 }

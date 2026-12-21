@@ -1,4 +1,4 @@
-use intclip_core::OutputFormat;
+use intclip_core::{ClipRange, OutputFormat};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -323,6 +323,7 @@ fn build_ytdlp_download_args(
     use_proxy: bool,
     proxy_url: Option<&str>,
     partial_dir: Option<&Path>,
+    clip: Option<&ClipRange>,
 ) -> Result<Vec<std::ffi::OsString>, String> {
     let fragments = concurrency.clamp(1, 16).to_string();
     let mut args: Vec<std::ffi::OsString> = [
@@ -370,6 +371,15 @@ fn build_ytdlp_download_args(
     if let Some(dir) = ffmpeg_location_dir(ffmpeg_path) {
         args.push("--ffmpeg-location".into());
         args.push(dir.as_os_str().to_owned());
+    }
+    if let Some(clip) = clip.filter(|c| c.is_active()) {
+        if let Some(section) = clip.ytdlp_section() {
+            args.push("--download-sections".into());
+            args.push(section.into());
+        }
+        if clip.accurate {
+            args.push("--force-keyframes-at-cuts".into());
+        }
     }
     if use_proxy {
         let proxy = proxy_url
@@ -422,6 +432,7 @@ pub fn download_ytdlp(
     use_proxy: bool,
     proxy_url: Option<&str>,
     partial_dir: Option<&Path>,
+    clip: Option<&ClipRange>,
     cancel: &Arc<AtomicBool>,
     pause: &Arc<AtomicBool>,
     on_progress: impl Fn(WebProgress) + Send + Sync + 'static,
@@ -448,6 +459,11 @@ pub fn download_ytdlp(
     let label = quality_label_for(quality_id);
     let output_format = OutputFormat::from_quality_id(quality_id);
     let ffmpeg = find_ffmpeg();
+    if clip.is_some_and(ClipRange::is_active) && ffmpeg.is_none() {
+        return Err(WebDownloadError::Failed(
+            "FFmpeg is required for clip trimming. Open Settings -> Engine & Tools to install FFmpeg, or add it to PATH.".to_owned(),
+        ));
+    }
     let args = build_ytdlp_download_args(
         url,
         out_path,
@@ -459,6 +475,7 @@ pub fn download_ytdlp(
         use_proxy,
         proxy_url,
         partial_dir,
+        clip,
     )
     .map_err(WebDownloadError::Failed)?;
 
@@ -1122,6 +1139,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .unwrap();
         let pos = args_with
@@ -1139,6 +1157,7 @@ mod tests {
             None,
             0,
             false,
+            None,
             None,
             None,
         )
@@ -1161,6 +1180,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .unwrap();
         let pos = limited
@@ -1178,6 +1198,7 @@ mod tests {
             None,
             0,
             false,
+            None,
             None,
             None,
         )
@@ -1199,6 +1220,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(m4a.iter().any(|a| a == "-x"));
@@ -1218,6 +1240,7 @@ mod tests {
             None,
             0,
             false,
+            None,
             None,
             None,
         )
@@ -1244,6 +1267,7 @@ mod tests {
             false,
             None,
             Some(&partial),
+            None,
         )
         .unwrap();
         assert!(args.iter().any(|a| a == "--continue"));
@@ -1269,11 +1293,124 @@ mod tests {
             false,
             None,
             Some(&partial),
+            None,
         )
         .unwrap();
         assert!(audio_args.iter().any(|a| a == "--continue"));
         assert!(!audio_args.iter().any(|a| a == "--no-part"));
         let o_pos = audio_args.iter().position(|a| a == "-o").unwrap();
         assert_eq!(audio_args[o_pos + 1], "track.%(ext)s");
+    }
+
+    #[test]
+    fn ytdlp_download_args_include_download_sections_and_force_keyframes() {
+        let out = PathBuf::from(r"C:\Downloads\clip.mp4");
+        let fast = ClipRange {
+            start_seconds: Some(70.0),
+            end_seconds: Some(165.0),
+            accurate: false,
+        };
+        let args_fast = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            None,
+            0,
+            false,
+            None,
+            None,
+            Some(&fast),
+        )
+        .unwrap();
+        let pos = args_fast
+            .iter()
+            .position(|a| a == "--download-sections")
+            .expect("expected --download-sections");
+        assert_eq!(args_fast[pos + 1], "*00:01:10-00:02:45");
+        assert!(!args_fast.iter().any(|a| a == "--force-keyframes-at-cuts"));
+
+        let accurate = ClipRange {
+            start_seconds: Some(70.0),
+            end_seconds: Some(165.0),
+            accurate: true,
+        };
+        let args_acc = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            None,
+            0,
+            false,
+            None,
+            None,
+            Some(&accurate),
+        )
+        .unwrap();
+        assert!(args_acc.iter().any(|a| a == "--force-keyframes-at-cuts"));
+
+        let start_only = ClipRange {
+            start_seconds: Some(70.0),
+            end_seconds: None,
+            accurate: false,
+        };
+        let args_start = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            None,
+            0,
+            false,
+            None,
+            None,
+            Some(&start_only),
+        )
+        .unwrap();
+        let pos = args_start.iter().position(|a| a == "--download-sections").unwrap();
+        assert_eq!(args_start[pos + 1], "*00:01:10-inf");
+
+        let end_only = ClipRange {
+            start_seconds: None,
+            end_seconds: Some(165.0),
+            accurate: false,
+        };
+        let args_end = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            None,
+            0,
+            false,
+            None,
+            None,
+            Some(&end_only),
+        )
+        .unwrap();
+        let pos = args_end.iter().position(|a| a == "--download-sections").unwrap();
+        assert_eq!(args_end[pos + 1], "*00:00:00-00:02:45");
+
+        let args_none = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            None,
+            0,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!args_none.iter().any(|a| a == "--download-sections"));
+        assert!(!args_none.iter().any(|a| a == "--force-keyframes-at-cuts"));
     }
 }

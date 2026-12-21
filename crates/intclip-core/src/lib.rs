@@ -16,6 +16,8 @@ pub const ALLOWED_FILENAME_TEMPLATES: &[&str] = &[
     "{title} [{quality}]",
     "{title} - {quality}",
     "{title} ({date})",
+    "{title} [{clip}]",
+    "{title} [{quality}] [{clip}]",
 ];
 
 fn default_max_concurrent_jobs() -> usize {
@@ -148,11 +150,232 @@ pub fn sanitize_filename_stem(raw: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipRange {
+    pub start_seconds: Option<f64>,
+    pub end_seconds: Option<f64>,
+    #[serde(default)]
+    pub accurate: bool,
+}
+
+impl ClipRange {
+    pub fn is_active(&self) -> bool {
+        self.end_seconds.is_some() || self.start_seconds.is_some_and(|s| s > 0.0)
+    }
+
+    pub fn validate(&self, known_duration_seconds: Option<f64>) -> Result<Option<Self>, String> {
+        let mut start = match self.start_seconds {
+            Some(s) => {
+                if !s.is_finite() || s < 0.0 {
+                    return Err("Clip start time must be a non-negative number.".into());
+                }
+                Some(s)
+            }
+            None => None,
+        };
+        let mut end = match self.end_seconds {
+            Some(e) => {
+                if !e.is_finite() || e <= 0.0 {
+                    return Err("Clip end time must be greater than 0.".into());
+                }
+                Some(e)
+            }
+            None => None,
+        };
+        if let (Some(s), Some(e)) = (start, end) {
+            if s >= e {
+                return Err("Clip start time must be less than end time.".into());
+            }
+        }
+        if let Some(dur) = known_duration_seconds.filter(|d| d.is_finite() && *d > 0.0) {
+            if start.is_some_and(|s| s >= dur) {
+                return Err("Clip start time exceeds media duration.".into());
+            }
+            if let Some(e) = end {
+                if e > dur {
+                    end = Some(dur);
+                }
+            }
+            if let (Some(s), Some(e)) = (start, end) {
+                if s >= e {
+                    return Err("Clip start time must be less than end time.".into());
+                }
+            }
+        }
+        if start == Some(0.0) && end.is_none() {
+            start = None;
+        }
+        let normalized = Self {
+            start_seconds: start,
+            end_seconds: end,
+            accurate: self.accurate,
+        };
+        if !normalized.is_active() {
+            return Ok(None);
+        }
+        Ok(Some(normalized))
+    }
+
+    pub fn display_label(&self) -> Option<String> {
+        if !self.is_active() {
+            return None;
+        }
+        let start_label = format_timestamp_hms(self.start_seconds.unwrap_or(0.0));
+        let end_label = self
+            .end_seconds
+            .map(format_timestamp_hms)
+            .unwrap_or_else(|| "end".to_owned());
+        Some(format!("{start_label} – {end_label}"))
+    }
+
+    pub fn filename_token(&self) -> Option<String> {
+        format_clip_filename_token(self.start_seconds, self.end_seconds)
+    }
+
+    pub fn ytdlp_section(&self) -> Option<String> {
+        if !self.is_active() {
+            return None;
+        }
+        let start_s = format_ytdlp_timestamp(self.start_seconds.unwrap_or(0.0));
+        let end_s = self
+            .end_seconds
+            .map(format_ytdlp_timestamp)
+            .unwrap_or_else(|| "inf".to_owned());
+        Some(format!("*{start_s}-{end_s}"))
+    }
+}
+
+pub fn parse_timestamp_seconds(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Timestamp cannot be empty.".into());
+    }
+    if trimmed.starts_with('-') {
+        return Err("Timestamp must be non-negative.".into());
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return Err("Invalid timestamp format. Use SS, MM:SS, or HH:MM:SS.".into());
+    }
+    let parse_sec = |s: &str| -> Result<f64, String> {
+        let v = s
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| "Invalid timestamp number.".to_owned())?;
+        if !v.is_finite() || v < 0.0 {
+            return Err("Timestamp must be a non-negative number.".into());
+        }
+        Ok(v)
+    };
+    let parse_int = |s: &str| -> Result<u64, String> {
+        let t = s.trim();
+        if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit()) {
+            return Err("Invalid timestamp component.".into());
+        }
+        t.parse::<u64>()
+            .map_err(|_| "Invalid timestamp component.".to_owned())
+    };
+    match parts.len() {
+        1 => parse_sec(parts[0]),
+        2 => {
+            let mins = parse_int(parts[0])?;
+            let secs = parse_sec(parts[1])?;
+            if secs >= 60.0 {
+                return Err("Seconds must be less than 60 in MM:SS format.".into());
+            }
+            Ok((mins as f64) * 60.0 + secs)
+        }
+        3 => {
+            let hours = parse_int(parts[0])?;
+            let mins = parse_int(parts[1])?;
+            let secs = parse_sec(parts[2])?;
+            if mins >= 60 || secs >= 60.0 {
+                return Err("Minutes and seconds must be less than 60 in HH:MM:SS format.".into());
+            }
+            Ok((hours as f64) * 3600.0 + (mins as f64) * 60.0 + secs)
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn split_hms_millis(seconds: f64) -> (u64, u64, u64, u64) {
+    let clamped = if seconds.is_finite() && seconds > 0.0 {
+        seconds
+    } else {
+        0.0
+    };
+    let total_ms = (clamped * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_sec = total_ms / 1000;
+    let s = total_sec % 60;
+    let total_min = total_sec / 60;
+    let m = total_min % 60;
+    let h = total_min / 60;
+    (h, m, s, ms)
+}
+
+fn format_ms_suffix(ms: u64) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    let s = format!("{ms:03}");
+    let trimmed = s.trim_end_matches('0');
+    format!(".{trimmed}")
+}
+
+pub fn format_timestamp_hms(seconds: f64) -> String {
+    let (h, m, s, ms) = split_hms_millis(seconds);
+    let frac = format_ms_suffix(ms);
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}{frac}")
+    } else {
+        format!("{m:02}:{s:02}{frac}")
+    }
+}
+
+pub fn format_ytdlp_timestamp(seconds: f64) -> String {
+    let (h, m, s, ms) = split_hms_millis(seconds);
+    let frac = format_ms_suffix(ms);
+    format!("{h:02}:{m:02}:{s:02}{frac}")
+}
+
+fn format_clip_part_token(seconds: f64) -> String {
+    let (h, m, s, _ms) = split_hms_millis(seconds);
+    if h > 0 {
+        format!("{h:02}h{m:02}m{s:02}s")
+    } else {
+        format!("{m:02}m{s:02}s")
+    }
+}
+
+pub fn format_clip_filename_token(start: Option<f64>, end: Option<f64>) -> Option<String> {
+    let active = end.is_some() || start.is_some_and(|s| s > 0.0);
+    if !active {
+        return None;
+    }
+    let start_tok = format_clip_part_token(start.unwrap_or(0.0));
+    let end_tok = end
+        .map(format_clip_part_token)
+        .unwrap_or_else(|| "end".to_owned());
+    Some(format!("{start_tok}-{end_tok}"))
+}
+
 pub fn render_filename_template(
     template: &str,
     title: &str,
     quality: Option<&str>,
     date: Option<&str>,
+) -> String {
+    render_filename_template_with_clip(template, title, quality, date, None)
+}
+
+pub fn render_filename_template_with_clip(
+    template: &str,
+    title: &str,
+    quality: Option<&str>,
+    date: Option<&str>,
+    clip: Option<&str>,
 ) -> String {
     let safe_tpl = if is_valid_filename_template(template) {
         template.trim()
@@ -168,11 +391,16 @@ pub fn render_filename_template(
         .map(|d| d.trim())
         .filter(|d| !d.is_empty())
         .unwrap_or("");
+    let clean_clip = clip
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .unwrap_or("");
 
     let mut rendered = safe_tpl
         .replace("{title}", &clean_title)
         .replace("{quality}", clean_quality)
-        .replace("{date}", clean_date);
+        .replace("{date}", clean_date)
+        .replace("{clip}", clean_clip);
 
     // Clean up empty token wrappers when optional metadata is unavailable.
     rendered = rendered
@@ -998,5 +1226,84 @@ mod tests {
         // Once j2's earlier run finishes, its newer run may dispatch.
         assert_eq!(q.finish(2), Some("j2".into()));
         assert_eq!(q.next_dispatchable(), Some(("j2".into(), 5)));
+    }
+
+    #[test]
+    fn parse_and_format_clip_timestamps() {
+        assert_eq!(parse_timestamp_seconds("90"), Ok(90.0));
+        assert_eq!(parse_timestamp_seconds("12.5"), Ok(12.5));
+        assert_eq!(parse_timestamp_seconds("01:10"), Ok(70.0));
+        assert_eq!(parse_timestamp_seconds("1:05.5"), Ok(65.5));
+        assert_eq!(parse_timestamp_seconds("01:02:03.25"), Ok(3723.25));
+
+        for bad in ["", "-5", "01:75", "1:60:00", "1:2:3:4", "abc", "NaN"] {
+            assert!(parse_timestamp_seconds(bad).is_err(), "expected error for {bad:?}");
+        }
+
+        assert_eq!(format_timestamp_hms(70.0), "01:10");
+        assert_eq!(format_timestamp_hms(3723.25), "01:02:03.25");
+        assert_eq!(format_ytdlp_timestamp(70.0), "00:01:10");
+        assert_eq!(format_ytdlp_timestamp(12.5), "00:00:12.5");
+        assert_eq!(format_clip_filename_token(Some(70.0), Some(165.0)).as_deref(), Some("01m10s-02m45s"));
+        assert_eq!(format_clip_filename_token(Some(3723.0), Some(3900.0)).as_deref(), Some("01h02m03s-01h05m00s"));
+        assert_eq!(format_clip_filename_token(Some(70.0), None).as_deref(), Some("01m10s-end"));
+        assert_eq!(format_clip_filename_token(None, Some(165.0)).as_deref(), Some("00m00s-02m45s"));
+        assert_eq!(format_clip_filename_token(Some(0.0), None), None);
+        assert_eq!(format_clip_filename_token(None, None), None);
+    }
+
+    #[test]
+    fn clip_range_validation_and_ytdlp_section() {
+        let none_range = ClipRange { start_seconds: Some(0.0), end_seconds: None, accurate: false };
+        assert_eq!(none_range.validate(Some(120.0)), Ok(None));
+
+        let valid = ClipRange { start_seconds: Some(70.0), end_seconds: Some(165.0), accurate: true };
+        let validated = valid.validate(Some(300.0)).unwrap().unwrap();
+        assert_eq!(validated.display_label().as_deref(), Some("01:10 – 02:45"));
+        assert_eq!(validated.filename_token().as_deref(), Some("01m10s-02m45s"));
+        assert_eq!(validated.ytdlp_section().as_deref(), Some("*00:01:10-00:02:45"));
+
+        // Clamp end beyond known duration.
+        let clamped = ClipRange { start_seconds: Some(10.0), end_seconds: Some(500.0), accurate: false }
+            .validate(Some(120.0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(clamped.end_seconds, Some(120.0));
+
+        // Reject start >= end, negative start, and start >= duration.
+        assert!(ClipRange { start_seconds: Some(50.0), end_seconds: Some(50.0), accurate: false }.validate(None).is_err());
+        assert!(ClipRange { start_seconds: Some(-1.0), end_seconds: Some(10.0), accurate: false }.validate(None).is_err());
+        assert!(ClipRange { start_seconds: Some(120.0), end_seconds: None, accurate: false }.validate(Some(120.0)).is_err());
+        assert!(ClipRange { start_seconds: Some(150.0), end_seconds: Some(200.0), accurate: false }.validate(Some(120.0)).is_err());
+
+        // Start-only and end-only ytdlp sections.
+        assert_eq!(
+            ClipRange { start_seconds: Some(70.0), end_seconds: None, accurate: false }.ytdlp_section().as_deref(),
+            Some("*00:01:10-inf")
+        );
+        assert_eq!(
+            ClipRange { start_seconds: None, end_seconds: Some(165.0), accurate: false }.ytdlp_section().as_deref(),
+            Some("*00:00:00-00:02:45")
+        );
+    }
+
+    #[test]
+    fn render_filename_template_with_clip_formats_and_cleans_missing_token() {
+        assert_eq!(
+            render_filename_template_with_clip("{title} [{clip}]", "Demo", Some("1080p"), None, Some("01m10s-02m45s")),
+            "Demo [01m10s-02m45s]"
+        );
+        assert_eq!(
+            render_filename_template_with_clip("{title} [{clip}]", "Demo", Some("1080p"), None, None),
+            "Demo"
+        );
+        assert_eq!(
+            render_filename_template_with_clip("{title} [{quality}] [{clip}]", "Demo", Some("720p"), None, Some("00m10s-00m30s")),
+            "Demo [720p] [00m10s-00m30s]"
+        );
+        assert_eq!(
+            render_filename_template_with_clip("{title} [{quality}] [{clip}]", "Demo", None, None, None),
+            "Demo"
+        );
     }
 }

@@ -276,6 +276,7 @@ function buildRowSubtitle(job) {
   }
   const parts = [];
   if (job.qualityLabel) parts.push(job.qualityLabel);
+  if (job.clipLabel) parts.push(`Clip ${job.clipLabel}`);
   const date = formatDateShort(job.createdAt);
   if (date) parts.push(date);
   return { text: parts.join(" · "), isError: false };
@@ -519,6 +520,7 @@ function renderSelection() {
     ["Speed", isActive && !isQueued ? `${formatSize(job.speedBytesPerSec || 0)}/s` : "—"],
     ["Segments", job.sourceType === "web" && !job.totalSegments ? "—" : `${job.completedSegments || 0} / ${job.totalSegments || 0}`],
     ["Quality", job.qualityLabel || "—"],
+    ...(job.clipLabel ? [["Clip", job.clipAccurate ? `${job.clipLabel} (exact)` : job.clipLabel]] : []),
     ["Connection", job.route || "—"],
     ["Location", job.output?.path || "—", "path-value"]
   ];
@@ -1640,8 +1642,168 @@ function resetAddDialog() {
   byId("add-start-label").textContent = "Download";
   byId("add-route").value = settings.defaultRoute;
   byId("add-workers").value = String(settings.workerCount);
+  byId("add-clip-details").open = false;
+  byId("add-clip-start").value = "";
+  byId("add-clip-end").value = "";
+  byId("add-clip-end").placeholder = "End of video";
+  byId("add-clip-accurate").checked = false;
+  byId("add-clip-badge").hidden = true;
+  byId("add-clip-badge").textContent = "";
+  byId("add-clip-ffmpeg-warn").hidden = true;
+  const clipSummary = byId("add-clip-summary");
+  clipSummary.textContent = "Leave blank to download the full video. Accepts SS, MM:SS, or HH:MM:SS.";
+  clipSummary.classList.remove("ok", "error");
   updateAddRouteHint();
   updateBatchRouteHint();
+}
+
+function parseTimestampInput(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return { empty: true, value: null };
+  if (trimmed.startsWith("-")) return { empty: false, error: "Timestamp must be non-negative." };
+  const parts = trimmed.split(":");
+  if (parts.length > 3) return { empty: false, error: "Use SS, MM:SS, or HH:MM:SS." };
+  const num = s => {
+    const t = s.trim();
+    if (!t || !/^\d+(?:\.\d+)?$/.test(t)) return NaN;
+    return Number(t);
+  };
+  let seconds = 0;
+  if (parts.length === 1) {
+    seconds = num(parts[0]);
+  } else if (parts.length === 2) {
+    const m = /^\d+$/.test(parts[0].trim()) ? Number(parts[0].trim()) : NaN;
+    const s = num(parts[1]);
+    if (!Number.isFinite(m) || !Number.isFinite(s) || s >= 60) {
+      return { empty: false, error: "Use valid MM:SS (seconds < 60)." };
+    }
+    seconds = m * 60 + s;
+  } else {
+    const h = /^\d+$/.test(parts[0].trim()) ? Number(parts[0].trim()) : NaN;
+    const m = /^\d+$/.test(parts[1].trim()) ? Number(parts[1].trim()) : NaN;
+    const s = num(parts[2]);
+    if (!Number.isFinite(h) || !Number.isFinite(m) || !Number.isFinite(s) || m >= 60 || s >= 60) {
+      return { empty: false, error: "Use valid HH:MM:SS (min/sec < 60)." };
+    }
+    seconds = h * 3600 + m * 60 + s;
+  }
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    return { empty: false, error: "Invalid timestamp." };
+  }
+  return { empty: false, value: seconds };
+}
+
+function formatClipDuration(seconds) {
+  const total = Math.max(0, Number(seconds) || 0);
+  const rounded = Math.round(total * 10) / 10;
+  const h = Math.floor(rounded / 3600);
+  const m = Math.floor((rounded % 3600) / 60);
+  const s = Math.round((rounded % 60) * 10) / 10;
+  const parts = [];
+  if (h > 0) parts.push(`${h}h`);
+  if (m > 0) parts.push(`${m}m`);
+  if (s > 0 || !parts.length) parts.push(`${s}s`);
+  return parts.join(" ");
+}
+
+function evaluateAddClipState() {
+  const startRaw = byId("add-clip-start").value;
+  const endRaw = byId("add-clip-end").value;
+  const accurate = byId("add-clip-accurate").checked;
+  const summaryEl = byId("add-clip-summary");
+  const badgeEl = byId("add-clip-badge");
+  const warnEl = byId("add-clip-ffmpeg-warn");
+  const durationSecs = Number.isFinite(addStream?.durationSecs) && addStream.durationSecs > 0
+    ? addStream.durationSecs
+    : null;
+
+  summaryEl.classList.remove("ok", "error");
+  warnEl.hidden = true;
+
+  const sParsed = parseTimestampInput(startRaw);
+  const eParsed = parseTimestampInput(endRaw);
+  if (sParsed.error || eParsed.error) {
+    const err = sParsed.error || eParsed.error;
+    summaryEl.textContent = err;
+    summaryEl.classList.add("error");
+    badgeEl.hidden = true;
+    if (addMode === "single") byId("add-start").disabled = true;
+    return { ok: false, active: true, error: err };
+  }
+
+  let start = sParsed.value;
+  let end = eParsed.value;
+  if (end !== null && end <= 0) {
+    const err = "End time must be greater than 0.";
+    summaryEl.textContent = err;
+    summaryEl.classList.add("error");
+    badgeEl.hidden = true;
+    if (addMode === "single") byId("add-start").disabled = true;
+    return { ok: false, active: true, error: err };
+  }
+  if (start !== null && end !== null && start >= end) {
+    const err = "Start time must be less than end time.";
+    summaryEl.textContent = err;
+    summaryEl.classList.add("error");
+    badgeEl.hidden = true;
+    if (addMode === "single") byId("add-start").disabled = true;
+    return { ok: false, active: true, error: err };
+  }
+  if (durationSecs !== null) {
+    if (start !== null && start >= durationSecs) {
+      const err = `Start time exceeds video duration (${formatDuration(durationSecs)}).`;
+      summaryEl.textContent = err;
+      summaryEl.classList.add("error");
+      badgeEl.hidden = true;
+      if (addMode === "single") byId("add-start").disabled = true;
+      return { ok: false, active: true, error: err };
+    }
+    if (end !== null && end > durationSecs) {
+      end = durationSecs;
+    }
+    if (start !== null && end !== null && start >= end) {
+      const err = "Start time must be less than end time.";
+      summaryEl.textContent = err;
+      summaryEl.classList.add("error");
+      badgeEl.hidden = true;
+      if (addMode === "single") byId("add-start").disabled = true;
+      return { ok: false, active: true, error: err };
+    }
+  }
+
+  const activeClip = end !== null || (start !== null && start > 0);
+  if (!activeClip) {
+    summaryEl.textContent = "Leave blank to download the full video. Accepts SS, MM:SS, or HH:MM:SS.";
+    badgeEl.hidden = true;
+    if (addMode === "single") byId("add-start").disabled = !addStream;
+    return { ok: true, active: false };
+  }
+
+  const missingFfmpeg = ffmpegAvailable === false;
+  warnEl.hidden = !missingFfmpeg;
+  const effStart = start ?? 0;
+  const effEnd = end ?? durationSecs;
+  const modeText = accurate ? "exact cut" : "fast copy";
+  if (effEnd !== null) {
+    const clipDur = Math.max(0, effEnd - effStart);
+    summaryEl.textContent = `Clip duration: ${formatClipDuration(clipDur)} · ${modeText}`;
+    badgeEl.textContent = formatClipDuration(clipDur);
+  } else {
+    summaryEl.textContent = `From ${formatDuration(effStart) || "0:00"} to end · ${modeText}`;
+    badgeEl.textContent = `from ${formatDuration(effStart) || "0:00"}`;
+  }
+  summaryEl.classList.add("ok");
+  badgeEl.hidden = false;
+  if (addMode === "single") {
+    byId("add-start").disabled = !addStream || missingFfmpeg;
+  }
+  return {
+    ok: !missingFfmpeg,
+    active: true,
+    startSeconds: start,
+    endSeconds: end,
+    accurate
+  };
 }
 
 function formatDuration(seconds) {
@@ -1753,10 +1915,15 @@ async function fetchStreamInfo() {
     );
     byId("add-quality-summary").textContent = summaryParts.join(" · ");
 
-    addStream = { url, resolvedUrl, sourceType, host: check.parsed.hostname };
+    const durationSecs = Number.isFinite(Number(data.durationSecs)) && Number(data.durationSecs) > 0
+      ? Number(data.durationSecs)
+      : null;
+    addStream = { url, resolvedUrl, sourceType, host: check.parsed.hostname, durationSecs };
+    byId("add-clip-end").placeholder = durationSecs ? formatDuration(durationSecs) : "End of video";
     byId("add-preview").hidden = false;
     byId("add-start").disabled = false;
     updateAddRouteHint();
+    evaluateAddClipState();
   } catch (error) {
     if (seq !== addFetchSeq) return;
     byId("add-error").textContent = String(error);
@@ -1841,11 +2008,18 @@ async function submitAddDownload() {
   const useProxy = byId("add-route").value === "proxy";
   const concurrency = Number(byId("add-workers").value) || 8;
 
+  const clipState = evaluateAddClipState();
+  if (!clipState.ok) {
+    byId("add-error").textContent = clipState.error || "FFmpeg is required for clip trimming.";
+    byId("add-error").hidden = false;
+    return;
+  }
+
   startBtn.disabled = true;
   byId("add-start-label").textContent = "Starting…";
   byId("add-error").hidden = true;
   try {
-    const result = await call("POST", "/download", {
+    const body = {
       url,
       sourceType: addStream.sourceType,
       concurrency,
@@ -1853,7 +2027,14 @@ async function submitAddDownload() {
       qualityId,
       qualityLabel,
       useProxy
-    });
+    };
+    if (clipState.active) {
+      if (clipState.startSeconds !== null) body.clipStartSeconds = clipState.startSeconds;
+      if (clipState.endSeconds !== null) body.clipEndSeconds = clipState.endSeconds;
+      body.clipAccurate = clipState.accurate === true;
+      if (addStream.durationSecs) body.durationSecs = addStream.durationSecs;
+    }
+    const result = await call("POST", "/download", body);
     byId("add-dialog").close();
     await refreshJobs();
     if (result?.id && settings.autoSelectNew) selectJob(result.id);
@@ -2197,6 +2378,22 @@ byId("add-route").addEventListener("change", () => {
   if (byId("add-url").value.trim() && (addStream || !byId("add-error").hidden)) {
     fetchStreamInfo();
   }
+});
+byId("add-clip-start").addEventListener("input", () => {
+  byId("add-error").hidden = true;
+  evaluateAddClipState();
+});
+byId("add-clip-end").addEventListener("input", () => {
+  byId("add-error").hidden = true;
+  evaluateAddClipState();
+});
+byId("add-clip-accurate").addEventListener("change", evaluateAddClipState);
+byId("add-clip-reset").addEventListener("click", () => {
+  byId("add-clip-start").value = "";
+  byId("add-clip-end").value = "";
+  byId("add-clip-accurate").checked = false;
+  byId("add-error").hidden = true;
+  evaluateAddClipState();
 });
 byId("add-start").addEventListener("click", submitAddDownload);
 byId("search").addEventListener("input", renderJobs);

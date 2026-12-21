@@ -1,4 +1,4 @@
-use intclip_core::{CoreError, OperationContext, OutputFormat, SourceAdapter};
+use intclip_core::{ClipRange, CoreError, OperationContext, OutputFormat, SourceAdapter};
 use reqwest::blocking::Client;
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -52,6 +52,116 @@ pub struct MediaPlaylist {
     pub has_end_list: bool,
 }
 
+impl MediaPlaylist {
+    pub fn total_duration_seconds(&self) -> Option<f64> {
+        if self.segments.is_empty() {
+            return None;
+        }
+        let mut total = 0.0f64;
+        for seg in &self.segments {
+            let d = seg.duration_seconds?;
+            if !d.is_finite() || d <= 0.0 {
+                return None;
+            }
+            total += d;
+        }
+        Some(total)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrunedTrack {
+    pub kept_indices: Vec<usize>,
+    pub first_kept_start_seconds: f64,
+    pub total_duration_seconds: Option<f64>,
+}
+
+pub fn prune_media_segments(
+    segments: &[MediaSegment],
+    clip_start: Option<f64>,
+    clip_end: Option<f64>,
+) -> Result<PrunedTrack, HlsError> {
+    if segments.is_empty() {
+        return Err(HlsError::MissingSegmentUri);
+    }
+    let has_start = clip_start.is_some_and(|s| s > 0.0);
+    let has_end = clip_end.is_some();
+
+    let mut total_duration = 0.0f64;
+    let mut all_durations_valid = true;
+    for seg in segments {
+        match seg.duration_seconds {
+            Some(d) if d.is_finite() && d > 0.0 => total_duration += d,
+            _ => {
+                all_durations_valid = false;
+                break;
+            }
+        }
+    }
+    let total_opt = all_durations_valid.then_some(total_duration);
+
+    if !has_start && !has_end {
+        return Ok(PrunedTrack {
+            kept_indices: (0..segments.len()).collect(),
+            first_kept_start_seconds: 0.0,
+            total_duration_seconds: total_opt,
+        });
+    }
+
+    if !all_durations_valid {
+        // Without reliable EXTINF durations, keep all segments and let FFmpeg trim.
+        return Ok(PrunedTrack {
+            kept_indices: (0..segments.len()).collect(),
+            first_kept_start_seconds: 0.0,
+            total_duration_seconds: None,
+        });
+    }
+
+    const EPS: f64 = 1e-6;
+    if clip_start.is_some_and(|s| s >= total_duration - EPS) {
+        return Err(HlsError::InvalidClipRange(
+            "Clip start time exceeds media duration.".into(),
+        ));
+    }
+    let start = clip_start.unwrap_or(0.0).max(0.0);
+    let end = clip_end.map(|e| e.min(total_duration));
+    if let Some(e) = end {
+        if start >= e - EPS {
+            return Err(HlsError::InvalidClipRange(
+                "Clip start time must be less than end time.".into(),
+            ));
+        }
+    }
+
+    let mut cursor = 0.0f64;
+    let mut kept_indices = Vec::new();
+    let mut first_kept_start_seconds = 0.0f64;
+    for (idx, seg) in segments.iter().enumerate() {
+        let dur = seg.duration_seconds.unwrap();
+        let seg_start = cursor;
+        let seg_end = cursor + dur;
+        cursor = seg_end;
+        let after_start = seg_end > start + EPS;
+        let before_end = end.is_none_or(|e| seg_start < e - EPS);
+        if after_start && before_end {
+            if kept_indices.is_empty() {
+                first_kept_start_seconds = seg_start;
+            }
+            kept_indices.push(idx);
+        }
+    }
+    if kept_indices.is_empty() {
+        return Err(HlsError::InvalidClipRange(
+            "Selected clip range does not overlap any media segments.".into(),
+        ));
+    }
+    Ok(PrunedTrack {
+        kept_indices,
+        first_kept_start_seconds,
+        total_duration_seconds: total_opt,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaSegment {
@@ -76,6 +186,9 @@ pub struct DownloadRequest {
     pub ffmpeg_path: Option<PathBuf>,
     pub speed_limit_kbps: u64,
     pub partial_dir: Option<PathBuf>,
+    pub clip_start_seconds: Option<f64>,
+    pub clip_end_seconds: Option<f64>,
+    pub clip_accurate: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -114,6 +227,8 @@ struct TrackFiles {
     name: &'static str,
     init_path: Option<PathBuf>,
     segment_paths: Vec<PathBuf>,
+    first_kept_start_seconds: f64,
+    total_duration_seconds: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,6 +254,7 @@ pub enum HlsError {
     MultipleInitSegments,
     UnknownQuality(String),
     NoSelectableQuality,
+    InvalidClipRange(String),
     Network(String),
     Io(String),
     Ffmpeg(String),
@@ -162,7 +278,7 @@ impl HlsError {
             Self::MultipleInitSegments => "Playlist yang mengganti init segment di tengah stream belum didukung.".into(),
             Self::UnknownQuality(_) => "Selected quality is no longer available. Refresh the stream and choose again.".into(),
             Self::NoSelectableQuality => "This playlist has no selectable quality variants. Refresh the stream and choose source quality.".into(),
-            Self::Network(message) | Self::Io(message) | Self::Ffmpeg(message) => message.clone(),
+            Self::InvalidClipRange(message) | Self::Network(message) | Self::Io(message) | Self::Ffmpeg(message) => message.clone(),
             Self::Cancelled => "Download cancelled.".into(),
             Self::Paused => "Download paused.".into(),
             Self::Core(CoreError::ProxyUnavailable) => "Proxy mode dipilih, tetapi HLS_PROXY_URL belum dikonfigurasi.".into(),
@@ -239,6 +355,13 @@ impl HlsAdapter {
         progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
     ) -> Result<DownloadResult, HlsError> {
         context.validate().map_err(HlsError::Core)?;
+        let clip_range = ClipRange {
+            start_seconds: request.clip_start_seconds,
+            end_seconds: request.clip_end_seconds,
+            accurate: request.clip_accurate,
+        }
+        .validate(None)
+        .map_err(HlsError::InvalidClipRange)?;
         if let Some(err) = stop_error(cancelled, paused) {
             return Err(err);
         }
@@ -406,6 +529,7 @@ impl HlsAdapter {
             video,
             audio,
             output_format,
+            clip_range,
             &work_dir,
             use_persistent_partial,
             browser_headers,
@@ -439,13 +563,19 @@ impl HlsAdapter {
         video: Option<(MediaPlaylist, reqwest::Url)>,
         audio: Option<(MediaPlaylist, reqwest::Url)>,
         output_format: OutputFormat,
+        clip_range: Option<ClipRange>,
         work_dir: &Path,
         use_persistent_partial: bool,
         browser_headers: &HashMap<String, HeaderMap>,
     ) -> Result<DownloadResult, HlsError> {
+        let clip_start = clip_range.and_then(|c| c.start_seconds);
+        let clip_end = clip_range.and_then(|c| c.end_seconds);
+        let clip_accurate = clip_range.is_some_and(|c| c.accurate);
+
         let checksum = compute_manifest_checksum(
             output_format.extension(),
             request.selected_quality_id.as_deref(),
+            clip_range,
             video.as_ref(),
             audio.as_ref(),
         );
@@ -456,6 +586,7 @@ impl HlsAdapter {
             .map(|track| ("video", track))
             .chain(audio.into_iter().map(|track| ("audio", track)))
         {
+            let pruned = prune_media_segments(&playlist.segments, clip_start, clip_end)?;
             let init_path = if let Some(uri) = playlist.init_segment {
                 let path = work_dir.join(format!("{name}-init.segment"));
                 let index = tasks.len();
@@ -469,7 +600,8 @@ impl HlsAdapter {
                 None
             };
             let mut segment_paths = Vec::new();
-            for (seg_idx, segment) in playlist.segments.iter().enumerate() {
+            for seg_idx in pruned.kept_indices {
+                let segment = &playlist.segments[seg_idx];
                 let path = work_dir.join(format!("{name}-{seg_idx:08}.segment"));
                 let index = tasks.len();
                 tasks.push(SegmentTask {
@@ -483,6 +615,8 @@ impl HlsAdapter {
                 name,
                 init_path,
                 segment_paths,
+                first_kept_start_seconds: pruned.first_kept_start_seconds,
+                total_duration_seconds: pruned.total_duration_seconds,
             });
         }
         if tasks.is_empty() {
@@ -534,9 +668,9 @@ impl HlsAdapter {
             manifest_checksum: checksum,
             selected_quality_id: request.selected_quality_id.clone(),
             output_format: output_format.extension().to_owned(),
-            clip_start_seconds: None,
-            clip_end_seconds: None,
-            clip_accurate: false,
+            clip_start_seconds: clip_start,
+            clip_end_seconds: clip_end,
+            clip_accurate,
             total_segments: task_count,
             completed_indices: sorted_completed,
             segment_sizes,
@@ -700,7 +834,7 @@ impl HlsAdapter {
             for segment in &track.segment_paths {
                 copy(&mut File::open(segment).map_err(io_error)?, &mut output).map_err(io_error)?;
             }
-            joined.push((track.name, path));
+            joined.push((track.name, path, track.first_kept_start_seconds, track.total_duration_seconds));
         }
         if let Some(err) = stop_error(cancelled, paused) {
             return Err(err);
@@ -725,12 +859,46 @@ impl HlsAdapter {
             command.creation_flags(0x08000000);
         }
         command.args(["-hide_banner", "-loglevel", "error", "-y"]);
-        for (_, path) in &joined {
+        let effective_start = clip_start.unwrap_or(0.0).max(0.0);
+        let known_total_duration = joined
+            .iter()
+            .filter_map(|(_, _, _, dur)| *dur)
+            .reduce(f64::min);
+        let effective_end = clip_end.map(|e| match known_total_duration {
+            Some(total) => e.min(total),
+            None => e,
+        });
+        let clip_duration = effective_end.map(|e| (e - effective_start).max(0.001));
+        let common_first_start = joined.first().map(|(_, _, s, _)| *s).unwrap_or(0.0);
+        let shared_segment_origin = joined
+            .iter()
+            .all(|(_, _, s, _)| (*s - common_first_start).abs() <= 0.001);
+        let use_output_seek = clip_range.is_some()
+            && (clip_accurate || output_format == OutputFormat::Mp3)
+            && shared_segment_origin;
+
+        for (_, path, first_kept_start, _) in &joined {
+            if clip_range.is_some() && !use_output_seek {
+                let rel_start = (effective_start - *first_kept_start).max(0.0);
+                if rel_start > 0.001 {
+                    command.arg("-ss").arg(format!("{rel_start:.3}"));
+                }
+            }
             command.arg("-i").arg(path);
         }
         let has_separate_audio =
-            joined.iter().any(|(name, _)| *name == "video")
-                && joined.iter().any(|(name, _)| *name == "audio");
+            joined.iter().any(|(name, _, _, _)| *name == "video")
+                && joined.iter().any(|(name, _, _, _)| *name == "audio");
+        if use_output_seek {
+            let rel_start = (effective_start - common_first_start).max(0.0);
+            if rel_start > 0.001 {
+                command.arg("-ss").arg(format!("{rel_start:.3}"));
+            }
+            if let Some(e) = effective_end {
+                let rel_end = (e - common_first_start).max(rel_start + 0.001);
+                command.arg("-to").arg(format!("{rel_end:.3}"));
+            }
+        }
         match output_format {
             OutputFormat::Mp4 => {
                 command.args(["-map", "0:v:0?"]);
@@ -739,15 +907,47 @@ impl HlsAdapter {
                 } else {
                     command.args(["-map", "0:a:0?"]);
                 }
-                command.args(["-c", "copy", "-movflags", "+faststart"]);
+                if clip_range.is_some() && clip_accurate {
+                    command.args([
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "veryfast",
+                        "-crf",
+                        "20",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "192k",
+                        "-movflags",
+                        "+faststart",
+                    ]);
+                } else if clip_range.is_some() {
+                    command.args(["-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart"]);
+                } else {
+                    command.args(["-c", "copy", "-movflags", "+faststart"]);
+                }
             }
             OutputFormat::M4a => {
                 let audio_map = if has_separate_audio { "1:a:0" } else { "0:a:0" };
-                command.args(["-vn", "-map", audio_map, "-c:a", "copy", "-movflags", "+faststart"]);
+                if clip_range.is_some() && clip_accurate {
+                    command.args(["-vn", "-map", audio_map, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]);
+                } else if clip_range.is_some() {
+                    command.args(["-vn", "-map", audio_map, "-c:a", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart"]);
+                } else {
+                    command.args(["-vn", "-map", audio_map, "-c:a", "copy", "-movflags", "+faststart"]);
+                }
             }
             OutputFormat::Mp3 => {
                 let audio_map = if has_separate_audio { "1:a:0" } else { "0:a:0" };
                 command.args(["-vn", "-map", audio_map, "-c:a", "libmp3lame", "-q:a", "2"]);
+            }
+        }
+        if clip_range.is_some() && !use_output_seek {
+            if let Some(dur) = clip_duration {
+                command.arg("-to").arg(format!("{dur:.3}"));
             }
         }
         command.arg(&temporary_output);
@@ -1171,6 +1371,7 @@ fn clear_stale_partial_files(work_dir: &Path) {
 fn compute_manifest_checksum(
     output_format: &str,
     selected_quality_id: Option<&str>,
+    clip_range: Option<ClipRange>,
     video: Option<&(MediaPlaylist, reqwest::Url)>,
     audio: Option<&(MediaPlaylist, reqwest::Url)>,
 ) -> String {
@@ -1179,7 +1380,19 @@ fn compute_manifest_checksum(
     material.push_str(output_format);
     material.push_str("|q=");
     material.push_str(selected_quality_id.unwrap_or(""));
-    material.push_str("|cs=|ce=|ca=0");
+    material.push_str("|cs=");
+    if let Some(s) = clip_range.and_then(|c| c.start_seconds) {
+        material.push_str(&format!("{s:.3}"));
+    }
+    material.push_str("|ce=");
+    if let Some(e) = clip_range.and_then(|c| c.end_seconds) {
+        material.push_str(&format!("{e:.3}"));
+    }
+    material.push_str(if clip_range.is_some_and(|c| c.accurate) {
+        "|ca=1"
+    } else {
+        "|ca=0"
+    });
     for (name, track) in [("video", video), ("audio", audio)] {
         if let Some((playlist, _base_url)) = track {
             material.push_str("|track=");
@@ -1978,6 +2191,9 @@ mod tests {
                 ffmpeg_path: None,
                 speed_limit_kbps: 0,
                 partial_dir: None,
+                clip_start_seconds: None,
+                clip_end_seconds: None,
+                clip_accurate: false,
             };
             assert_eq!(
                 HlsAdapter.download_to(
@@ -2068,5 +2284,92 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn prune_media_segments_selects_only_overlapping_indices() {
+        let segs = vec![
+            MediaSegment { uri: "0.ts".into(), duration_seconds: Some(2.0) },
+            MediaSegment { uri: "1.ts".into(), duration_seconds: Some(2.0) },
+            MediaSegment { uri: "2.ts".into(), duration_seconds: Some(2.0) },
+            MediaSegment { uri: "3.ts".into(), duration_seconds: Some(2.0) },
+        ];
+
+        // Full range when no clip specified.
+        let full = prune_media_segments(&segs, None, None).unwrap();
+        assert_eq!(full.kept_indices, vec![0, 1, 2, 3]);
+        assert_eq!(full.first_kept_start_seconds, 0.0);
+        assert_eq!(full.total_duration_seconds, Some(8.0));
+
+        // Middle range [2.5, 5.5] overlaps segs 1 ([2,4]) and 2 ([4,6]).
+        let mid = prune_media_segments(&segs, Some(2.5), Some(5.5)).unwrap();
+        assert_eq!(mid.kept_indices, vec![1, 2]);
+        assert_eq!(mid.first_kept_start_seconds, 2.0);
+
+        // Exact boundary [2.0, 6.0] keeps segs 1 and 2 only.
+        let exact = prune_media_segments(&segs, Some(2.0), Some(6.0)).unwrap();
+        assert_eq!(exact.kept_indices, vec![1, 2]);
+        assert_eq!(exact.first_kept_start_seconds, 2.0);
+
+        // Start-only [4.5, None] keeps segs 2 and 3.
+        let tail = prune_media_segments(&segs, Some(4.5), None).unwrap();
+        assert_eq!(tail.kept_indices, vec![2, 3]);
+        assert_eq!(tail.first_kept_start_seconds, 4.0);
+
+        // End-only [None, 3.0] keeps segs 0 and 1.
+        let head = prune_media_segments(&segs, None, Some(3.0)).unwrap();
+        assert_eq!(head.kept_indices, vec![0, 1]);
+        assert_eq!(head.first_kept_start_seconds, 0.0);
+
+        // End beyond duration clamps safely.
+        let clamped = prune_media_segments(&segs, Some(6.0), Some(99.0)).unwrap();
+        assert_eq!(clamped.kept_indices, vec![3]);
+        assert_eq!(clamped.first_kept_start_seconds, 6.0);
+
+        // Start beyond duration rejects cleanly.
+        assert!(matches!(
+            prune_media_segments(&segs, Some(8.0), None),
+            Err(HlsError::InvalidClipRange(_))
+        ));
+
+        // Missing EXTINF duration falls back safely to keeping all segments.
+        let no_dur = vec![
+            MediaSegment { uri: "0.ts".into(), duration_seconds: None },
+            MediaSegment { uri: "1.ts".into(), duration_seconds: Some(2.0) },
+        ];
+        let fallback = prune_media_segments(&no_dur, Some(1.0), Some(2.0)).unwrap();
+        assert_eq!(fallback.kept_indices, vec![0, 1]);
+        assert_eq!(fallback.first_kept_start_seconds, 0.0);
+        assert_eq!(fallback.total_duration_seconds, None);
+    }
+
+    #[test]
+    fn manifest_checksum_changes_with_clip_range_and_accurate_flag() {
+        let base_url = reqwest::Url::parse("https://example.test/media.m3u8").unwrap();
+        let track = (
+            MediaPlaylist {
+                segments: vec![MediaSegment { uri: "0.ts".into(), duration_seconds: Some(2.0) }],
+                init_segment: None,
+                has_end_list: true,
+            },
+            base_url,
+        );
+        let c_none = compute_manifest_checksum("mp4", None, None, Some(&track), None);
+        let c_fast = compute_manifest_checksum(
+            "mp4",
+            None,
+            Some(ClipRange { start_seconds: Some(0.5), end_seconds: Some(1.5), accurate: false }),
+            Some(&track),
+            None,
+        );
+        let c_acc = compute_manifest_checksum(
+            "mp4",
+            None,
+            Some(ClipRange { start_seconds: Some(0.5), end_seconds: Some(1.5), accurate: true }),
+            Some(&track),
+            None,
+        );
+        assert_ne!(c_none, c_fast);
+        assert_ne!(c_fast, c_acc);
     }
 }

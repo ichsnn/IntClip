@@ -1100,6 +1100,69 @@ dialog.add-dialog { width: min(460px, 92vw); }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .field-hint { font-size: 11px; color: var(--warn); }
 
+/* Clip trimming expandable section */
+.clip-section {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  overflow: hidden;
+}
+.clip-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dim);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+.clip-summary::-webkit-details-marker { display: none; }
+.clip-summary:hover { color: var(--text); background: rgba(255, 255, 255, .02); }
+.clip-section[open] .clip-summary {
+  color: var(--text);
+  border-bottom: 1px solid var(--line);
+}
+.clip-badge {
+  font-size: 10.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: 99px;
+  color: var(--accent);
+  background: rgba(56, 189, 248, .12);
+  border: 1px solid rgba(56, 189, 248, .3);
+}
+.clip-body {
+  display: grid;
+  gap: 10px;
+  padding: 11px 12px;
+}
+.mono-input {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+.clip-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.clip-footer-row .checkbox-label {
+  font-size: 12px;
+}
+.clip-summary-note {
+  font-size: 11px;
+  color: var(--faint);
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.clip-summary-note.ok { color: var(--accent); }
+.clip-summary-note.error { color: var(--err); }
+
 /* Full-page Settings view */
 .settings-view {
   flex: 1;
