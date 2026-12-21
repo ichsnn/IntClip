@@ -261,6 +261,16 @@ function buildRowSubtitle(job) {
     else if (job.downloadedBytes > 0) parts.push(formatSize(job.downloadedBytes));
     return { text: parts.join(" · "), isError: false };
   }
+  if (job.status === "merging") {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 90)));
+    const parts = [`Merging segments…`, `${pct}%`];
+    if (job.totalSegments > 0) parts.push(`${job.completedSegments || 0}/${job.totalSegments} segs`);
+    return { text: parts.join(" · "), isError: false };
+  }
+  if (job.status === "remuxing") {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 95)));
+    return { text: `Remuxing video… · ${pct}%`, isError: false };
+  }
   if (active(job)) {
     const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 0)));
     const parts = [`${pct}%`];
@@ -508,16 +518,21 @@ function renderSelection() {
   progress.value = pct;
   progress.dataset.status = viewStatus;
   byId("detail-progress-value").textContent = `${Math.round(pct)}%`;
+  const isPostProcess = job.status === "merging" || job.status === "remuxing";
   byId("detail-progress-label").textContent = viewStatus === "missing"
     ? "File missing"
-    : paused ? "Paused" : isQueued ? "Queued" : job.status === "completed" ? "Completed" : "Progress";
+    : paused ? "Paused"
+    : isQueued ? "Queued"
+    : job.status === "merging" ? "Merging"
+    : job.status === "remuxing" ? "Remuxing"
+    : job.status === "completed" ? "Completed" : "Progress";
 
   const date = job.createdAt ? new Date(job.createdAt).toLocaleString() : "—";
   const fields = [
     ["Added", date],
     ["Size", formatSize(job.fileSize ?? job.output?.sizeBytes)],
     ["Downloaded", formatSize(job.downloadedBytes)],
-    ["Speed", isActive && !isQueued ? `${formatSize(job.speedBytesPerSec || 0)}/s` : "—"],
+    ["Speed", isActive && !isQueued && !isPostProcess ? `${formatSize(job.speedBytesPerSec || 0)}/s` : "—"],
     ["Segments", job.sourceType === "web" && !job.totalSegments ? "—" : `${job.completedSegments || 0} / ${job.totalSegments || 0}`],
     ["Quality", job.qualityLabel || "—"],
     ...(job.clipLabel ? [["Clip", job.clipAccurate ? `${job.clipLabel} (exact)` : job.clipLabel]] : []),
@@ -2608,7 +2623,52 @@ async function quit(cancel) {
   }
 }
 
+function initWindowControls() {
+  const shell = byId("window-shell");
+  const minBtn = byId("win-minimize");
+  const maxBtn = byId("win-maximize");
+  const closeBtn = byId("win-close");
+  const maxIcon = byId("win-icon-max");
+  const restoreIcon = byId("win-icon-restore");
+
+  if (shell) {
+    const syncFocus = () => {
+      shell.dataset.focused = document.hasFocus() ? "true" : "false";
+    };
+    window.addEventListener("focus", () => { shell.dataset.focused = "true"; });
+    window.addEventListener("blur", () => { shell.dataset.focused = "false"; });
+    syncFocus();
+  }
+
+  const appWindow = window.__TAURI__?.window?.getCurrentWindow?.();
+  if (!appWindow) return;
+
+  const syncMaximized = async () => {
+    try {
+      const max = await appWindow.isMaximized();
+      if (shell) shell.dataset.maximized = String(max);
+      if (maxIcon) maxIcon.hidden = max;
+      if (restoreIcon) restoreIcon.hidden = !max;
+      if (maxBtn) {
+        const label = max ? "Restore" : "Maximize";
+        maxBtn.title = label;
+        maxBtn.setAttribute("aria-label", label);
+      }
+    } catch { /* Ignore window query errors */ }
+  };
+
+  if (minBtn) minBtn.addEventListener("click", () => { appWindow.minimize().catch(() => {}); });
+  if (maxBtn) maxBtn.addEventListener("click", () => { appWindow.toggleMaximize().then(syncMaximized).catch(() => {}); });
+  if (closeBtn) closeBtn.addEventListener("click", () => { appWindow.close().catch(() => {}); });
+
+  if (typeof appWindow.onResized === "function") {
+    appWindow.onResized(() => { syncMaximized(); }).catch(() => {});
+  }
+  syncMaximized();
+}
+
 async function initialize() {
+  initWindowControls();
   loadSavedFilters();
   await refreshDesktopPrefs();
   syncSettingsUI();

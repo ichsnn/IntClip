@@ -700,7 +700,8 @@ function makeJobCard(job, history = false) {
     const segmentsText = job.totalSegments > 0 ? ` · ${job.completedSegments || 0}/${job.totalSegments} segments` : "";
     progress.textContent = `${job.qualityLabel ? `${job.qualityLabel} · ` : ""}${pct}%${segmentsText}`;
   }
-  const speed = document.createElement("span"); speed.textContent = history ? (job.fileSize ? `${(job.fileSize / 1_000_000).toFixed(1)} MB` : "Complete") : ((isQueued || isPaused) ? "" : speedText(job.speedBytesPerSec));
+  const isPostProcess = !history && ["merging", "remuxing"].includes(job.status);
+  const speed = document.createElement("span"); speed.textContent = history ? (job.fileSize ? `${(job.fileSize / 1_000_000).toFixed(1)} MB` : "Complete") : ((isQueued || isPaused || isPostProcess) ? "" : speedText(job.speedBytesPerSec));
   const elapsed = document.createElement("span"); elapsed.className = "elapsed-time"; elapsed.textContent = isQueued ? "" : `Elapsed ${elapsedText(job)}`;
   if (!history && !isQueued && !isPaused && isActiveJob(job)) {
     const startedAt = Number(job.startedAt || job.createdAt || 0);

@@ -92,10 +92,101 @@ button.icon-button {
 button.icon-button:hover:not(:disabled) { color: var(--text); }
 button.icon-button.spinning .refresh-icon { animation: spin .65s linear infinite; }
 
+/* Custom frameless window shell & titlebar (matches landing page preview) */
+.window-shell {
+  height: 100vh;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+.window-shell[data-maximized="true"] {
+  border-width: 0;
+}
+
+.win-titlebar {
+  height: 32px;
+  flex: none;
+  padding: 0 0 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--dim);
+  user-select: none;
+}
+
+.win-title-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text);
+  font-weight: 500;
+  pointer-events: none;
+  transition: opacity .15s;
+}
+
+.win-logo {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  background: var(--grad);
+  color: #fff;
+}
+.win-logo svg { display: block; }
+
+.win-controls {
+  display: inline-flex;
+  align-items: stretch;
+  height: 100%;
+}
+
+.win-btn {
+  width: 44px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--faint);
+  transition: background .12s, color .12s, opacity .15s;
+}
+.win-btn svg { display: block; }
+.win-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, .07);
+  color: var(--text);
+  border-color: transparent;
+}
+.win-btn:active:not(:disabled) {
+  transform: none;
+  background: rgba(255, 255, 255, .11);
+}
+.win-btn-close:hover:not(:disabled) {
+  background: #e81123;
+  color: #fff;
+  border-color: transparent;
+}
+.win-btn-close:active:not(:disabled) {
+  background: #c50f1f;
+  color: #fff;
+}
+.win-btn:focus-visible { outline-offset: -2px; }
+
+.window-shell[data-focused="false"] .win-title-left { opacity: .65; }
+.window-shell[data-focused="false"] .win-btn { opacity: .7; }
+
 /* App shell: side-by-side main column + full-height details sidebar */
 .app {
   position: relative;
-  height: 100vh;
+  flex: 1;
+  min-height: 0;
   width: 100%;
   display: flex;
   overflow: hidden;

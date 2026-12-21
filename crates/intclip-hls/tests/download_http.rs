@@ -1612,3 +1612,60 @@ fn downloads_bmp_disguised_hls_segments_and_remuxes_playable_mp4() {
     let _ = server.join();
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn download_reports_merging_and_remuxing_phases() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let root = output_dir();
+    let routes = generate_4s_hls_routes(&root.join("fixture-phases"));
+    let (base_url, _hits, stop, server) = serve_counting_routes(routes);
+
+    let req = DownloadRequest {
+        playlist_url: format!("{base_url}/media.m3u8"),
+        output_dir: root.join("out"),
+        file_name: "phases.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+    };
+    let events = Arc::new(Mutex::new(Vec::<(intclip_hls::HlsPhase, u8)>::new()));
+    let events_cb = Arc::clone(&events);
+    let res = HlsAdapter
+        .download_to_resumable_with_phase(
+            &req,
+            &direct_context(),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            &HashMap::new(),
+            Arc::new(|_, _, _| {}),
+            Arc::new(move |phase, pct| {
+                events_cb.lock().unwrap().push((phase, pct));
+            }),
+        )
+        .unwrap();
+    assert_playable_mp4(&res.path, true);
+
+    let recorded = events.lock().unwrap().clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|(phase, pct)| *phase == intclip_hls::HlsPhase::Merging && (90..=95).contains(pct)),
+        "expected Merging phase in 90..=95, got {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|(phase, pct)| *phase == intclip_hls::HlsPhase::Remuxing && (95..=99).contains(pct)),
+        "expected Remuxing phase in 95..=99, got {recorded:?}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(root);
+}

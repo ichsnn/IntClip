@@ -567,6 +567,36 @@ fn show_windows_toast(app: tauri::AppHandle, job_id: String, title: String, body
     }
 }
 
+#[cfg(windows)]
+fn apply_windows_frame_style(window: &tauri::WebviewWindow) {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = HWND(raw_hwnd.0 as usize as *mut c_void);
+    let border_color: u32 = 0x003A_2923; // #23293a in Win32 BGR COLORREF (--line)
+    let corner_pref = DWMWCP_ROUND;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border_color as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&corner_pref).cast::<c_void>(),
+            std::mem::size_of_val(&corner_pref) as u32,
+        );
+    }
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -850,6 +880,11 @@ fn main() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
             tray_builder.build(app)?;
+
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") {
+                apply_windows_frame_style(&window);
+            }
 
             let minimize_on_autostart = app
                 .state::<DesktopPrefsState>()
@@ -1275,6 +1310,58 @@ async fn engine_request(
     .map_err(|e| e.to_string())?
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn normalize_windows_shell_path(raw: &str) -> String {
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    stripped.replace('/', r"\").replace('"', "")
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn format_windows_explorer_select_arg(raw: &str) -> String {
+    format!("/select,\"{}\"", normalize_windows_shell_path(raw))
+}
+
+#[cfg(windows)]
+fn reveal_file_in_explorer(path: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    use windows::core::{HSTRING, PCWSTR};
+
+    let clean = normalize_windows_shell_path(path);
+    let wide = HSTRING::from(clean.as_str());
+    let shell_result = unsafe {
+        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+        let res = if pidl.is_null() {
+            Err(())
+        } else {
+            let r = SHOpenFolderAndSelectItems(pidl, None, 0).map_err(|_| ());
+            ILFree(Some(pidl));
+            r
+        };
+        if com_hr.is_ok() {
+            CoUninitialize();
+        }
+        res
+    };
+    if shell_result.is_ok() {
+        return Ok(());
+    }
+
+    Command::new("explorer.exe")
+        .raw_arg(format_windows_explorer_select_arg(path))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open output location: {e}"))
+}
+
 #[tauri::command]
 async fn show_in_folder(state: State<'_, DesktopState>, id: String) -> Result<(), String> {
     if !valid_id(&id) {
@@ -1289,11 +1376,18 @@ async fn show_in_folder(state: State<'_, DesktopState>, id: String) -> Result<()
         let path = job["output"]["path"]
             .as_str()
             .ok_or("Output path is unavailable.")?;
-        Command::new("explorer.exe")
-            .arg(format!("/select,{path}"))
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Could not open output location: {e}"))
+        #[cfg(windows)]
+        {
+            reveal_file_in_explorer(path)
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("explorer.exe")
+                .arg(format_windows_explorer_select_arg(path))
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Could not open output location: {e}"))
+        }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1508,8 +1602,9 @@ async fn open_download_folder(
         }
         let dir = target.ok_or("Download folder is not available.")?;
         fs::create_dir_all(&dir).map_err(|e| format!("Could not access folder: {e}"))?;
+        let dir_clean = normalize_windows_shell_path(&dir.to_string_lossy());
         Command::new("explorer.exe")
-            .arg(&dir)
+            .arg(&dir_clean)
             .spawn()
             .map(|_| ())
             .map_err(|e| format!("Could not open folder: {e}"))
@@ -3241,5 +3336,23 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
             after_drop,
             single_instance::SingleInstanceOutcome::Primary(_)
         ));
+    }
+
+    #[test]
+    fn formats_windows_explorer_select_arg_for_spaces_unicode_and_verbatim_paths() {
+        assert_eq!(
+            format_windows_explorer_select_arg(
+                r"C:\Users\IchsanN\Downloads\IntClip\DLDSS-600_ A Mom—The Kids' Pool.mp4"
+            ),
+            r#"/select,"C:\Users\IchsanN\Downloads\IntClip\DLDSS-600_ A Mom—The Kids' Pool.mp4""#
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(r"\\?\C:/Downloads/my video.mp4"),
+            r#"/select,"C:\Downloads\my video.mp4""#
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(r"\\?\UNC\server\share\clip 1.mp4"),
+            r#"/select,"\\server\share\clip 1.mp4""#
+        );
     }
 }

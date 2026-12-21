@@ -4,9 +4,9 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, copy, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -288,6 +288,13 @@ impl HlsError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlsPhase {
+    DownloadingSegments,
+    Merging,
+    Remuxing,
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HlsAdapter;
 
@@ -353,6 +360,28 @@ impl HlsAdapter {
         paused: &AtomicBool,
         browser_headers: &HashMap<String, HeaderMap>,
         progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+    ) -> Result<DownloadResult, HlsError> {
+        self.download_to_resumable_with_phase(
+            request,
+            context,
+            cancelled,
+            paused,
+            browser_headers,
+            progress,
+            Arc::new(|_, _| {}),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn download_to_resumable_with_phase(
+        &self,
+        request: &DownloadRequest,
+        context: &OperationContext,
+        cancelled: &AtomicBool,
+        paused: &AtomicBool,
+        browser_headers: &HashMap<String, HeaderMap>,
+        progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+        on_phase: Arc<dyn Fn(HlsPhase, u8) + Send + Sync>,
     ) -> Result<DownloadResult, HlsError> {
         context.validate().map_err(HlsError::Core)?;
         let clip_range = ClipRange {
@@ -525,6 +554,7 @@ impl HlsAdapter {
             cancelled,
             paused,
             progress,
+            on_phase,
             quality_label,
             video,
             audio,
@@ -559,6 +589,7 @@ impl HlsAdapter {
         cancelled: &AtomicBool,
         paused: &AtomicBool,
         progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+        on_phase: Arc<dyn Fn(HlsPhase, u8) + Send + Sync>,
         quality_label: Option<String>,
         video: Option<(MediaPlaylist, reqwest::Url)>,
         audio: Option<(MediaPlaylist, reqwest::Url)>,
@@ -823,12 +854,19 @@ impl HlsAdapter {
 
         let mut joined = Vec::new();
         let mut probe_buf = vec![0u8; SEGMENT_PROBE_BUF_SIZE];
+        let mut copy_buf = vec![0u8; SEGMENT_COPY_BUF_SIZE];
+        let total_merge_segments: usize = tracks.iter().map(|t| t.segment_paths.len()).sum();
+        let mut merged_segments = 0usize;
+        let mut last_merge_pct = 90u8;
+        let mut last_merge_emit = Instant::now();
+        on_phase(HlsPhase::Merging, 90);
         for track in &tracks {
             if let Some(err) = stop_error(cancelled, paused) {
                 return Err(err);
             }
             let path = work_dir.join(format!("joined-{}.media", track.name));
-            let mut output = File::create(&path).map_err(io_error)?;
+            let file = File::create(&path).map_err(io_error)?;
+            let mut output = BufWriter::with_capacity(SEGMENT_COPY_BUF_SIZE, file);
             let expect_fmp4 = track.init_path.is_some();
             let mut track_format = if expect_fmp4 {
                 SegmentFormat::Fmp4
@@ -836,11 +874,19 @@ impl HlsAdapter {
                 SegmentFormat::Other
             };
             if let Some(init) = &track.init_path {
-                append_normalized_segment(init, &mut output, &mut probe_buf, true)?;
+                append_normalized_segment(init, &mut output, &mut probe_buf, &mut copy_buf, true)?;
             }
             for segment in &track.segment_paths {
-                let seg_fmt =
-                    append_normalized_segment(segment, &mut output, &mut probe_buf, expect_fmp4)?;
+                if let Some(err) = stop_error(cancelled, paused) {
+                    return Err(err);
+                }
+                let seg_fmt = append_normalized_segment(
+                    segment,
+                    &mut output,
+                    &mut probe_buf,
+                    &mut copy_buf,
+                    expect_fmp4,
+                )?;
                 if !expect_fmp4 {
                     if seg_fmt == SegmentFormat::MpegTs {
                         track_format = SegmentFormat::MpegTs;
@@ -849,7 +895,20 @@ impl HlsAdapter {
                         track_format = SegmentFormat::Fmp4;
                     }
                 }
+                merged_segments += 1;
+                if total_merge_segments > 0 {
+                    let pct = (90 + (merged_segments * 5 / total_merge_segments)).min(95) as u8;
+                    if pct > last_merge_pct
+                        || merged_segments == total_merge_segments
+                        || last_merge_emit.elapsed() >= Duration::from_millis(200)
+                    {
+                        last_merge_pct = pct;
+                        last_merge_emit = Instant::now();
+                        on_phase(HlsPhase::Merging, pct);
+                    }
+                }
             }
+            output.flush().map_err(io_error)?;
             joined.push((
                 track.name,
                 path,
@@ -880,7 +939,15 @@ impl HlsAdapter {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
-        command.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        command.args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-progress",
+            "pipe:1",
+            "-y",
+        ]);
         let effective_start = clip_start.unwrap_or(0.0).max(0.0);
         let known_total_duration = joined
             .iter()
@@ -891,6 +958,11 @@ impl HlsAdapter {
             None => e,
         });
         let clip_duration = effective_end.map(|e| (e - effective_start).max(0.001));
+        let expected_duration_secs = if clip_range.is_some() {
+            clip_duration.or(effective_end)
+        } else {
+            known_total_duration
+        };
         let common_first_start = joined.first().map(|(_, _, _, s, _)| *s).unwrap_or(0.0);
         let shared_segment_origin = joined
             .iter()
@@ -976,21 +1048,86 @@ impl HlsAdapter {
             }
         }
         command.arg(&temporary_output);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        on_phase(HlsPhase::Remuxing, 95);
         let output_result = (|| {
-            let result = command
-                .output()
+            let mut child = command
+                .spawn()
                 .map_err(|error| HlsError::Ffmpeg(ffmpeg_start_message(error)))?;
-            if !result.status.success() {
-                let stderr = String::from_utf8_lossy(&result.stderr);
+            let stderr_handle = child.stderr.take().map(|stderr| {
+                std::thread::spawn(move || {
+                    let mut buf = String::new();
+                    let _ = stderr.take(64 * 1024).read_to_string(&mut buf);
+                    buf
+                })
+            });
+            let stdout_handle = child.stdout.take().map(|stdout| {
+                let on_phase = Arc::clone(&on_phase);
+                std::thread::spawn(move || {
+                    let mut last_pct = 95u8;
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let trimmed = line.trim();
+                        if trimmed == "progress=end" {
+                            if last_pct < 99 {
+                                last_pct = 99;
+                                on_phase(HlsPhase::Remuxing, 99);
+                            }
+                        } else if let Some(us) = parse_ffmpeg_progress_micros(trimmed) {
+                            if let Some(total) = expected_duration_secs.filter(|d| *d > 0.0) {
+                                let ratio = (us as f64 / 1_000_000.0 / total).clamp(0.0, 1.0);
+                                let pct = (95.0 + ratio * 4.0).round().clamp(95.0, 99.0) as u8;
+                                if pct > last_pct {
+                                    last_pct = pct;
+                                    on_phase(HlsPhase::Remuxing, pct);
+                                }
+                            }
+                        }
+                    }
+                })
+            });
+            let status = loop {
+                if let Some(err) = stop_error(cancelled, paused) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(err);
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(h) = stdout_handle {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stderr_handle {
+                            let _ = h.join();
+                        }
+                        return Err(io_error(error));
+                    }
+                }
+            };
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            let stderr = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            if !status.success() {
                 let detail = if !stderr.trim().is_empty() {
                     tail_chars(&stderr, 1200)
                 } else {
-                    let stdout = String::from_utf8_lossy(&result.stdout);
-                    if !stdout.trim().is_empty() {
-                        tail_chars(&stdout, 1200)
-                    } else {
-                        format!("exit code {:?}", result.status.code())
-                    }
+                    format!("exit code {:?}", status.code())
                 };
                 return Err(HlsError::Ffmpeg(format!("FFmpeg gagal: {detail}")));
             }
@@ -1131,6 +1268,18 @@ impl HlsAdapter {
 
 const SEGMENT_PROBE_SCAN_LIMIT: usize = 512 * 1024;
 const SEGMENT_PROBE_BUF_SIZE: usize = SEGMENT_PROBE_SCAN_LIMIT + 188 * 5;
+const SEGMENT_COPY_BUF_SIZE: usize = 4 * 1024 * 1024;
+
+fn parse_ffmpeg_progress_micros(line: &str) -> Option<u64> {
+    let raw = line
+        .strip_prefix("out_time_us=")
+        .or_else(|| line.strip_prefix("out_time_ms="))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "N/A" {
+        return None;
+    }
+    trimmed.parse::<i64>().ok().filter(|v| *v >= 0).map(|v| v as u64)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SegmentFormat {
@@ -1357,8 +1506,9 @@ fn read_up_to(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 
 fn append_normalized_segment(
     path: &Path,
-    output: &mut File,
+    output: &mut BufWriter<File>,
     probe_buf: &mut [u8],
+    copy_buf: &mut [u8],
     expect_fmp4: bool,
 ) -> Result<SegmentFormat, HlsError> {
     let mut file = File::open(path).map_err(io_error)?;
@@ -1366,7 +1516,13 @@ fn append_normalized_segment(
     let n = read_up_to(&mut file, probe_buf).map_err(io_error)?;
     let (offset, format) = detect_segment_payload_offset(&probe_buf[..n], total_len, expect_fmp4);
     output.write_all(&probe_buf[offset..n]).map_err(io_error)?;
-    copy(&mut file, output).map_err(io_error)?;
+    loop {
+        let read = file.read(copy_buf).map_err(io_error)?;
+        if read == 0 {
+            break;
+        }
+        output.write_all(&copy_buf[..read]).map_err(io_error)?;
+    }
     Ok(format)
 }
 
@@ -2765,5 +2921,14 @@ mod tests {
             detect_segment_payload_offset(mp3, mp3.len() as u64, false),
             (0, SegmentFormat::Other)
         );
+    }
+
+    #[test]
+    fn parse_ffmpeg_progress_micros_handles_valid_and_na_values() {
+        assert_eq!(parse_ffmpeg_progress_micros("out_time_us=1250000"), Some(1_250_000));
+        assert_eq!(parse_ffmpeg_progress_micros("out_time_ms=2500000"), Some(2_500_000));
+        assert_eq!(parse_ffmpeg_progress_micros("out_time_us=N/A"), None);
+        assert_eq!(parse_ffmpeg_progress_micros("out_time_us=-50"), None);
+        assert_eq!(parse_ffmpeg_progress_micros("frame=120"), None);
     }
 }

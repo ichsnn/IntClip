@@ -2316,8 +2316,11 @@ fn run_download(task: PendingTask, app: Arc<App>) {
             clip_accurate: params.clip.is_some_and(|c| c.accurate),
         };
         let session_base_bytes = Arc::new(Mutex::new(None::<u64>));
+        let last_phase_persist = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(5)));
+        let last_phase_emit = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(1)));
+        let last_phase_log = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(10)));
         HlsAdapter
-            .download_to_resumable(
+            .download_to_resumable_with_phase(
                 &req,
                 &ctx,
                 &cancel,
@@ -2365,7 +2368,7 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                         if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
                             if matches!(
                                 j["status"].as_str(),
-                                Some("cancelled" | "error" | "completed" | "paused")
+                                Some("cancelled" | "error" | "completed" | "paused" | "merging" | "remuxing")
                             ) {
                                 return;
                             }
@@ -2392,6 +2395,76 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                         }
                         if changed && emit_now {
                             app.notify_jobs();
+                        }
+                    }
+                }),
+                Arc::new({
+                    let app = Arc::clone(&app);
+                    let id = id.clone();
+                    move |phase, pct| {
+                        if !is_current_run(&app, &id, run_id) {
+                            return;
+                        }
+                        let phase_str = match phase {
+                            intclip_hls::HlsPhase::DownloadingSegments => "downloading_segments",
+                            intclip_hls::HlsPhase::Merging => "merging",
+                            intclip_hls::HlsPhase::Remuxing => "remuxing",
+                        };
+                        let clamped = pct.clamp(90, 99);
+                        let now_instant = std::time::Instant::now();
+                        let mut phase_changed = false;
+                        let mut updated = false;
+                        if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
+                            if matches!(
+                                j["status"].as_str(),
+                                Some("cancelled" | "error" | "completed" | "paused")
+                            ) {
+                                return;
+                            }
+                            phase_changed = j["status"].as_str() != Some(phase_str);
+                            let prev_pct = j["progress"].as_u64().unwrap_or(0) as u8;
+                            let next_pct = clamped.max(prev_pct);
+                            j["status"] = json!(phase_str);
+                            j["phase"] = json!(phase_str);
+                            j["progress"] = json!(next_pct);
+                            j["speedBytesPerSec"] = json!(0);
+                            j["elapsedMs"] =
+                                json!(prior_elapsed_ms.saturating_add(started.elapsed().as_millis() as u64));
+                            j["updatedAt"] = json!(now());
+                            let persist_now = {
+                                let mut last = last_phase_persist.lock().unwrap();
+                                if phase_changed || now_instant.duration_since(*last) >= Duration::from_secs(2) {
+                                    *last = now_instant;
+                                    true
+                                } else { false }
+                            };
+                            let log_now = {
+                                let mut last = last_phase_log.lock().unwrap();
+                                if phase_changed || now_instant.duration_since(*last) >= Duration::from_secs(5) {
+                                    *last = now_instant;
+                                    true
+                                } else { false }
+                            };
+                            if persist_now {
+                                let _ = persist(&app.job_dir, j);
+                            }
+                            if log_now {
+                                let verb = if phase_str == "merging" { "merging segments" } else { "remuxing output" };
+                                println!("[job {id}] {verb} ({next_pct}%)");
+                            }
+                            updated = true;
+                        }
+                        if updated {
+                            let emit_now = {
+                                let mut last = last_phase_emit.lock().unwrap();
+                                if phase_changed || now_instant.duration_since(*last) >= Duration::from_millis(250) {
+                                    *last = now_instant;
+                                    true
+                                } else { false }
+                            };
+                            if emit_now {
+                                app.notify_jobs();
+                            }
                         }
                     }
                 }),
@@ -2763,15 +2836,32 @@ fn play_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     }
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn format_windows_explorer_select_arg(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    let clean = stripped.replace('/', r"\").replace('"', "");
+    format!("/select,\"{clean}\"")
+}
+
 fn open_job_folder(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     let path = match resolve_completed_file(id, a) {
         Ok(path) => path,
         Err((status, msg)) => return response(s, status, json!({"error": msg})),
     };
     #[cfg(windows)]
-    let spawned = std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{}", path.display()))
-        .spawn();
+    let spawned = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format_windows_explorer_select_arg(&path))
+            .spawn()
+    };
     #[cfg(target_os = "macos")]
     let spawned = std::process::Command::new("open")
         .arg("-R")
@@ -3968,5 +4058,19 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn formats_windows_explorer_select_arg_without_quoting_switch() {
+        assert_eq!(
+            format_windows_explorer_select_arg(Path::new(
+                r"C:\Users\IchsanN\Downloads\IntClip\DLDSS-600_ A Mom—The Kids' Pool.mp4"
+            )),
+            r#"/select,"C:\Users\IchsanN\Downloads\IntClip\DLDSS-600_ A Mom—The Kids' Pool.mp4""#
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(Path::new(r"\\?\C:/Downloads/my video.mp4")),
+            r#"/select,"C:\Downloads\my video.mp4""#
+        );
     }
 }
