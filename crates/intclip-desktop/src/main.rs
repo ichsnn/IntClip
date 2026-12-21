@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -49,6 +49,9 @@ impl Drop for EngineProcess {
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_UPDATE_REPO: &str = "ichsnn/IntClip";
 const APP_USER_MODEL_ID: &str = "dev.intclip.desktop";
+const FALLBACK_TOAST_AUMID: &str =
+    r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe";
+const MAX_ACTIVE_TOASTS: usize = 32;
 const TRAY_ICON_ID: &str = "main-tray";
 const APP_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 const DEFAULT_BTBN_FFMPEG_URL: &str =
@@ -83,8 +86,36 @@ struct DesktopPrefsState {
 #[derive(Default, Clone)]
 struct TrayState(Arc<Mutex<Option<MenuItem<tauri::Wry>>>>);
 
-#[derive(Default, Clone)]
-struct ToastChildren(Arc<Mutex<Vec<u32>>>);
+#[cfg(windows)]
+struct ToastRequest {
+    app: tauri::AppHandle,
+    job_id: String,
+    title: String,
+    body: String,
+}
+
+#[derive(Clone)]
+struct ToastDispatcher {
+    #[cfg(windows)]
+    tx: mpsc::Sender<ToastRequest>,
+}
+
+impl ToastDispatcher {
+    fn new() -> Self {
+        #[cfg(windows)]
+        {
+            let (tx, rx) = mpsc::channel::<ToastRequest>();
+            let _ = thread::Builder::new()
+                .name("intclip-toast-worker".into())
+                .spawn(move || toast_worker_loop(rx));
+            Self { tx }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
 
 fn desktop_prefs_path(data_dir: &Path) -> PathBuf {
     data_dir.join("desktop-prefs.json")
@@ -324,106 +355,198 @@ fn ensure_toast_icon_and_aumid(data_dir: &Path) {
     }
 }
 
-fn kill_toast_children(state: &ToastChildren) {
-    let pids: Vec<u32> = state
-        .0
-        .lock()
-        .map(|mut guard| guard.drain(..).collect())
-        .unwrap_or_default();
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        for pid in pids {
-            let _ = Command::new("taskkill.exe")
-                .args(["/PID", &pid.to_string(), "/F", "/T"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(0x08000000)
-                .status();
+fn escape_xml_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
         }
     }
-    #[cfg(not(windows))]
-    let _ = pids;
+    out
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let normalized = stripped.replace('\\', "/");
+    let mut out = String::with_capacity(normalized.len() + 8);
+    out.push_str("file://");
+    if !normalized.starts_with('/') {
+        out.push('/');
+    }
+    for ch in normalized.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ' ' => out.push_str("%20"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            '"' => out.push_str("%22"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn build_toast_xml(title: &str, body: &str, icon_path: Option<&Path>) -> String {
+    let escaped_title = escape_xml_text(title);
+    let escaped_body = escape_xml_text(body);
+    let icon_xml = match icon_path.filter(|p| p.is_file()) {
+        Some(path) => {
+            let escaped_icon = escape_xml_text(&path_to_file_uri(path));
+            format!(r#"<image placement="appLogoOverride" src="{escaped_icon}"/>"#)
+        }
+        None => String::new(),
+    };
+    format!(
+        r#"<toast><visual><binding template="ToastGeneric">{icon_xml}<text>{escaped_title}</text><text>{escaped_body}</text></binding></visual></toast>"#
+    )
+}
+
+#[cfg(windows)]
+fn remove_active_toast(
+    active: &Arc<Mutex<Vec<(u64, windows::UI::Notifications::ToastNotification)>>>,
+    toast_id: u64,
+) {
+    if let Ok(mut list) = active.lock() {
+        list.retain(|(id, _)| *id != toast_id);
+    }
+}
+
+#[cfg(windows)]
+fn create_toast_notification(
+    title: &str,
+    body: &str,
+    icon_path: Option<&Path>,
+) -> windows::core::Result<windows::UI::Notifications::ToastNotification> {
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::ToastNotification;
+    use windows::core::HSTRING;
+
+    let xml = build_toast_xml(title, body, icon_path);
+    let doc = XmlDocument::new()?;
+    doc.LoadXml(&HSTRING::from(&xml))?;
+    ToastNotification::CreateToastNotification(&doc)
+}
+
+#[cfg(windows)]
+fn toast_worker_loop(rx: mpsc::Receiver<ToastRequest>) {
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use windows::core::HSTRING;
+
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let active: Arc<Mutex<Vec<(u64, ToastNotification)>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut next_id: u64 = 1;
+
+    while let Ok(req) = rx.recv() {
+        let data_dir = req.app.state::<DesktopPrefsState>().data_dir.clone();
+        let icon_path = data_dir.join("app-icon.png");
+        if !icon_path.is_file() {
+            ensure_toast_icon_and_aumid(&data_dir);
+        }
+        let icon_opt = icon_path.is_file().then_some(icon_path.as_path());
+        let toast = match create_toast_notification(&req.title, &req.body, icon_opt) {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("[intclip-desktop] failed creating toast notification: {err}");
+                continue;
+            }
+        };
+
+        let toast_id = next_id;
+        next_id = next_id.wrapping_add(1);
+
+        let app_cb = req.app.clone();
+        let job_id_cb = req.job_id.clone();
+        let active_act = Arc::clone(&active);
+        let activated = TypedEventHandler::new(move |_, _| {
+            show_main_window(&app_cb);
+            let _ = app_cb.emit("intclip-focus-job", json!({ "id": job_id_cb }));
+            remove_active_toast(&active_act, toast_id);
+            Ok(())
+        });
+        if let Err(err) = toast.Activated(&activated) {
+            eprintln!("[intclip-desktop] failed attaching toast Activated handler: {err}");
+        }
+
+        let active_dis = Arc::clone(&active);
+        let dismissed = TypedEventHandler::new(move |_, _| {
+            remove_active_toast(&active_dis, toast_id);
+            Ok(())
+        });
+        if let Err(err) = toast.Dismissed(&dismissed) {
+            eprintln!("[intclip-desktop] failed attaching toast Dismissed handler: {err}");
+        }
+
+        let active_fail = Arc::clone(&active);
+        let failed = TypedEventHandler::new(move |_, _| {
+            eprintln!("[intclip-desktop] toast notification failed");
+            remove_active_toast(&active_fail, toast_id);
+            Ok(())
+        });
+        if let Err(err) = toast.Failed(&failed) {
+            eprintln!("[intclip-desktop] failed attaching toast Failed handler: {err}");
+        }
+
+        if let Ok(mut list) = active.lock() {
+            list.push((toast_id, toast.clone()));
+            if list.len() > MAX_ACTIVE_TOASTS {
+                let overflow = list.len() - MAX_ACTIVE_TOASTS;
+                list.drain(0..overflow);
+            }
+        }
+
+        let primary_res =
+            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID))
+                .and_then(|notifier| notifier.Show(&toast));
+        if let Err(err) = primary_res {
+            eprintln!(
+                "[intclip-desktop] primary toast notifier ({APP_USER_MODEL_ID}) failed: {err}"
+            );
+            let fallback_res = ToastNotificationManager::CreateToastNotifierWithId(
+                &HSTRING::from(FALLBACK_TOAST_AUMID),
+            )
+            .and_then(|notifier| notifier.Show(&toast));
+            if let Err(fb_err) = fallback_res {
+                eprintln!("[intclip-desktop] fallback toast notifier failed: {fb_err}");
+                remove_active_toast(&active, toast_id);
+            }
+        }
+    }
+
+    if let Ok(mut list) = active.lock() {
+        list.clear();
+    }
+    drop(active);
+
+    if com_hr.is_ok() {
+        unsafe { CoUninitialize() };
+    }
 }
 
 fn show_windows_toast(app: tauri::AppHandle, job_id: String, title: String, body: String) {
     #[cfg(windows)]
     {
-        thread::spawn(move || {
-            use std::os::windows::process::CommandExt;
-            let icon_path = app
-                .state::<DesktopPrefsState>()
-                .data_dir
-                .join("app-icon.png");
-            let script = r#"
-$ErrorActionPreference = 'Stop'
-$null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
-$null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
-$title = [System.Security.SecurityElement]::Escape([string]$env:INTCLIP_TOAST_TITLE)
-$body = [System.Security.SecurityElement]::Escape([string]$env:INTCLIP_TOAST_BODY)
-$iconXml = ''
-if ($env:INTCLIP_TOAST_ICON -and (Test-Path -LiteralPath $env:INTCLIP_TOAST_ICON)) {
-  $iconUri = ([System.Uri]$env:INTCLIP_TOAST_ICON).AbsoluteUri
-  $escapedIcon = [System.Security.SecurityElement]::Escape($iconUri)
-  $iconXml = "<image placement=`"appLogoOverride`" src=`"$escapedIcon`"/>"
-}
-$xmlText = "<toast><visual><binding template=`"ToastGeneric`">$iconXml<text>$title</text><text>$body</text></binding></visual></toast>"
-$doc = New-Object Windows.Data.Xml.Dom.XmlDocument
-$doc.LoadXml($xmlText)
-$toast = [Windows.UI.Notifications.ToastNotification]::new($doc)
-$signal = [System.Threading.ManualResetEventSlim]::new($false)
-$script:activated = $false
-$null = Register-ObjectEvent -InputObject $toast -EventName Activated -Action { $script:activated = $true; $signal.Set() }
-$null = Register-ObjectEvent -InputObject $toast -EventName Dismissed -Action { $signal.Set() }
-$null = Register-ObjectEvent -InputObject $toast -EventName Failed -Action { $signal.Set() }
-try {
-  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:INTCLIP_TOAST_AUMID).Show($toast)
-} catch {
-  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show($toast)
-}
-$null = $signal.Wait(20000)
-if ($script:activated) {
-  [Console]::Out.Write('ACTIVATED')
-}
-"#;
-            let mut cmd = Command::new("powershell.exe");
-            cmd.args(["-NoProfile", "-Command", script])
-                .env("INTCLIP_TOAST_TITLE", &title)
-                .env("INTCLIP_TOAST_BODY", &body)
-                .env("INTCLIP_TOAST_AUMID", APP_USER_MODEL_ID)
-                .env(
-                    "INTCLIP_TOAST_ICON",
-                    if icon_path.is_file() {
-                        icon_path.to_string_lossy().into_owned()
-                    } else {
-                        String::new()
-                    },
-                )
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .creation_flags(0x08000000);
-            let Ok(child) = cmd.spawn() else {
-                return;
-            };
-            let pid = child.id();
-            let toast_children = app.state::<ToastChildren>().inner().clone();
-            if let Ok(mut list) = toast_children.0.lock() {
-                list.push(pid);
-            }
-            let output = child.wait_with_output();
-            if let Ok(mut list) = toast_children.0.lock() {
-                list.retain(|&id| id != pid);
-            }
-            if let Ok(out) = output {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                if stdout.contains("ACTIVATED") {
-                    show_main_window(&app);
-                    let _ = app.emit("intclip-focus-job", json!({ "id": job_id }));
-                }
-            }
-        });
+        let tx = app.state::<ToastDispatcher>().tx.clone();
+        if tx
+            .send(ToastRequest {
+                app,
+                job_id,
+                title,
+                body,
+            })
+            .is_err()
+        {
+            eprintln!("[intclip-desktop] toast worker channel is closed");
+        }
     }
     #[cfg(not(windows))]
     {
@@ -433,8 +556,8 @@ if ($script:activated) {
 
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
         let _ = window.show();
+        let _ = window.unminimize();
         let _ = window.set_focus();
     }
 }
@@ -451,12 +574,19 @@ fn trigger_tray_quit(app: tauri::AppHandle) {
     thread::spawn(move || {
         let engine_state = app.state::<DesktopState>().inner().clone();
         let _ = shutdown_engine_gracefully(&engine_state, true);
-        kill_toast_children(app.state::<ToastChildren>().inner());
         app.exit(0);
     });
 }
 
 fn main() {
+    #[cfg(windows)]
+    unsafe {
+        let aumid = windows::core::HSTRING::from(APP_USER_MODEL_ID);
+        let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+            windows::core::PCWSTR(aumid.as_ptr()),
+        );
+    }
+
     let storage = resolve_storage_paths();
     let initial_prefs = load_desktop_prefs(&storage.data_dir);
     let prefs_state = DesktopPrefsState {
@@ -469,7 +599,7 @@ fn main() {
         .manage(DesktopState::default())
         .manage(prefs_state)
         .manage(TrayState::default())
-        .manage(ToastChildren::default())
+        .manage(ToastDispatcher::new())
         .setup(move |app| {
             let open_item =
                 MenuItem::with_id(app, "tray-open", "Open IntClip", true, None::<&str>)?;
@@ -574,7 +704,6 @@ fn main() {
     app.run(|app, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             stop_engine(&app.state::<DesktopState>());
-            kill_toast_children(app.state::<ToastChildren>().inner());
         }
     });
 }
@@ -1009,7 +1138,6 @@ async fn quit_app(
     tauri::async_runtime::spawn_blocking(move || shutdown_engine_gracefully(&state, cancel))
         .await
         .map_err(|e| e.to_string())??;
-    kill_toast_children(app.state::<ToastChildren>().inner());
     app.exit(0);
     Ok(())
 }
@@ -2440,6 +2568,74 @@ mod tests {
         assert!(body_err.starts_with("clip.mp4 — "));
         assert!(body_err.ends_with('…'));
         assert!(body_err.chars().count() < 140);
+    }
+
+    #[test]
+    fn escapes_xml_special_characters() {
+        assert_eq!(
+            escape_xml_text(r#"a & b < c > d "e" 'f'"#),
+            "a &amp; b &lt; c &gt; d &quot;e&quot; &apos;f&apos;"
+        );
+    }
+
+    #[test]
+    fn formats_windows_paths_as_file_uris() {
+        assert_eq!(
+            path_to_file_uri(Path::new(r"C:\Program Files\IntClip\app-icon.png")),
+            "file:///C:/Program%20Files/IntClip/app-icon.png"
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new(r"\\?\C:\Users\Me\100% #1?a\icon.png")),
+            "file:///C:/Users/Me/100%25%20%231%3Fa/icon.png"
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new(r#"C:\bad"name<1>\icon.png"#)),
+            "file:///C:/bad%22name%3C1%3E/icon.png"
+        );
+    }
+
+    #[test]
+    fn builds_toast_xml_with_and_without_icon_and_escapes_text() {
+        let dir = temp_desktop_dir("toast-xml");
+        let missing_icon = dir.join("missing.png");
+        let xml_no_icon = build_toast_xml("Done & <ok>", r#"clip "1" 'x'"#, Some(&missing_icon));
+        assert!(!xml_no_icon.contains("appLogoOverride"));
+        assert!(xml_no_icon.contains("<text>Done &amp; &lt;ok&gt;</text>"));
+        assert!(xml_no_icon.contains("<text>clip &quot;1&quot; &apos;x&apos;</text>"));
+
+        let icon = dir.join("app icon.png");
+        fs::write(&icon, APP_ICON_PNG).unwrap();
+        let xml_with_icon = build_toast_xml("Download completed", "video.mp4", Some(&icon));
+        assert!(xml_with_icon.contains(r#"<image placement="appLogoOverride" src="file:///"#));
+        assert!(xml_with_icon.contains("app%20icon.png"));
+        assert!(xml_with_icon.contains("<text>Download completed</text>"));
+        assert!(xml_with_icon.contains("<text>video.mp4</text>"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn constructs_winrt_toast_notification_from_xml() {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+
+        let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let dir = temp_desktop_dir("toast-winrt");
+        let icon = dir.join("app-icon.png");
+        fs::write(&icon, APP_ICON_PNG).unwrap();
+
+        let err_msg = create_toast_notification(
+            "Download completed",
+            "Sample <Video> & Audio.mp4",
+            Some(&icon),
+        )
+        .err()
+        .map(|e| e.to_string());
+        let _ = fs::remove_dir_all(&dir);
+        if com_hr.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+        assert!(err_msg.is_none(), "failed creating WinRT toast: {err_msg:?}");
     }
 
     #[test]
