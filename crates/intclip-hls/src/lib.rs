@@ -562,10 +562,17 @@ impl HlsAdapter {
                 .map_err(|error| HlsError::Ffmpeg(ffmpeg_start_message(error)))?;
             if !result.status.success() {
                 let stderr = String::from_utf8_lossy(&result.stderr);
-                return Err(HlsError::Ffmpeg(format!(
-                    "FFmpeg gagal: {}",
+                let detail = if !stderr.trim().is_empty() {
                     tail_chars(&stderr, 1200)
-                )));
+                } else {
+                    let stdout = String::from_utf8_lossy(&result.stdout);
+                    if !stdout.trim().is_empty() {
+                        tail_chars(&stdout, 1200)
+                    } else {
+                        format!("exit code {:?}", result.status.code())
+                    }
+                };
+                return Err(HlsError::Ffmpeg(format!("FFmpeg gagal: {detail}")));
             }
             if cancelled.load(Ordering::Relaxed) {
                 return Err(HlsError::Cancelled);

@@ -622,21 +622,176 @@ fn follows_nested_master_and_uses_its_default_audio_rendition() {
     let _ = std::fs::remove_dir_all(output_dir);
 }
 
-fn find_system_ffmpeg() -> Option<std::path::PathBuf> {
-    let paths = std::env::var_os("PATH")?;
+fn find_files_named_recursive(dir: &std::path::Path, target_name: &str, max_depth: usize, out: &mut Vec<std::path::PathBuf>) {
+    if max_depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let matches = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case(target_name))
+                .unwrap_or(false);
+            if matches {
+                out.push(path);
+            }
+        } else if path.is_dir() {
+            find_files_named_recursive(&path, target_name, max_depth - 1, out);
+        }
+    }
+}
+
+fn push_choco_ffmpeg_candidates(root: &std::path::Path, exe_name: &str, candidates: &mut Vec<std::path::PathBuf>) {
+    let lib_dir = root.join("lib");
+    let Ok(entries) = std::fs::read_dir(&lib_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let is_ffmpeg_pkg = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase().starts_with("ffmpeg"))
+            .unwrap_or(false);
+        if is_ffmpeg_pkg {
+            find_files_named_recursive(&path, exe_name, 5, candidates);
+        }
+    }
+}
+
+fn collect_ffmpeg_candidates() -> Vec<std::path::PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
     let names: &[&str] = if cfg!(windows) {
         &["ffmpeg.exe", "ffmpeg"]
     } else {
         &["ffmpeg"]
     };
-    for dir in std::env::split_paths(&paths) {
-        for name in names {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
+    let mut candidates = Vec::new();
+
+    if let Some(env_path) = std::env::var_os("FFMPEG_PATH") {
+        let p = std::path::PathBuf::from(env_path);
+        if p.is_file() {
+            candidates.push(p);
+        }
+    }
+
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    candidates.push(candidate);
+                }
             }
         }
     }
+
+    if cfg!(windows) {
+        if let Some(choco_root) = std::env::var_os("ChocolateyInstall") {
+            push_choco_ffmpeg_candidates(std::path::Path::new(&choco_root), exe_name, &mut candidates);
+        }
+        let path_snapshot = candidates.clone();
+        for p in path_snapshot {
+            if let Some(bin_dir) = p.parent() {
+                if let Some(root) = bin_dir.parent() {
+                    let dir_name = bin_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if dir_name == "bin" {
+                        push_choco_ffmpeg_candidates(root, exe_name, &mut candidates);
+                    } else if dir_name == "shims" {
+                        let scoop_real = root.join("apps").join("ffmpeg").join("current").join("bin").join(exe_name);
+                        if scoop_real.is_file() {
+                            candidates.push(scoop_real);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut unique = Vec::new();
+    for c in candidates {
+        let key = std::fs::canonicalize(&c).unwrap_or_else(|_| c.clone());
+        if !unique.iter().any(|existing: &std::path::PathBuf| {
+            std::fs::canonicalize(existing).unwrap_or_else(|_| existing.clone()) == key
+        }) {
+            unique.push(c);
+        }
+    }
+    unique
+}
+
+fn clear_dir_files(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn stage_managed_ffmpeg(managed_bin_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    let managed_ffmpeg = managed_bin_dir.join(exe_name);
+    std::fs::create_dir_all(managed_bin_dir).ok()?;
+
+    for candidate in collect_ffmpeg_candidates() {
+        clear_dir_files(managed_bin_dir);
+        if std::fs::copy(&candidate, &managed_ffmpeg).is_err() {
+            continue;
+        }
+        if cfg!(windows) {
+            if let Some(parent) = candidate.parent() {
+                if let Ok(entries) = std::fs::read_dir(parent) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        let is_dll = p
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("dll"))
+                            .unwrap_or(false);
+                        if p.is_file() && is_dll {
+                            if let Some(name) = p.file_name() {
+                                let _ = std::fs::copy(&p, managed_bin_dir.join(name));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let works_standalone = std::process::Command::new(&managed_ffmpeg)
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if works_standalone {
+            return Some(managed_ffmpeg);
+        }
+    }
+
+    clear_dir_files(managed_bin_dir);
     None
 }
 
@@ -645,21 +800,14 @@ fn remuxes_hls_with_explicit_managed_ffmpeg_path() {
     if !ffmpeg_available() {
         return;
     }
-    let Some(system_ffmpeg) = find_system_ffmpeg() else {
-        eprintln!("skipping managed ffmpeg remux test: ffmpeg binary path not found in PATH");
-        return;
-    };
     let root = output_dir();
     let managed_bin_dir = root.join("data").join("bin");
     let media_out_dir = root.join("downloads");
-    std::fs::create_dir_all(&managed_bin_dir).unwrap();
-    let exe_name = if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
+    let Some(managed_ffmpeg) = stage_managed_ffmpeg(&managed_bin_dir) else {
+        eprintln!("skipping managed ffmpeg remux test: no standalone ffmpeg binary found");
+        let _ = std::fs::remove_dir_all(root);
+        return;
     };
-    let managed_ffmpeg = managed_bin_dir.join(exe_name);
-    std::fs::copy(&system_ffmpeg, &managed_ffmpeg).unwrap();
 
     let (base_url, server) = serve_routes(
         HashMap::from([
