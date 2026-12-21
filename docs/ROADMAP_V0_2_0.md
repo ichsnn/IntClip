@@ -138,14 +138,14 @@ Expand format flexibility and speed up everyday multi-item download workflows.
 Verify everything end-to-end and publish `v0.2.0` via GitHub Releases.
 
 ### Checklist
-- [ ] Align version `0.2.0` across:
+- [x] Align version `0.2.0` across:
   - `Cargo.toml` (`[workspace.package] version`)
   - `crates/intclip-desktop/Cargo.toml` (`[package] version`)
   - `crates/intclip-desktop/tauri.conf.json` (`version`)
   - `extension/manifest.json` (`version`)
-- [ ] Update `CHANGELOG.md`, `docs/DEPLOYMENT.md`, `docs/ARCHITECTURE.md`, and landing page preview/docs if UI changed.
-- [ ] Run full verification: `cargo test --workspace`, `cargo test --manifest-path crates/intclip-desktop/Cargo.toml`, `node --check` on all JS files, and `scripts/package-windows.ps1`.
-- [ ] Cut annotated tag `v0.2.0` and push to trigger `.github/workflows/release.yml`.
+- [x] Update `CHANGELOG.md`, `docs/DEPLOYMENT.md`, `docs/ARCHITECTURE.md`, and landing page preview/docs if UI changed.
+- [x] Run full verification: `cargo test --workspace`, `cargo test --manifest-path crates/intclip-desktop/Cargo.toml`, `node --check` on all JS files, and `scripts/package-windows.ps1`.
+- [x] Cut annotated tag `v0.2.0` and push to trigger `.github/workflows/release.yml`.
 
 ---
 

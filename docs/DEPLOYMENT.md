@@ -24,7 +24,7 @@ Running `scripts/package-windows.ps1` (locally or in GitHub Actions) produces th
 
 ### End-User Machine (Windows 10/11 x64)
 - **WebView2 Runtime**: Pre-installed on Windows 11 and most Windows 10 systems; the NSIS installer uses `webviewInstallMode: "downloadBootstrapper"` if missing.
-- **FFmpeg**: Not bundled; required on `PATH` (or via `FFMPEG_PATH`) for MP4 remuxing and thumbnails. Install with:
+- **FFmpeg**: Install directly in-app via the first-run **Setup Media Tools** dialog or **Settings → Engine & Tools** (stored in `<data_dir>/bin/`). Alternatively, provide `ffmpeg.exe` on `PATH` (or via `FFMPEG_PATH`):
   ```powershell
   winget install Gyan.FFmpeg
   ```
@@ -81,7 +81,7 @@ git push origin master --tags
 
 ## 6. Deployment Modes & Runtime Configuration
 
-| Mode | Trigger | Data, Logs & `yt-dlp.exe` | Default Downloads |
+| Mode | Trigger | Data, Logs, FFmpeg & `yt-dlp` | Default Downloads |
 | --- | --- | --- | --- |
 | **Installed** | Default (no `portable.flag` / `data\` beside exe) | `%APPDATA%\IntClip` | `%USERPROFILE%\Downloads\IntClip` |
 | **Portable** | `portable.flag` or `data\` beside exe, or `INTCLIP_PORTABLE=1` | `.\data\` (when writable) | `.\downloads\` |
@@ -127,8 +127,12 @@ Get-FileHash dist\IntClip-portable-windows-x64.zip -Algorithm SHA256
 ```
 
 ### Post-Release Smoke Checklist
-- [ ] Desktop app starts cleanly, connects to `intclip-engine`, and shows `FFmpeg` / `storageMode` accurately in **Settings → Engine & Tools**.
+- [ ] Desktop app starts cleanly, connects to `intclip-engine`, and shows `FFmpeg` / `ffmpegSource` / `storageMode` accurately in **Settings → Engine & Tools**.
+- [ ] In-app FFmpeg installer downloads and extracts `ffmpeg.exe` and `ffprobe.exe` into `<data_dir>/bin/` (works in both Installed and Portable modes).
+- [ ] Queue scheduler enforces `maxConcurrentJobs`, per-download `speedLimitKBps` throttles active jobs, and 1-click **Retry** re-queues failed/cancelled downloads.
+- [ ] System tray displays live active/queued count, opt-in minimize-to-tray keeps `intclip-engine` and extension SSE alive, **Quit** terminates both cleanly, and native Windows toast notifications fire when backgrounded.
+- [ ] Audio-only **M4A** / **MP3** exports and **Batch URLs** queueing produce valid media files with collision-safe naming.
 - [ ] Portable build writes metadata into `.\data\` and falls back cleanly with a notice when extracted to a read-only folder.
-- [ ] Extension connects over SSE (`GET /events`) with zero idle `jobs`/`health` polling, detects HLS & web videos, validates `yt-dlp` requirement, and plays/opens completed History items with thumbnails.
-- [ ] Closing the desktop app shuts down `intclip-engine.exe` cleanly (no orphaned background process).
-- [ ] Uninstalling or clearing history never deletes downloaded MP4 files unless explicitly checked.
+- [ ] Extension connects over streaming SSE (`GET /events`) with zero idle `jobs`/`health` polling, detects HLS & web videos accurately without false positives, and plays/opens completed History items with thumbnails.
+- [ ] Closing the desktop app (with minimize-to-tray disabled) shuts down `intclip-engine.exe` cleanly (no orphaned background process).
+- [ ] Uninstalling or clearing history never deletes downloaded media files unless explicitly checked.

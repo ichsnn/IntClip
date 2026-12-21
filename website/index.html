@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>IntClip — Fast, Private Media Downloads for Windows</title>
-  <meta name="description" content="IntClip is a modern Windows desktop media downloader and Chrome/Edge companion extension powered by a local Rust engine. Zero telemetry, fail-closed proxy routing, real-time SSE.">
+  <title>IntClip | Save web videos &amp; audio, effortlessly</title>
+  <meta name="description" content="Download web videos and audio in one click. Free, open source, and 100% on your Windows PC. No ads, no accounts, no tracking.">
   <meta name="theme-color" content="#09090b">
   <link rel="icon" type="image/png" href="./favicon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -16,67 +16,107 @@
   <script src="./app.js" defer></script>
 </head>
 <body>
-  <header class="site-header">
-    <div class="container header-inner">
+  <header class="site-header" id="site-header">
+    <div class="header-inner">
       <a class="brand" href="#top" aria-label="IntClip Home">
         <img class="brand-icon" src="./favicon.png" width="24" height="24" alt="">
         <span class="brand-name">IntClip</span>
       </a>
+
       <nav class="site-nav" aria-label="Primary">
+        <a href="#modes">Modes</a>
         <a href="#features">Features</a>
-        <a href="#download">Download</a>
-        <a href="#setup">Setup</a>
-        <a href="#security">Privacy</a>
-        <a href="https://github.com/ichsnn/IntClip" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="#setup">How it works</a>
+        <a href="#privacy">Privacy</a>
       </nav>
-      <a class="btn btn-primary btn-sm" href="#download">Download</a>
+
+      <div class="header-actions">
+        <a class="header-github" href="https://github.com/ichsnn/IntClip" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository">
+          <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.2 1.77 1.2 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.18a10.9 10.9 0 0 1 5.76 0c2.2-1.49 3.16-1.18 3.16-1.18.62 1.58.23 2.75.11 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.39-5.26 5.67.42.36.78 1.07.78 2.15v3.19c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/>
+          </svg>
+          <span class="header-github-label">GitHub</span>
+        </a>
+        <a class="btn btn-primary btn-sm btn-pill" href="#download">
+          <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3v12"/>
+            <path d="m7 10 5 5 5-5"/>
+            <path d="M5 21h14"/>
+          </svg>
+          <span>Download</span>
+        </a>
+      </div>
     </div>
   </header>
 
   <main id="top">
     <section class="hero">
       <canvas id="hero-canvas" class="hero-canvas" aria-hidden="true"></canvas>
-      <div class="hero-grid-overlay" aria-hidden="true"></div>
+      <div class="hero-vignette" aria-hidden="true"></div>
 
       <div class="container hero-inner">
         <div class="hero-copy">
-          <a id="release-badge" class="release-pill" href="https://github.com/ichsnn/IntClip/releases" target="_blank" rel="noopener noreferrer">
-            <span class="pill-dot" aria-hidden="true"></span>
-            <span id="release-badge-text">Latest Release · Windows x64</span>
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M5 12h14m-6-6 6 6-6 6"/>
-            </svg>
-          </a>
-
-          <h1>Fast, private media downloads for Windows.</h1>
+          <h1>Save web videos &amp; audio, effortlessly.</h1>
           <p class="hero-subtitle">
-            Download authorized, unencrypted HLS streams and web videos with a native Rust engine,
-            Tauri desktop app, and Chrome/Edge extension — local-only by design.
+            Download videos and audio from the sites you love in one click.
+            Free, open source, and stays 100% on your PC. No ads, no accounts, no tracking.
           </p>
 
           <div class="hero-actions">
-            <a id="hero-installer" class="btn btn-primary" href="https://github.com/ichsnn/IntClip/releases" target="_blank" rel="noopener noreferrer">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 3v12m0 0-5-5m5 5 5-5M4 19h16"/>
+            <a id="hero-installer" class="btn btn-primary btn-pill" href="https://github.com/ichsnn/IntClip/releases" target="_blank" rel="noopener noreferrer">
+              <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M3 5.5 10.6 4.4v7.1H3V5.5Zm8.6-1.2L21 3v8.5h-9.4V4.3ZM3 12.5h7.6v7.1L3 18.5v-6Zm8.6 0H21V21l-9.4-1.3v-7.2Z"/>
               </svg>
               <span>Download for Windows</span>
             </a>
-            <a id="hero-portable" class="btn btn-secondary" href="https://github.com/ichsnn/IntClip/releases" target="_blank" rel="noopener noreferrer">Portable ZIP</a>
-            <a id="hero-extension" class="btn btn-ghost" href="#download">Extension ZIP</a>
+            <a id="hero-portable" class="btn btn-secondary btn-pill" href="https://github.com/ichsnn/IntClip/releases" target="_blank" rel="noopener noreferrer">
+              <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/>
+                <rect x="2" y="3" width="20" height="5" rx="1"/>
+                <path d="M10 12h4"/>
+              </svg>
+              <span>Portable ZIP</span>
+            </a>
+            <a id="hero-extension" class="btn btn-ghost btn-pill" href="#download">
+              <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z"/>
+              </svg>
+              <span>Browser Extension</span>
+            </a>
           </div>
 
-          <p class="hero-meta">Windows 10/11 x64 · Zero telemetry · MIT License · Requires FFmpeg on <code>PATH</code></p>
+          <p class="hero-meta"><a id="hero-version" class="hero-version-link" href="https://github.com/ichsnn/IntClip/releases" target="_blank" rel="noopener noreferrer">v0.2.0</a> · Free &amp; open source (MIT) · Windows 10 &amp; 11 · Zero telemetry</p>
         </div>
 
         <div class="hero-stage" aria-label="Interactive product preview">
           <div class="preview-tabs" role="tablist" aria-label="Switch preview">
-            <button class="preview-tab active" type="button" role="tab" aria-selected="true" data-preview="desktop">Desktop App</button>
-            <button class="preview-tab" type="button" role="tab" aria-selected="false" data-preview="extension">Browser Extension</button>
-            <button class="preview-tab" type="button" role="tab" aria-selected="false" data-preview="settings">Settings &amp; Tools</button>
+            <span class="preview-tab-indicator" aria-hidden="true"></span>
+            <button class="preview-tab active" type="button" role="tab" aria-selected="true" data-preview="desktop">
+              <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="3" width="20" height="14" rx="2"/>
+                <path d="M8 21h8M12 17v4"/>
+              </svg>
+              <span>Desktop App</span>
+            </button>
+            <button class="preview-tab" type="button" role="tab" aria-selected="false" data-preview="extension">
+              <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="10"/>
+                <path d="M2 12h20"/>
+                <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+              </svg>
+              <span>Browser Extension</span>
+            </button>
+            <button class="preview-tab" type="button" role="tab" aria-selected="false" data-preview="settings">
+              <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="3"/>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+              </svg>
+              <span>Settings</span>
+            </button>
           </div>
 
-          <div class="stage-frame">
-            <!-- Panel 1: Desktop App (WYSIWYG to crates/intclip-desktop/frontend/index.html) -->
+          <div class="stage-frame" id="stage-frame">
+            <!-- Panel 1: Desktop App -->
             <div id="preview-desktop" class="mockup-window mockup-desktop" role="tabpanel">
               <div class="win-titlebar">
                 <div class="win-title-left">
@@ -84,38 +124,56 @@
                   <span>IntClip</span>
                 </div>
                 <div class="win-controls" aria-hidden="true">
-                  <span>—</span><span>□</span><span>×</span>
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14"/></svg>
+                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="1"/></svg>
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
                 </div>
               </div>
 
               <div class="app-shell">
                 <div class="app-main-shell">
                   <div class="app-toolbar">
-                    <span class="app-add-btn">
-                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                    <button id="mock-add-btn" class="app-add-btn interactive" type="button" title="Add a demo download">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
                       <span>Add</span>
-                    </span>
+                    </button>
                     <span class="app-divider" aria-hidden="true"></span>
                     <div class="app-toolbar-query">
-                      <span class="app-search">
+                      <label class="app-search">
                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
-                        <span>Search file names…</span>
-                      </span>
-                      <span class="app-select">
+                        <input id="mock-search-input" type="search" placeholder="Search file names…" aria-label="Search file names">
+                      </label>
+                      <span class="app-select select-wrap" title="Filter by status">
                         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
-                        <span>All statuses</span>
-                        <span class="app-chev">▾</span>
+                        <select id="mock-status-filter" class="app-select-native" aria-label="Filter downloads by status">
+                          <option value="all">All statuses</option>
+                          <option value="completed">Completed</option>
+                          <option value="uncompleted">Uncompleted</option>
+                          <option value="failed">Failed</option>
+                          <option value="other">Other</option>
+                        </select>
+                        <svg class="app-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
                       </span>
-                      <span class="app-select">
-                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 16 4 4 4-4M7 20V4m14 4-4-4-4 4m4-4v16"/></svg>
-                        <span>Newest first</span>
-                        <span class="app-chev">▾</span>
+                      <span class="app-select select-wrap" title="Sort downloads">
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 16 4 4 4-4"/><path d="M7 20V4"/><path d="m21 8-4-4-4 4"/><path d="M17 4v16"/></svg>
+                        <select id="mock-sort-by" class="app-select-native" aria-label="Sort downloads">
+                          <option value="newest">Newest first</option>
+                          <option value="oldest">Oldest first</option>
+                          <option value="name-asc">Name (A–Z)</option>
+                          <option value="name-desc">Name (Z–A)</option>
+                          <option value="size-desc">Size (largest)</option>
+                          <option value="size-asc">Size (smallest)</option>
+                          <option value="status">Status</option>
+                        </select>
+                        <svg class="app-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
                       </span>
-                      <span class="app-icon-btn" aria-hidden="true" title="Refresh downloads">↻</span>
+                      <button id="mock-reset-btn" class="app-icon-btn interactive" type="button" title="Refresh downloads" aria-label="Refresh downloads">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+                      </button>
                     </div>
-                    <span class="app-icon-btn app-settings-btn" aria-hidden="true" title="Settings">
+                    <button id="mock-open-settings" class="app-icon-btn app-settings-btn interactive" type="button" title="Settings" aria-label="Settings">
                       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-                    </span>
+                    </button>
                   </div>
 
                   <div class="app-list-pane">
@@ -127,83 +185,26 @@
                       <span class="col-actions">Actions</span>
                     </div>
 
-                    <div class="app-job-list" role="listbox" aria-label="Sample downloads">
-                      <div class="app-job-row active" role="option" tabindex="0" data-job="0" aria-selected="true">
-                        <span class="app-check" aria-hidden="true"></span>
-                        <div class="app-file-cell">
-                          <span class="app-thumb thumb-1" aria-hidden="true">▶</span>
-                          <div class="app-file-meta">
-                            <span class="app-file-name">conference-keynote-1080p.mp4</span>
-                            <span class="app-file-sub">1080p · 42/60 segments · 14.2 MB/s</span>
-                            <span class="app-row-progress"><span style="width: 70%"></span></span>
-                          </div>
-                        </div>
-                        <span class="app-status-cell"><span class="app-pill downloading">Downloading</span></span>
-                        <span class="app-size-cell">86.4 MB</span>
-                        <span class="app-actions-cell" aria-hidden="true">
-                          <span class="app-row-btn cancel">✕</span>
-                        </span>
-                      </div>
-
-                      <div class="app-job-row" role="option" tabindex="0" data-job="1" aria-selected="false">
-                        <span class="app-check" aria-hidden="true"></span>
-                        <div class="app-file-cell">
-                          <span class="app-thumb thumb-2" aria-hidden="true">▶</span>
-                          <div class="app-file-meta">
-                            <span class="app-file-name">product-walkthrough-720p.mp4</span>
-                            <span class="app-file-sub">720p · fMP4 · 19/12/2026</span>
-                          </div>
-                        </div>
-                        <span class="app-status-cell"><span class="app-pill completed">Completed</span></span>
-                        <span class="app-size-cell">138.8 MB</span>
-                        <span class="app-actions-cell" aria-hidden="true">
-                          <span class="app-row-btn">▶</span>
-                          <span class="app-row-btn">
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-                          </span>
-                          <span class="app-row-btn danger">
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7"/></svg>
-                          </span>
-                        </span>
-                      </div>
-
-                      <div class="app-job-row" role="option" tabindex="0" data-job="2" aria-selected="false">
-                        <span class="app-check" aria-hidden="true"></span>
-                        <div class="app-file-cell">
-                          <span class="app-thumb thumb-3" aria-hidden="true">▶</span>
-                          <div class="app-file-meta">
-                            <span class="app-file-name">rust-engine-architecture-demo.mp4</span>
-                            <span class="app-file-sub">1080p · Web URL · 19/12/2026</span>
-                          </div>
-                        </div>
-                        <span class="app-status-cell"><span class="app-pill completed">Completed</span></span>
-                        <span class="app-size-cell">53.1 MB</span>
-                        <span class="app-actions-cell" aria-hidden="true">
-                          <span class="app-row-btn">▶</span>
-                          <span class="app-row-btn">
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-                          </span>
-                          <span class="app-row-btn danger">
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7"/></svg>
-                          </span>
-                        </span>
-                      </div>
-                    </div>
+                    <div id="mock-job-list" class="app-job-list" role="listbox" aria-label="Interactive demo downloads"></div>
                   </div>
 
                   <div class="app-statusbar">
-                    <span class="engine-online"><span class="online-dot"></span>Engine connected · Rust</span>
-                    <span class="app-list-count">3 downloads</span>
+                    <span class="engine-online"><span class="online-dot"></span><span id="mock-status-summary">Engine connected · 1 downloading · 1 queued</span></span>
+                    <span id="mock-list-count" class="app-list-count">3 downloads</span>
                   </div>
                 </div>
 
                 <aside id="mock-details-pane" class="app-details-pane" aria-live="polite">
                   <div class="app-details-heading">
                     <span>Details</span>
-                    <button id="mock-close-details" class="app-icon-btn sm" type="button" aria-label="Close details" title="Close details">×</button>
+                    <button id="mock-close-details" class="app-icon-btn sm interactive" type="button" aria-label="Close details" title="Close details">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                    </button>
                   </div>
                   <div class="app-details-scroll">
-                    <div id="detail-thumb" class="app-detail-thumb thumb-1" aria-hidden="true">▶</div>
+                    <div id="detail-thumb" class="app-detail-thumb thumb-1" aria-hidden="true">
+                      <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l12-7.5z"/></svg>
+                    </div>
                     <div class="app-detail-title-block">
                       <div id="detail-title" class="app-detail-title">conference-keynote-1080p.mp4</div>
                       <span id="detail-status-pill" class="app-pill downloading">Downloading</span>
@@ -211,47 +212,202 @@
                     <div class="app-detail-progress-card">
                       <div class="app-progress-meta">
                         <span id="detail-progress-label">Progress</span>
-                        <strong id="detail-progress-value">70%</strong>
+                        <strong id="detail-progress-value">72%</strong>
                       </div>
-                      <div class="app-row-progress wide"><span id="detail-progress-bar" style="width: 70%"></span></div>
+                      <div class="app-row-progress wide"><span id="detail-progress-bar" style="width: 72%"></span></div>
                     </div>
                     <dl class="app-detail-fields">
                       <div class="app-field-line"><dt>Size</dt><dd id="detail-size">86.4 MB</dd></div>
                       <div class="app-field-line"><dt>Speed</dt><dd id="detail-speed">14.2 MB/s</dd></div>
-                      <div class="app-field-line"><dt>Segments</dt><dd id="detail-segments">42 / 60</dd></div>
-                      <div class="app-field-line"><dt>Quality</dt><dd id="detail-quality">1080p · ~4.2 Mbps</dd></div>
-                      <div class="app-field-line"><dt>Connection</dt><dd id="detail-route">proxy</dd></div>
+                      <div class="app-field-line"><dt>Quality</dt><dd id="detail-quality">1080p HD</dd></div>
+                      <div class="app-field-line"><dt>Connection</dt><dd id="detail-route">Direct</dd></div>
                       <div class="app-field-line"><dt>Location</dt><dd id="detail-location" class="path-dd">Downloads\IntClip</dd></div>
                     </dl>
                   </div>
                   <div class="app-detail-actions">
                     <button id="detail-cancel-btn" class="app-cancel-btn" type="button">Cancel download</button>
-                    <button id="detail-play-btn" class="app-add-btn grow" type="button" hidden>▶ Play</button>
-                    <button id="detail-folder-btn" class="app-subtle-btn" type="button" hidden>Folder</button>
-                    <button id="detail-delete-btn" class="app-icon-btn danger" type="button" aria-label="Delete" hidden>
+                    <button id="detail-retry-btn" class="app-add-btn grow" type="button" hidden>
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+                      <span>Retry</span>
+                    </button>
+                    <button id="detail-play-btn" class="app-add-btn grow" type="button" hidden>
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4.5v15l12-7.5z"/></svg>
+                      <span>Play</span>
+                    </button>
+                    <button id="detail-folder-btn" class="app-subtle-btn interactive with-icon" type="button" hidden>
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                      <span>Folder</span>
+                    </button>
+                    <button id="detail-delete-btn" class="app-icon-btn danger interactive" type="button" aria-label="Delete" hidden>
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7"/></svg>
                     </button>
                   </div>
                 </aside>
+
+                <!-- WYSIWYG Add download dialog (matches crates/intclip-desktop/frontend/index.html) -->
+                <div id="mock-add-modal" class="mock-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="mock-add-heading" hidden>
+                  <form id="mock-add-form" class="mock-modal" novalidate>
+                    <div class="mock-modal-head">
+                      <strong id="mock-add-heading">Add download</strong>
+                      <button id="mock-add-close" class="app-icon-btn sm interactive" type="button" aria-label="Close dialog">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                      </button>
+                    </div>
+
+                    <div class="mock-mode-tabs" role="tablist" aria-label="Download input mode">
+                      <button class="mock-mode-tab active" type="button" role="tab" aria-selected="true" data-add-mode="single">Single URL</button>
+                      <button class="mock-mode-tab" type="button" role="tab" aria-selected="false" data-add-mode="batch">Batch URLs</button>
+                    </div>
+
+                    <div id="mock-add-single-panel" class="mock-modal-body">
+                      <div class="mock-url-row">
+                        <input id="mock-add-url" class="mock-input" type="url" placeholder="Paste video or HLS URL (YouTube, web, .m3u8)…" autocomplete="off" spellcheck="false">
+                        <button id="mock-add-fetch" class="mock-fetch-btn" type="button">Fetch</button>
+                      </div>
+                      <div class="mock-sample-row">
+                        <button class="mock-sample-chip" type="button" data-sample-url="https://example.com/videos/4k-travel-reel" data-sample-name="4k-travel-reel" data-sample-format="1080p">4K Travel Reel</button>
+                        <button class="mock-sample-chip" type="button" data-sample-url="https://example.com/audio/lofi-study-mix" data-sample-name="lofi-study-mix" data-sample-format="mp3">Lo-Fi Study Mix (MP3)</button>
+                        <button class="mock-sample-chip" type="button" data-sample-url="https://example.com/events/product-launch" data-sample-name="product-launch" data-sample-format="720p">Product Launch</button>
+                      </div>
+
+                      <div id="mock-add-loading" class="mock-loading" role="status" hidden>
+                        <span class="mock-spinner" aria-hidden="true"></span>
+                        <span>Fetching stream information…</span>
+                      </div>
+
+                      <div id="mock-add-preview" class="mock-preview-block">
+                        <div class="mock-stream-card">
+                          <div id="mock-add-thumb" class="mock-stream-thumb thumb-1" aria-hidden="true">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l12-7.5z"/></svg>
+                          </div>
+                          <div class="mock-stream-meta">
+                            <strong id="mock-add-host">example.com</strong>
+                            <span id="mock-add-summary">4 formats · MP4 / M4A / MP3</span>
+                          </div>
+                        </div>
+
+                        <label class="mock-field">
+                          <span class="mock-label">File name</span>
+                          <input id="mock-add-name" class="mock-input" type="text" placeholder="hls-video" autocomplete="off">
+                        </label>
+
+                        <label class="mock-field">
+                          <span class="mock-label">Quality</span>
+                          <select id="mock-add-format" class="mock-input">
+                            <option value="1080p">1080p HD (MP4)</option>
+                            <option value="720p">720p HD (MP4)</option>
+                            <option value="m4a">Audio only (M4A)</option>
+                            <option value="mp3">Audio only (MP3)</option>
+                          </select>
+                        </label>
+
+                        <div class="mock-field-grid">
+                          <label class="mock-field">
+                            <span class="mock-label">Network</span>
+                            <select id="mock-add-route" class="mock-input">
+                              <option value="direct">Direct</option>
+                              <option value="proxy">Proxy</option>
+                            </select>
+                          </label>
+                          <label class="mock-field">
+                            <span class="mock-label">Workers</span>
+                            <select id="mock-add-workers" class="mock-input">
+                              <option value="2">2</option>
+                              <option value="4">4</option>
+                              <option value="8" selected>8</option>
+                              <option value="12">12</option>
+                              <option value="16">16</option>
+                              <option value="24">24</option>
+                              <option value="32">32</option>
+                            </select>
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div id="mock-add-batch-panel" class="mock-modal-body" hidden>
+                      <label class="mock-field">
+                        <span class="mock-label">URLs (one per line)</span>
+                        <textarea id="mock-add-batch-urls" class="mock-input mock-textarea" rows="4" spellcheck="false">https://example.com/course/lesson-01-intro
+https://example.com/course/lesson-02-setup
+https://example.com/course/lesson-03-workflow</textarea>
+                        <span id="mock-add-batch-count" class="mock-batch-summary">3 URLs ready to queue.</span>
+                      </label>
+                      <label class="mock-field">
+                        <span class="mock-label">Shared preset</span>
+                        <select id="mock-add-batch-format" class="mock-input">
+                          <option value="best">Best quality (MP4)</option>
+                          <option value="1080p">1080p max (MP4)</option>
+                          <option value="720p">720p max (MP4)</option>
+                          <option value="m4a">Audio only (M4A)</option>
+                          <option value="mp3">Audio only (MP3)</option>
+                        </select>
+                      </label>
+                      <div class="mock-field-grid">
+                        <label class="mock-field">
+                          <span class="mock-label">Network</span>
+                          <select id="mock-add-batch-route" class="mock-input">
+                            <option value="direct">Direct</option>
+                            <option value="proxy">Proxy</option>
+                          </select>
+                        </label>
+                        <label class="mock-field">
+                          <span class="mock-label">Workers</span>
+                          <select id="mock-add-batch-workers" class="mock-input">
+                            <option value="2">2</option>
+                            <option value="4">4</option>
+                            <option value="8" selected>8</option>
+                            <option value="12">12</option>
+                            <option value="16">16</option>
+                            <option value="24">24</option>
+                            <option value="32">32</option>
+                          </select>
+                        </label>
+                      </div>
+                    </div>
+
+                    <div class="mock-modal-foot">
+                      <button id="mock-add-cancel" class="app-subtle-btn interactive" type="button">Cancel</button>
+                      <button id="mock-add-submit" class="app-add-btn interactive" type="submit">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M5 21h14"/></svg>
+                        <span id="mock-add-submit-label">Download</span>
+                      </button>
+                    </div>
+                  </form>
+                </div>
+
+                <!-- In-window completion / info toast -->
+                <div id="mock-window-toast" class="mock-window-toast" role="status" aria-live="polite" hidden>
+                  <img src="./favicon.png" width="26" height="26" alt="">
+                  <div class="mock-window-toast-copy">
+                    <strong id="mock-toast-title">Download completed</strong>
+                    <span id="mock-toast-body">conference-keynote-1080p.mp4</span>
+                  </div>
+                  <span class="mock-toast-check" aria-hidden="true">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+                  </span>
+                </div>
               </div>
             </div>
 
-            <!-- Panel 2: Browser Extension (WYSIWYG to extension/popup.html) -->
+            <!-- Panel 2: Browser Extension -->
             <div id="preview-extension" class="mockup-window mockup-browser" role="tabpanel" hidden>
               <div class="browser-chrome">
                 <div class="browser-dots" aria-hidden="true"><span></span><span></span><span></span></div>
                 <div class="browser-address">
                   <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-                  <span>https://conference.example.com/sessions/keynote-01</span>
+                  <span>https://example.com/videos/keynote-session</span>
                 </div>
-                <div class="browser-ext-icon" title="IntClip extension">
+                <button id="ext-toolbar-toggle" class="browser-ext-icon interactive" type="button" title="Toggle IntClip extension popup" aria-label="Toggle IntClip extension popup">
                   <img src="./favicon.png" width="14" height="14" alt="">
-                </div>
+                </button>
               </div>
               <div class="browser-stage-body">
                 <div class="browser-page-hint" aria-hidden="true">
                   <div class="hint-player">
-                    <span class="hint-play-ring">▶</span>
+                    <span class="hint-play-ring">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l12-7.5z"/></svg>
+                    </span>
                     <span class="hint-timeline"><span></span></span>
                   </div>
                   <div class="hint-lines">
@@ -260,98 +416,132 @@
                   </div>
                 </div>
 
-                <div class="ext-popover">
+                <div id="ext-popover" class="ext-popover">
                   <div class="ext-head">
                     <div class="ext-logo" aria-hidden="true">
-                      <svg width="11" height="11" viewBox="0 0 16 16" fill="none"><path d="M5.5 3.6c0-.8.87-1.3 1.56-.88l7.06 4.4c.65.4.65 1.36 0 1.76l-7.06 4.4c-.69.43-1.56-.07-1.56-.88V3.6z" fill="currentColor" transform="translate(-1.5 0)"/></svg>
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l12-7.5z"/></svg>
                     </div>
                     <strong class="ext-brand-title">IntClip</strong>
-                    <span class="ext-conn-pill">● Engine connected · Proxy not configured</span>
-                    <span class="ext-icon-btn" aria-hidden="true">↻</span>
+                    <span class="ext-conn-pill">
+                      <span class="online-dot"></span>Connected
+                    </span>
+                    <button id="ext-refresh-btn" class="ext-icon-btn interactive" type="button" title="Refresh streams" aria-label="Refresh streams">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+                    </button>
                   </div>
 
                   <div id="ext-home-view">
                     <div class="ext-section-title"><strong>STREAMS</strong><span>1 found</span></div>
                     <div class="ext-stream-card">
-                      <div class="ext-thumb thumb-2" aria-hidden="true">▶</div>
-                      <div class="ext-card-detail">
-                        <span class="ext-video-title">Keynote Session 01 — Opening Remarks</span>
-                        <span class="ext-stream-meta">conference.example.com</span>
-                        <span class="ext-quality-select">1080p · ~4.2 Mbps ▾</span>
+                      <div class="ext-thumb thumb-2" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l12-7.5z"/></svg>
                       </div>
-                      <span class="ext-dl-btn">↓ Download</span>
+                      <div class="ext-card-detail">
+                        <span class="ext-video-title">Keynote Session: Opening Remarks</span>
+                        <span class="ext-stream-meta">example.com</span>
+                        <select id="ext-quality-select" class="ext-quality-select-native" aria-label="Select stream quality">
+                          <option value="1080p">1080p HD (MP4)</option>
+                          <option value="720p">720p HD (MP4)</option>
+                          <option value="m4a">Audio only (M4A)</option>
+                          <option value="mp3">Audio only (MP3)</option>
+                        </select>
+                      </div>
+                      <button id="ext-download-btn" class="ext-dl-btn interactive" type="button">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0-5-5m5 5 5-5M5 21h14"/></svg>
+                        <span>Download</span>
+                      </button>
                     </div>
 
-                    <div class="ext-section-title spaced"><strong>DOWNLOADS</strong><span>1</span></div>
-                    <div class="ext-job-card">
-                      <div class="ext-job-top">
-                        <strong>Keynote Session 01.mp4</strong>
-                        <span class="app-pill downloading">segments</span>
-                      </div>
-                      <div class="app-row-progress wide"><span style="width: 64%"></span></div>
-                      <div class="ext-job-stats">
-                        <span>1080p · 64% · 38/60</span>
-                        <span>12.4 MB/s</span>
-                        <span>Elapsed 0:18</span>
-                      </div>
-                    </div>
+                    <div class="ext-section-title spaced"><strong>DOWNLOADS</strong><span id="ext-active-count">0</span></div>
+                    <div id="ext-active-list" class="ext-active-list"></div>
                   </div>
 
                   <div id="ext-history-view" hidden>
                     <div class="ext-view-head">
-                      <button id="ext-history-back" class="ext-back-btn" type="button" aria-label="Back">‹</button>
+                      <button id="ext-history-back" class="ext-back-btn interactive" type="button" aria-label="Back">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+                      </button>
                       <div class="ext-view-title">
                         <strong>Download history</strong>
-                        <span>2 completed</span>
+                        <span id="ext-history-count">0 completed</span>
                       </div>
-                      <span class="ext-remove-btn">Clear history</span>
+                      <button id="ext-clear-history" class="ext-remove-btn interactive" type="button">Clear history</button>
                     </div>
-                    <div class="ext-history-list">
-                      <div class="ext-hist-card">
-                        <span class="ext-hist-thumb thumb-2" aria-hidden="true">▶</span>
-                        <div class="ext-hist-body">
-                          <div class="ext-hist-top">
-                            <strong>product-walkthrough-720p.mp4</strong>
-                            <span class="app-pill completed">Completed</span>
-                          </div>
-                          <span class="ext-hist-meta">720p · 138.8 MB · 19/12/2026</span>
-                          <div class="ext-hist-actions">
-                            <span class="ext-mini-primary">▶ Play</span>
-                            <span class="ext-mini-btn">Open folder</span>
-                            <span class="ext-remove-btn">Remove</span>
-                          </div>
-                        </div>
-                      </div>
-                      <div class="ext-hist-card">
-                        <span class="ext-hist-thumb thumb-3" aria-hidden="true">▶</span>
-                        <div class="ext-hist-body">
-                          <div class="ext-hist-top">
-                            <strong>rust-engine-demo.mp4</strong>
-                            <span class="app-pill completed">Completed</span>
-                          </div>
-                          <span class="ext-hist-meta">1080p · 53.1 MB · 19/12/2026</span>
-                          <div class="ext-hist-actions">
-                            <span class="ext-mini-primary">▶ Play</span>
-                            <span class="ext-mini-btn">Open folder</span>
-                            <span class="ext-remove-btn">Remove</span>
-                          </div>
-                        </div>
+                    <div id="ext-history-list" class="ext-history-list"></div>
+                  </div>
+
+                  <div id="ext-settings-view" hidden>
+                    <div class="ext-view-head">
+                      <button id="ext-settings-back" class="ext-back-btn interactive" type="button" aria-label="Back">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+                      </button>
+                      <div class="ext-view-title">
+                        <strong>Download settings</strong>
+                        <span>Choose how downloads connect</span>
                       </div>
                     </div>
+                    <div class="ext-settings-card">
+                      <label class="ext-setting-field">
+                        <span>Parallel workers</span>
+                        <select id="ext-workers" class="ext-quality-select-native">
+                          <option value="4">4</option>
+                          <option value="8" selected>8</option>
+                          <option value="12">12</option>
+                          <option value="16">16</option>
+                          <option value="24">24</option>
+                          <option value="32">32</option>
+                        </select>
+                      </label>
+                      <label class="ext-setting-field">
+                        <span>Max concurrent downloads</span>
+                        <select id="ext-max-concurrent" class="ext-quality-select-native">
+                          <option value="1">1</option>
+                          <option value="2" selected>2</option>
+                          <option value="3">3</option>
+                          <option value="4">4</option>
+                          <option value="5">5</option>
+                          <option value="6">6</option>
+                        </select>
+                      </label>
+                      <label class="ext-setting-field">
+                        <span>Network connection</span>
+                        <select id="ext-route" class="ext-quality-select-native">
+                          <option value="direct">Direct connection</option>
+                          <option value="proxy">Use engine proxy (fail closed)</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div class="ext-settings-card ext-version-card">
+                      <div class="ext-version-row">
+                        <div>
+                          <span class="ext-version-label">Extension version</span>
+                          <strong id="ext-version-text">v0.2.0</strong>
+                        </div>
+                        <span id="ext-update-pill" class="app-pill completed" hidden>Up to date</span>
+                        <button id="ext-check-update" class="ext-mini-btn interactive" type="button">Check for updates</button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div id="ext-toast" class="ext-toast" role="status" aria-live="polite" hidden>
+                    <span id="ext-toast-text">Download completed</span>
+                    <button id="ext-toast-history" class="ext-toast-btn" type="button">History</button>
                   </div>
 
                   <div class="ext-footer">
                     <span id="ext-footer-status">Ready</span>
                     <div class="ext-footer-actions">
                       <button id="ext-open-history" class="ext-footer-btn" type="button">History</button>
-                      <span class="ext-footer-gear" aria-hidden="true">⚙</span>
+                      <button id="ext-open-settings" class="ext-footer-gear interactive" type="button" title="Settings" aria-label="Extension settings">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                      </button>
                     </div>
                   </div>
                 </div>
               </div>
             </div>
 
-            <!-- Panel 3: Settings & Tools (WYSIWYG to #settings-view in desktop index.html) -->
+            <!-- Panel 3: Settings -->
             <div id="preview-settings" class="mockup-window mockup-settings" role="tabpanel" hidden>
               <div class="win-titlebar">
                 <div class="win-title-left">
@@ -359,13 +549,18 @@
                   <span>IntClip</span>
                 </div>
                 <div class="win-controls" aria-hidden="true">
-                  <span>—</span><span>□</span><span>×</span>
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14"/></svg>
+                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="1"/></svg>
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
                 </div>
               </div>
 
               <div class="app-settings-shell">
                 <div class="app-settings-header">
-                  <span class="app-back-btn">‹ Downloads</span>
+                  <button id="mock-settings-back" class="app-back-btn interactive" type="button" aria-label="Back to downloads">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m15 18-6-6 6-6"/></svg>
+                    <span>Downloads</span>
+                  </button>
                   <span class="app-divider" aria-hidden="true"></span>
                   <strong>Settings</strong>
                   <span class="app-subtle-btn push-auto">Reset defaults</span>
@@ -375,13 +570,25 @@
                   <aside class="app-settings-sidebar" aria-label="Settings categories">
                     <div class="app-nav-group">
                       <span class="app-nav-label">Preferences</span>
-                      <button class="app-nav-item active" type="button" data-settings-tab="downloads">Downloads</button>
-                      <button class="app-nav-item" type="button" data-settings-tab="network">Network &amp; Privacy</button>
+                      <button class="app-nav-item active" type="button" data-settings-tab="downloads">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+                        <span>Downloads</span>
+                      </button>
+                      <button class="app-nav-item" type="button" data-settings-tab="network">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                        <span>Network &amp; Privacy</span>
+                      </button>
                     </div>
                     <div class="app-nav-group">
                       <span class="app-nav-label">System</span>
-                      <button class="app-nav-item" type="button" data-settings-tab="engine">Engine &amp; Tools</button>
-                      <button class="app-nav-item" type="button" data-settings-tab="updates">Updates</button>
+                      <button class="app-nav-item" type="button" data-settings-tab="engine">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9zM9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+                        <span>Engine &amp; Tools</span>
+                      </button>
+                      <button class="app-nav-item" type="button" data-settings-tab="updates">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+                        <span>Updates</span>
+                      </button>
                     </div>
                   </aside>
 
@@ -400,10 +607,16 @@
                         </div>
                       </div>
                       <div class="app-settings-card">
-                        <span class="app-card-label">Defaults &amp; Behavior</span>
-                        <div class="app-setting-row"><span>Default workers</span><span class="app-select compact">16 ▾</span></div>
-                        <div class="app-setting-check"><span class="app-check checked"></span><span>Remember last status filter and sort order</span></div>
-                        <div class="app-setting-check"><span class="app-check checked"></span><span>Open Details panel when starting a new download</span></div>
+                        <span class="app-card-label">Queue &amp; Speed</span>
+                        <div class="app-setting-row"><span>Max concurrent downloads</span><span class="app-select compact">2</span></div>
+                        <div class="app-setting-row"><span>Speed limit (per download)</span><span class="app-select compact">Unlimited</span></div>
+                        <div class="app-setting-row"><span>Filename template</span><span class="app-select compact">Title [quality]</span></div>
+                      </div>
+                      <div class="app-settings-card">
+                        <span class="app-card-label">Background &amp; Notifications</span>
+                        <div class="app-setting-check"><span class="app-check"></span><span>Minimize to tray on close</span></div>
+                        <div class="app-setting-check"><span class="app-check"></span><span>Start with Windows</span></div>
+                        <div class="app-setting-check"><span class="app-check checked"></span><span>Show Windows notifications when backgrounded</span></div>
                       </div>
                     </div>
 
@@ -414,7 +627,7 @@
                       </div>
                       <div class="app-settings-card">
                         <span class="app-card-label">Routing</span>
-                        <div class="app-setting-row"><span>Default network</span><span class="app-select compact">Direct connection ▾</span></div>
+                        <div class="app-setting-row"><span>Default network</span><span class="app-select compact">Direct connection</span></div>
                         <div class="app-setting-row"><span>Engine egress IP</span><span class="app-mini-btn">Check IP</span></div>
                       </div>
                       <div class="app-settings-card">
@@ -426,16 +639,16 @@
                     <div class="app-settings-panel" data-settings-panel="engine" hidden>
                       <div class="app-panel-head">
                         <h3>Engine &amp; Tools</h3>
-                        <p>Inspect the local Rust engine and manage optional video extractors.</p>
+                        <p>Inspect the local Rust engine and manage required media tools.</p>
                       </div>
                       <div class="app-settings-card">
                         <span class="app-card-label">Local Engine</span>
-                        <div class="app-setting-row"><span>Engine</span><span>Rust v0.1.0 (127.0.0.1:8787)</span></div>
+                        <div class="app-setting-row"><span>Engine</span><span>Rust v0.2.0 (127.0.0.1:8787)</span></div>
                         <div class="app-setting-row"><span>Storage mode</span><span>Installed</span></div>
                       </div>
                       <div class="app-settings-card">
                         <span class="app-card-label">Media Tools</span>
-                        <div class="app-setting-row"><span>FFmpeg</span><span class="app-pill completed">Available</span></div>
+                        <div class="app-setting-row"><span>FFmpeg</span><span class="app-ytdlp-ctrl"><span class="app-pill completed">Installed</span><span class="app-mini-btn">Install FFmpeg</span></span></div>
                         <div class="app-setting-row"><span>yt-dlp</span><span class="app-ytdlp-ctrl"><span class="app-pill completed">Installed</span><span class="app-mini-btn">Reinstall</span></span></div>
                       </div>
                     </div>
@@ -447,7 +660,7 @@
                       </div>
                       <div class="app-settings-card">
                         <span class="app-card-label">Application Update</span>
-                        <div class="app-setting-row"><span>Current version</span><code>v0.1.0</code></div>
+                        <div class="app-setting-row"><span>Current version</span><code>v0.2.0</code></div>
                         <div class="app-setting-row"><span>Status</span><span class="app-pill completed">Up to date</span></div>
                         <div class="app-setting-row"><span class="app-mini-btn">Check for updates</span></div>
                         <div class="app-setting-check"><span class="app-check checked"></span><span>Check for updates automatically on startup</span></div>
@@ -457,8 +670,8 @@
                 </div>
 
                 <div class="app-statusbar">
-                  <span class="engine-online"><span class="online-dot"></span>Engine connected · Rust</span>
-                  <span class="app-list-count">Click sidebar categories to preview</span>
+                  <span class="engine-online"><span class="online-dot"></span>Ready · Windows 11</span>
+                  <span class="app-list-count">Click tabs on the left to explore</span>
                 </div>
               </div>
             </div>
@@ -467,235 +680,416 @@
       </div>
     </section>
 
-    <section id="features" class="section">
+    <!-- Two Ways to Save (Cap.so-inspired Instant vs Studio split) -->
+    <section id="modes" class="section">
       <div class="container">
         <div class="section-head">
-          <span class="eyebrow">Capabilities</span>
-          <h2>Engineered for speed and local control</h2>
-          <p>One shared Rust engine powers both the standalone Windows desktop app and the browser extension.</p>
+          <span class="eyebrow">Two Ways to Save</span>
+          <h2>Download how you like to browse</h2>
+          <p>Use the desktop app on its own, or pair it with the Chrome/Edge companion extension for one-click saves.</p>
+        </div>
+
+        <div class="modes-grid">
+          <article class="mode-card spotlight">
+            <div class="mode-card-top">
+              <div class="icon-badge blue">
+                <svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2" y="3" width="20" height="14" rx="2"/>
+                  <path d="M8 21h8M12 17v4"/>
+                </svg>
+              </div>
+              <span class="mode-pill">Windows 10 &amp; 11 · Core App</span>
+            </div>
+            <h3>Desktop App</h3>
+            <p>Works completely on its own with everything built in. Paste a single link or a whole batch, organize your queue, and stay notified when files are ready.</p>
+            <ul class="check-list">
+              <li>
+                <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                <span>Single link or Batch URLs with shared quality</span>
+              </li>
+              <li>
+                <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                <span>Automatic clean file naming &amp; duplicate numbering</span>
+              </li>
+              <li>
+                <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                <span>Runs quietly in your Windows system tray</span>
+              </li>
+            </ul>
+          </article>
+
+          <article class="mode-card spotlight">
+            <div class="mode-card-top">
+              <div class="icon-badge cyan">
+                <svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10"/>
+                  <path d="M2 12h20"/>
+                  <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+                </svg>
+              </div>
+              <span class="mode-pill">Chrome &amp; Edge · Requires Desktop App</span>
+            </div>
+            <h3>Companion Extension</h3>
+            <p>Pairs with IntClip Desktop (even while minimized in your tray) to detect videos while you browse and save them in one click.</p>
+            <ul class="check-list">
+              <li>
+                <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                <span>Detects videos on the current tab automatically</span>
+              </li>
+              <li>
+                <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                <span>Live progress updates and recent history</span>
+              </li>
+              <li>
+                <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                <span>Play or reveal files in Explorer in one click</span>
+              </li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Friendly Features Bento Grid -->
+    <section id="features" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Features</span>
+          <h2>Everything you need, nothing in the way</h2>
+          <p>Designed to feel fast, calm, and right at home on Windows.</p>
         </div>
 
         <div class="bento-grid">
           <article class="bento-card span-7 spotlight">
             <div class="bento-copy">
-              <span class="bento-kicker">Core Engine</span>
-              <h3>Native Rust segment pipeline</h3>
-              <p>Bounded parallel downloads with automatic retries, MPEG-TS &amp; fMP4 assembly, and clean FFmpeg MP4 remuxing at low memory overhead.</p>
+              <div class="bento-icon" aria-hidden="true">
+                <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>
+                </svg>
+              </div>
+              <h3>Full-speed parallel downloads</h3>
+              <p>Grabs multiple parts at the same time so long HD videos finish fast, with live speed and progress updates as they stream in.</p>
             </div>
             <div class="micro-pipeline" aria-hidden="true">
               <div class="lane-grid">
                 <div class="lane"><span style="width: 96%"></span></div>
                 <div class="lane"><span style="width: 82%"></span></div>
                 <div class="lane"><span style="width: 100%"></span></div>
-                <div class="lane"><span style="width: 68%"></span></div>
-                <div class="lane"><span style="width: 91%"></span></div>
-                <div class="lane"><span style="width: 74%"></span></div>
+                <div class="lane"><span style="width: 72%"></span></div>
+                <div class="lane"><span style="width: 90%"></span></div>
               </div>
-              <div class="pipe-arrow">→</div>
+              <div class="pipe-arrow">
+                <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+              </div>
               <div class="pipe-out">
-                <code>ffmpeg -c copy</code>
-                <strong>output.mp4</strong>
+                <span class="pipe-out-icon">
+                  <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2.18"/><path d="M7 2v20M17 2v20M2 12h20M2 7h5M2 17h5M17 7h5M17 17h5"/></svg>
+                </span>
+                <strong>Saved clip.mp4</strong>
               </div>
             </div>
           </article>
 
           <article class="bento-card span-5 spotlight">
             <div class="bento-copy">
-              <span class="bento-kicker">Live Transport</span>
-              <h3>Zero-polling SSE updates</h3>
-              <p>Progress, speed, and elapsed time push instantly over <code>GET /events</code> with zero idle polling.</p>
+              <div class="bento-icon" aria-hidden="true">
+                <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>
+                </svg>
+              </div>
+              <h3>Video or audio-only</h3>
+              <p>Keep sharp MP4 videos, or save just the sound as clean M4A or universal MP3 files for offline listening.</p>
             </div>
-            <div class="micro-terminal" aria-hidden="true">
-              <div class="term-line"><span class="t-dim">event:</span> job.progress</div>
-              <div class="term-line"><span class="t-dim">data:</span> {"pct":70,"mbps":14.2}</div>
-              <div class="term-line"><span class="t-ok">●</span> stream open · 0 idle reqs</div>
+            <div class="micro-formats" aria-hidden="true">
+              <div class="chip-row">
+                <span class="fmt-chip">
+                  <svg class="icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+                  <span>MP4 Video</span>
+                </span>
+                <span class="fmt-chip">
+                  <svg class="icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+                  <span>M4A Audio</span>
+                </span>
+                <span class="fmt-chip">
+                  <svg class="icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
+                  <span>MP3 Audio</span>
+                </span>
+              </div>
             </div>
           </article>
 
           <article class="bento-card span-5 spotlight">
             <div class="bento-copy">
-              <span class="bento-kicker">Privacy</span>
-              <h3>Fail-closed proxy routing</h3>
-              <p>HTTP, HTTPS, SOCKS5, and SOCKS5H via <code>HLS_PROXY_URL</code>. Verifies egress IP first and never falls back to direct.</p>
-            </div>
-            <div class="micro-route" aria-hidden="true">
-              <div class="route-pills">
-                <span class="route-pill">Direct</span>
-                <span class="route-pill active">SOCKS5H Proxy</span>
+              <div class="bento-icon" aria-hidden="true">
+                <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/>
+                  <line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>
+                </svg>
               </div>
-              <div class="route-status"><span class="online-dot"></span>Egress IP verified · Fail-closed</div>
+              <h3>Smart queue &amp; speed cap</h3>
+              <p>Line up as many links as you like, set a gentle speed cap, and retry interrupted items with a single click.</p>
+            </div>
+            <div class="micro-queue" aria-hidden="true">
+              <div class="micro-queue-row">
+                <span class="online-dot"></span>
+                <span>2 downloading · 3 queued</span>
+              </div>
+              <div class="micro-queue-chips">
+                <span class="ui-chip">Speed cap</span>
+                <span class="ui-chip accent">
+                  <svg class="icon" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+                  <span>Retry</span>
+                </span>
+              </div>
             </div>
           </article>
 
           <article class="bento-card span-7 spotlight">
             <div class="bento-copy">
-              <span class="bento-kicker">Formats</span>
-              <h3>HLS playlists &amp; 1,000+ web sites</h3>
-              <p>Handles unencrypted master/media playlists (including separate default audio) plus web videos via the built-in 4-connection <code>yt-dlp</code> installer.</p>
-            </div>
-            <div class="micro-formats" aria-hidden="true">
-              <div class="chip-row">
-                <span class="fmt-chip">MPEG-TS</span>
-                <span class="fmt-chip">fMP4 (EXT-X-MAP)</span>
-                <span class="fmt-chip">Separate Audio</span>
-                <span class="fmt-chip">yt-dlp</span>
+              <div class="bento-icon" aria-hidden="true">
+                <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/>
+                  <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>
+                </svg>
               </div>
-              <div class="dl-mini-bar">
-                <div class="dl-mini-meta"><span>yt-dlp.exe · 4 range streams</span><span>100%</span></div>
-                <div class="job-bar"><span style="width: 100%"></span></div>
+              <h3>Quiet background utility</h3>
+              <p>Tuck IntClip into your Windows system tray while downloads finish, and get a clean native notification the moment a file is ready.</p>
+            </div>
+            <div class="micro-toast" aria-hidden="true">
+              <img src="./favicon.png" width="32" height="32" alt="">
+              <div class="micro-toast-copy">
+                <strong>Download completed</strong>
+                <span>Conference Keynote 1080p.mp4</span>
+              </div>
+              <span class="micro-toast-check">
+                <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+              </span>
+            </div>
+          </article>
+
+          <article class="bento-card span-6 spotlight">
+            <div class="bento-copy">
+              <div class="bento-icon" aria-hidden="true">
+                <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3Z"/>
+                </svg>
+              </div>
+              <h3>One-click tool setup</h3>
+              <p>No terminal commands or manual downloads. IntClip installs FFmpeg and optional yt-dlp for you right inside the app.</p>
+            </div>
+            <div class="micro-setup" aria-hidden="true">
+              <div class="micro-setup-row">
+                <span>FFmpeg</span>
+                <span class="setup-ok">
+                  <svg class="icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6 9 17l-5-5"/></svg>
+                  <span>Installed in-app</span>
+                </span>
+              </div>
+              <div class="micro-setup-row">
+                <span>yt-dlp</span>
+                <span class="setup-ok">
+                  <svg class="icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6 9 17l-5-5"/></svg>
+                  <span>Ready to use</span>
+                </span>
               </div>
             </div>
           </article>
 
-          <article class="bento-card span-4 spotlight">
+          <article class="bento-card span-6 spotlight">
             <div class="bento-copy">
-              <span class="bento-kicker">Storage</span>
-              <h3>Installed &amp; Portable</h3>
-              <p>Run per-user or straight from a folder with automatic read-only fallback.</p>
+              <div class="bento-icon" aria-hidden="true">
+                <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                  <path d="m9 12 2 2 4-4"/>
+                </svg>
+              </div>
+              <h3>Private &amp; portable by design</h3>
+              <p>Everything runs strictly on your PC with zero analytics. Use the optional VPN/proxy toggle or run IntClip straight from a folder.</p>
             </div>
-            <div class="micro-tree" aria-hidden="true">
-              <div><code>portable.flag</code></div>
-              <div><code>.\data\</code> <span class="t-faint">settings &amp; yt-dlp</span></div>
-              <div><code>.\downloads\</code> <span class="t-faint">saved MP4s</span></div>
-            </div>
-          </article>
-
-          <article class="bento-card span-4 spotlight">
-            <div class="bento-copy">
-              <span class="bento-kicker">Security</span>
-              <h3>Hardened Local API</h3>
-              <p>256-bit session token, strict extension origin CORS (no <code>*</code>), and loopback binding.</p>
-            </div>
-            <div class="micro-tree" aria-hidden="true">
-              <div><code>127.0.0.1:8787</code></div>
-              <div><code>X-IntClip-Token</code></div>
-              <div><span class="t-ok">✓</span> <span class="t-faint">no wildcard CORS</span></div>
-            </div>
-          </article>
-
-          <article class="bento-card span-4 spotlight">
-            <div class="bento-copy">
-              <span class="bento-kicker">Polish</span>
-              <h3>History &amp; Updates</h3>
-              <p>Cached FFmpeg thumbnails, native Play / Open folder actions, and built-in release checks.</p>
-            </div>
-            <div class="micro-actions" aria-hidden="true">
-              <span class="ui-chip">▶ Play</span>
-              <span class="ui-chip">Open folder</span>
-              <span class="ui-chip">↻ Updates</span>
+            <div class="micro-trust" aria-hidden="true">
+              <span class="ui-chip">100% Local</span>
+              <span class="ui-chip">Zero Telemetry</span>
+              <span class="ui-chip">Portable Ready</span>
             </div>
           </article>
         </div>
       </div>
     </section>
 
-    <section id="download" class="section section-alt">
+    <!-- Download Section -->
+    <section id="download" class="section">
       <div class="container">
         <div class="section-head">
           <span class="eyebrow">Download</span>
           <h2>Choose your Windows package</h2>
-          <p id="download-subtitle">Release links update automatically from GitHub Releases.</p>
+          <p id="download-subtitle">Always pointing to the latest free release on GitHub.</p>
         </div>
 
         <div class="download-grid">
           <article class="download-card featured spotlight">
-            <div class="dl-card-head">
-              <h3>Windows Installer</h3>
+            <div class="dl-card-top">
+              <div class="icon-badge cyan">
+                <svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M3 5.5 10.6 4.4v7.1H3V5.5Zm8.6-1.2L21 3v8.5h-9.4V4.3ZM3 12.5h7.6v7.1L3 18.5v-6Zm8.6 0H21V21l-9.4-1.3v-7.2Z"/>
+                </svg>
+              </div>
               <span class="card-badge">Recommended</span>
             </div>
-            <p>Per-user NSIS setup (no admin rights required) with the bundled Rust engine sidecar and WebView2 bootstrapper.</p>
+            <h3>Windows Installer</h3>
+            <p>Quick one-click setup with no admin rights required. Great for everyday use with automatic desktop shortcuts.</p>
             <div class="dl-meta">
-              <span id="installer-version">Latest release</span>
+              <span id="installer-version">v0.2.0</span>
               <span id="installer-size">Windows x64 (.exe)</span>
             </div>
-            <a id="card-installer" class="btn btn-primary full" href="https://github.com/ichsnn/IntClip/releases" target="_blank" rel="noopener noreferrer">Download Installer</a>
+            <a id="card-installer" class="btn btn-primary btn-pill full" href="https://github.com/ichsnn/IntClip/releases" target="_blank" rel="noopener noreferrer">
+              <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M5 21h14"/></svg>
+              <span>Download Installer</span>
+            </a>
           </article>
 
           <article class="download-card spotlight">
-            <div class="dl-card-head">
-              <h3>Portable ZIP</h3>
+            <div class="dl-card-top">
+              <div class="icon-badge">
+                <svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/>
+                  <rect x="2" y="3" width="20" height="5" rx="1"/>
+                  <path d="M10 12h4"/>
+                </svg>
+              </div>
             </div>
-            <p>Extract anywhere and run <code>intclip-desktop.exe</code>. Keeps settings, logs, and <code>yt-dlp.exe</code> beside the app in <code>.\data\</code>.</p>
+            <h3>Portable ZIP</h3>
+            <p>Extract anywhere and run right away. Keeps all settings, downloads, and tools neatly inside one folder.</p>
             <div class="dl-meta">
-              <span id="portable-version">Latest release</span>
+              <span id="portable-version">v0.2.0</span>
               <span id="portable-size">Windows x64 (.zip)</span>
             </div>
-            <a id="card-portable" class="btn btn-secondary full" href="https://github.com/ichsnn/IntClip/releases" target="_blank" rel="noopener noreferrer">Download Portable ZIP</a>
+            <a id="card-portable" class="btn btn-secondary btn-pill full" href="https://github.com/ichsnn/IntClip/releases" target="_blank" rel="noopener noreferrer">
+              <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M5 21h14"/></svg>
+              <span>Download Portable ZIP</span>
+            </a>
           </article>
 
           <article class="download-card spotlight">
-            <div class="dl-card-head">
-              <h3>Browser Extension</h3>
+            <div class="dl-card-top">
+              <div class="icon-badge">
+                <svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z"/>
+                </svg>
+              </div>
             </div>
-            <p>Companion MV3 extension for Chrome and Edge. Detects HLS &amp; web videos, previews streams, and syncs live History.</p>
+            <h3>Browser Extension</h3>
+            <p>Companion add-on for Chrome and Edge. Requires IntClip Desktop running on Windows to detect and save videos in one click.</p>
             <div class="dl-meta">
-              <span id="extension-version">Latest release</span>
+              <span id="extension-version">v0.2.0</span>
               <span id="extension-size">Chrome / Edge (.zip)</span>
             </div>
-            <a id="card-extension" class="btn btn-secondary full" href="https://github.com/ichsnn/IntClip/releases" target="_blank" rel="noopener noreferrer">Download Extension ZIP</a>
+            <a id="card-extension" class="btn btn-secondary btn-pill full" href="https://github.com/ichsnn/IntClip/releases" target="_blank" rel="noopener noreferrer">
+              <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M5 21h14"/></svg>
+              <span>Download Extension ZIP</span>
+            </a>
           </article>
         </div>
 
         <div class="checksum-bar">
-          <span>Always verify downloaded executables and archives with SHA-256 checksums.</span>
+          <span>Every release includes verified SHA-256 checksums for peace of mind.</span>
           <div class="checksum-links">
             <a id="checksums-link" href="https://github.com/ichsnn/IntClip/releases" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>
-            <a id="all-releases-link" href="https://github.com/ichsnn/IntClip/releases" target="_blank" rel="noopener noreferrer">All releases →</a>
+            <a id="all-releases-link" href="https://github.com/ichsnn/IntClip/releases" target="_blank" rel="noopener noreferrer">
+              <span>All releases</span>
+              <svg class="icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+            </a>
           </div>
         </div>
       </div>
     </section>
 
-    <section id="setup" class="section">
+    <!-- How It Works -->
+    <section id="setup" class="section section-alt">
       <div class="container">
         <div class="section-head">
-          <span class="eyebrow">Quick Setup</span>
-          <h2>Up and running in three steps</h2>
-          <p>Install FFmpeg once on your system; IntClip handles optional <code>yt-dlp</code> installation inside Settings.</p>
+          <span class="eyebrow">How It Works</span>
+          <h2>Ready in under a minute</h2>
+          <p>No complicated setup or command lines required.</p>
         </div>
 
-        <div class="steps-grid">
-          <div class="step-card spotlight">
-            <span class="step-num">01</span>
-            <h3>Install FFmpeg</h3>
-            <p>Required on <code>PATH</code> for MP4 remuxing and cached History thumbnails.</p>
-            <div class="code-box">
-              <code id="ffmpeg-cmd">winget install Gyan.FFmpeg</code>
-              <button id="copy-ffmpeg" class="copy-btn" type="button" aria-label="Copy FFmpeg install command">Copy</button>
+        <div class="steps-wrap">
+          <svg class="steps-connector" viewBox="0 0 1000 24" preserveAspectRatio="none" aria-hidden="true">
+            <path d="M 120 12 L 880 12" fill="none" stroke="url(#step-grad)" stroke-width="2" stroke-linecap="round"/>
+            <defs>
+              <linearGradient id="step-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.2"/>
+                <stop offset="50%" stop-color="#38bdf8" stop-opacity="0.85"/>
+                <stop offset="100%" stop-color="#22d3ee" stop-opacity="0.2"/>
+              </linearGradient>
+            </defs>
+          </svg>
+
+          <div class="steps-grid">
+            <div class="step-card spotlight">
+              <div class="step-top">
+                <span class="step-num">01</span>
+                <div class="step-icon" aria-hidden="true">
+                  <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0-5-5m5 5 5-5M5 21h14"/></svg>
+                </div>
+              </div>
+              <h3>Download &amp; open</h3>
+              <p>Grab the Windows Installer (no admin needed) or Portable ZIP, then launch IntClip.</p>
             </div>
-          </div>
 
-          <div class="step-card spotlight">
-            <span class="step-num">02</span>
-            <h3>Launch &amp; install <code>yt-dlp</code></h3>
-            <p>Open <code>intclip-desktop.exe</code>. Accept the optional first-run prompt or open <strong>Settings → Engine &amp; Tools</strong> to install <code>yt-dlp</code> in-app.</p>
-          </div>
+            <div class="step-card spotlight">
+              <div class="step-top">
+                <span class="step-num">02</span>
+                <div class="step-icon" aria-hidden="true">
+                  <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3Z"/></svg>
+                </div>
+              </div>
+              <h3>One-click setup</h3>
+              <p>Click install in the built-in <strong>Setup Media Tools</strong> dialog to grab FFmpeg and optional yt-dlp automatically.</p>
+            </div>
 
-          <div class="step-card spotlight">
-            <span class="step-num">03</span>
-            <h3>Load the extension</h3>
-            <p>Extract <code>IntClip-extension.zip</code>, open <code>chrome://extensions</code> or <code>edge://extensions</code>, enable <strong>Developer mode</strong>, and click <strong>Load unpacked</strong>.</p>
+            <div class="step-card spotlight">
+              <div class="step-top">
+                <span class="step-num">03</span>
+                <div class="step-icon" aria-hidden="true">
+                  <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+                </div>
+              </div>
+              <h3>Start saving</h3>
+              <p>Paste links straight into the app, or load the Chrome/Edge extension to save videos from any tab in one click.</p>
+            </div>
           </div>
         </div>
       </div>
     </section>
 
-    <section id="security" class="section section-alt">
+    <!-- Privacy & Open Source -->
+    <section id="privacy" class="section">
       <div class="container">
         <div class="security-box spotlight">
           <div class="security-copy">
-            <span class="eyebrow">Privacy &amp; Scope</span>
-            <h2>Built to stay local and transparent</h2>
+            <span class="eyebrow">Privacy &amp; Open Source</span>
+            <h2>Free, open source, and built for your privacy.</h2>
             <p>
-              IntClip binds exclusively to <code>127.0.0.1</code> with per-session token authentication and scoped extension CORS.
-              Clearing history keeps downloaded MP4 files intact unless you explicitly check the delete option.
-              Built strictly for authorized, unencrypted streams — no DRM, encryption, login, or paywall bypass.
+              IntClip runs strictly on your computer. It never collects telemetry, browsing history, or account info.
+              Clearing your history never deletes your saved files unless you ask it to, and it works only with
+              authorized, unencrypted streams.
             </p>
           </div>
           <div class="security-links">
-            <a class="btn btn-secondary" href="https://github.com/ichsnn/IntClip/blob/master/SECURITY.md" target="_blank" rel="noopener noreferrer">Security Policy</a>
-            <a class="btn btn-ghost" href="https://github.com/ichsnn/IntClip/blob/master/docs/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">Architecture Docs</a>
-            <a class="btn btn-ghost" href="https://github.com/ichsnn/IntClip/blob/master/docs/DEPLOYMENT.md" target="_blank" rel="noopener noreferrer">Deployment Guide</a>
+            <a class="btn btn-secondary btn-pill" href="https://github.com/ichsnn/IntClip" target="_blank" rel="noopener noreferrer">
+              <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.2 1.77 1.2 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.18a10.9 10.9 0 0 1 5.76 0c2.2-1.49 3.16-1.18 3.16-1.18.62 1.58.23 2.75.11 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.39-5.26 5.67.42.36.78 1.07.78 2.15v3.19c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/>
+              </svg>
+              <span>View on GitHub</span>
+            </a>
+            <a class="btn btn-ghost btn-pill" href="https://github.com/ichsnn/IntClip/blob/master/SECURITY.md" target="_blank" rel="noopener noreferrer">
+              <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <span>Security Policy</span>
+            </a>
+            <a class="btn btn-ghost btn-pill" href="https://github.com/ichsnn/IntClip/blob/master/CHANGELOG.md" target="_blank" rel="noopener noreferrer">
+              <svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></svg>
+              <span>Changelog</span>
+            </a>
           </div>
         </div>
       </div>
@@ -706,13 +1100,12 @@
     <div class="container footer-inner">
       <div class="footer-brand">
         <img src="./favicon.png" width="18" height="18" alt="">
-        <span>IntClip · Open-source under the MIT License</span>
+        <span>IntClip · Free &amp; open source under the MIT License</span>
       </div>
       <div class="footer-links">
         <a href="https://github.com/ichsnn/IntClip" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="https://github.com/ichsnn/IntClip/blob/master/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
         <a href="https://github.com/ichsnn/IntClip/blob/master/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
-        <a href="https://github.com/ichsnn/IntClip/blob/master/docs/DESIGN.md" target="_blank" rel="noopener noreferrer">Design</a>
         <a href="https://github.com/ichsnn/IntClip/blob/master/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">Contributing</a>
         <a href="https://github.com/ichsnn/IntClip/blob/master/LICENSE" target="_blank" rel="noopener noreferrer">License</a>
       </div>

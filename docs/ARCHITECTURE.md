@@ -29,15 +29,15 @@ flowchart LR
 ### Cargo workspace & crates
 
 - **`crates/intclip-core`**: generic job lifecycle, schema contracts, explicit routing context, and fail-closed proxy configuration.
-- **`crates/intclip-hls`**: HLS master/media playlist parser, nested-master resolution, preview extraction, cancellable async segment downloader with bounded workers & retries, and FFmpeg MP4 remuxing.
-- **`crates/intclip-engine`**: loopback HTTP/1.1 API host (`127.0.0.1:8787`), OS file locking (`.engine.lock`), job repository (`.jobs/`), `EventHub` SSE broadcaster (`GET /events`), `web.rs` (`yt-dlp` + HTML `.m3u8`), FFmpeg job thumbnail cache, and local API security (CSPRNG session token + strict extension `Origin` / Fetch-Metadata checks).
-- **`crates/intclip-desktop`**: standalone Tauri v2 desktop app (excluded from root workspace) that spawns and watches `intclip-engine` via parent-stdin pipe, reads `engine-handshake.json` (`token`), bridges SSE `/events` to Tauri events, and provides installed/portable storage mode, native folder picker, and parallel `yt-dlp` installer.
+- **`crates/intclip-hls`**: HLS master/media playlist parser, nested-master resolution, preview extraction, cancellable async segment downloader with bounded workers, per-job token-bucket rate limiting & retries, and FFmpeg MP4/M4A/MP3 remuxing/transcoding.
+- **`crates/intclip-engine`**: loopback HTTP/1.1 API host (`127.0.0.1:8787`), OS file locking (`.engine.lock`), FIFO download queue scheduler (`maxConcurrentJobs`), job repository (`.jobs/`) with privacy-preserving retry metadata, filename templates & collision-safe deduplication, `EventHub` SSE broadcaster (`GET /events`), `web.rs` (`yt-dlp` + HTML `.m3u8` + `ffmpegSource` resolution), FFmpeg job thumbnail cache, and local API security (CSPRNG session token + strict extension `Origin` / `X-IntClip-Client: extension` / Fetch-Metadata checks).
+- **`crates/intclip-desktop`**: standalone Tauri v2 desktop app (excluded from root workspace) that spawns and watches `intclip-engine` via parent-stdin pipe, reads `engine-handshake.json` (`token`), bridges SSE `/events` to Tauri events, and provides installed/portable storage mode, native folder picker, parallel `yt-dlp` & FFmpeg installers, Batch URLs mode, system tray with opt-in minimize-to-tray and Start with Windows, and native Windows WinRT toast notifications.
 
 ### Browser extension (`extension/`)
 
 - `background.js` detects media requests per tab and caches candidates in `chrome.storage.session`, plus syncs engine jobs periodically via `chrome.alarms`.
-- `content.js` reads page/video metadata, title, poster, and playback state.
-- `popup.js` communicates with `http://127.0.0.1:8787` using CORS extension requests (`apiFetch`), subscribes to real-time SSE `GET /events` (with disconnected-only fallback polling), validates `yt-dlp` availability for web videos, ticks elapsed time locally for active jobs, and shows compact History cards with cached FFmpeg thumbnails plus **Play** / **Open folder** actions.
+- `content.js` extracts live page/YouTube and video metadata, filtered playback state, and poster previews while avoiding false-positive cards on non-video pages.
+- `popup.js` communicates with `http://127.0.0.1:8787` using CORS extension requests (`apiFetch` with `X-IntClip-Client: extension`), subscribes to real-time streaming `fetch("/events")` SSE (with disconnected-only fallback polling), supports audio-only M4A/MP3 selection and live `yt-dlp` titles, validates `yt-dlp` availability for web videos, ticks elapsed time locally for active jobs, and shows compact History cards with authenticated blob-URL FFmpeg thumbnails plus **Play** / **Open folder** actions.
 
 ## Engine API
 
@@ -45,20 +45,21 @@ All routes are served on `http://127.0.0.1:8787`.
 
 | Endpoint | Responsibility |
 | --- | --- |
-| `GET /health` | Runtime identity, version, proxy, `yt-dlp`, FFmpeg, storage mode, and `apiAuth` |
+| `GET /health` | Runtime identity, version, proxy, `yt-dlp`, FFmpeg (`ffmpegSource`), storage mode, and `apiAuth` |
 | `GET /events` | Chunked SSE stream emitting `event: jobs` snapshots and 15s keepalives |
-| `GET /settings` / `POST /settings` | Read or update default download folder |
+| `GET /settings` / `POST /settings` | Read or update `outputDir`, `maxConcurrentJobs`, `speedLimitKBps`, and `filenameTemplate` |
 | `GET /ip-check?proxy=0\|1` | Egress IP check through the selected route |
 | `GET /jobs` / `GET /jobs/:id` | List or read job snapshots (omits `sourceUrl`) |
 | `POST /qualities` | Inspect HLS variants or web video formats |
 | `POST /thumbnail` | Extract a preview frame from a short HLS sample |
-| `POST /download` | Queue a download job |
-| `POST /jobs/:id/cancel` | Cancel an active job |
+| `POST /download` | Queue a download job (MP4, audio-only M4A, or MP3) |
+| `POST /jobs/:id/retry` | Re-queue a failed or cancelled job |
+| `POST /jobs/:id/cancel` | Cancel an active or queued job |
 | `POST /jobs/:id/play` | Open a completed file with the OS default player |
 | `POST /jobs/:id/open-folder` | Reveal a completed file in the OS file manager |
-| `GET /jobs/:id/thumbnail` | Serve cached FFmpeg JPEG thumbnail for a completed job |
-| `GET /jobs/:id/file` | Serve a completed MP4 |
-| `DELETE /jobs/:id` | Remove terminal metadata; `?deleteFile=1` also deletes the MP4 |
+| `GET /jobs/:id/thumbnail` | Serve cached FFmpeg JPEG thumbnail for a completed video job |
+| `GET /jobs/:id/file` | Serve a completed MP4, M4A, or MP3 file |
+| `DELETE /jobs/:id` | Remove terminal metadata; `?deleteFile=1` also deletes the media file |
 
 ## Local API security
 

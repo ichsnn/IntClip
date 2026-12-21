@@ -201,7 +201,7 @@ function refreshStreams(manual = false) {
         if (ytdlpMissing) {
           const warning = document.createElement("span");
           warning.className = "ytdlp-warning";
-          warning.textContent = "Requires yt-dlp — Open IntClip Desktop → Settings (⚙) → Engine & Tools → Install.";
+          warning.textContent = "Requires yt-dlp. Open IntClip Desktop → Settings → Engine & Tools → Install.";
           row.append(warning);
         }
         list.append(row);
@@ -363,7 +363,7 @@ async function checkEngine() {
   } catch {
     ytdlpAvailable = null;
     $("connection").textContent = "● Offline";
-    $("connection").title = "Engine offline — start IntClip";
+    $("connection").title = "Engine offline. Start IntClip.";
     $("connection").classList.remove("online");
     $("footerStatus").textContent = "Engine unavailable";
   }
@@ -383,7 +383,7 @@ async function checkIp() {
 async function startDownload(item, button) {
   if (launching.has(item.url)) return;
   if (requiresYtdlp(item, qualityCache.get(item.url)) && ytdlpAvailable === false) {
-    $("footerStatus").textContent = "Requires yt-dlp: open IntClip Desktop → Settings (⚙) → Engine & Tools → Install.";
+    $("footerStatus").textContent = "Requires yt-dlp: open IntClip Desktop → Settings → Engine & Tools → Install.";
     return;
   }
   launching.add(item.url); button.disabled = true; button.textContent = "Starting…";
@@ -769,7 +769,7 @@ $("refreshStreams").addEventListener("click", () => {
 
 async function renderExtUpdateInfo(info) {
   extUpdateInfo = info || null;
-  const manifestVersion = chrome.runtime?.getManifest?.().version || "0.1.0";
+  const manifestVersion = chrome.runtime?.getManifest?.().version || "0.2.0";
   $("extUpdateVersion").textContent = `v${info?.currentVersion || manifestVersion}`;
   const pill = $("extUpdateStatus");
   const installBtn = $("installExtUpdate");
@@ -851,7 +851,7 @@ function downloadExtUpdate() {
       filename: "IntClip-extension.zip",
       saveAs: true
     });
-    $("footerStatus").textContent = "Downloading IntClip-extension.zip — extract and Reload";
+    $("footerStatus").textContent = "Downloading IntClip-extension.zip. Extract and click Reload.";
   } else if (extUpdateInfo.releaseUrl) {
     chrome.tabs?.create?.({ url: extUpdateInfo.releaseUrl });
   }

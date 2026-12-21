@@ -69,7 +69,7 @@ function isNewerVersion(latest, current) {
 }
 
 async function checkExtensionUpdate(manual = false) {
-  const currentVersion = chrome.runtime?.getManifest?.().version || "0.1.0";
+  const currentVersion = chrome.runtime?.getManifest?.().version || "0.2.0";
   if (!manual) {
     const saved = await localGet({ [AUTO_UPDATE_KEY]: true });
     if (saved[AUTO_UPDATE_KEY] === false) return null;

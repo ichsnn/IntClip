@@ -83,6 +83,39 @@ function element(tag, text, className) {
   return node;
 }
 
+function createThumbPlaceholder(isAudio, size = 16) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("aria-hidden", "true");
+  if (isAudio) {
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    const stem = document.createElementNS(ns, "path");
+    stem.setAttribute("d", "M9 18V5l12-2v13");
+    const c1 = document.createElementNS(ns, "circle");
+    c1.setAttribute("cx", "6");
+    c1.setAttribute("cy", "18");
+    c1.setAttribute("r", "3");
+    const c2 = document.createElementNS(ns, "circle");
+    c2.setAttribute("cx", "18");
+    c2.setAttribute("cy", "16");
+    c2.setAttribute("r", "3");
+    svg.append(stem, c1, c2);
+  } else {
+    svg.setAttribute("fill", "currentColor");
+    const tri = document.createElementNS(ns, "path");
+    tri.setAttribute("d", "M7 4.5v15l12-7.5z");
+    svg.append(tri);
+  }
+  return svg;
+}
+
 function formatSize(value) {
   if (value == null || !Number.isFinite(Number(value))) return "—";
   let n = Math.max(0, Number(value)), unit = 0;
@@ -401,7 +434,7 @@ function renderSelection() {
   const isAudio = isAudioOnlyJob(job);
   box.classList.toggle("audio-thumb", isAudio);
   if (box.dataset.id !== job.id || box.dataset.audio !== String(isAudio)) {
-    box.replaceChildren(element("span", isAudio ? "♪" : "▶"));
+    box.replaceChildren(createThumbPlaceholder(isAudio, 24));
     box.dataset.id = job.id;
     box.dataset.audio = String(isAudio);
     delete box.dataset.image;
@@ -510,7 +543,7 @@ function renderJobs() {
       const cell = element("button", undefined, "file-cell");
       cell.type = "button";
       const thumb = element("span", undefined, "thumbnail");
-      thumb.append(element("span", "▶"));
+      thumb.append(createThumbPlaceholder(false, 14));
       const meta = element("div", undefined, "file-meta");
       const name = element("span", "", "file-name");
       const sub = element("span", "", "file-sub");
@@ -590,13 +623,13 @@ function renderJobs() {
     rowThumb.classList.toggle("audio-thumb", isAudio);
     if (isAudio) {
       if (rowThumb.dataset.audio !== "true") {
-        rowThumb.replaceChildren(element("span", "♪"));
+        rowThumb.replaceChildren(createThumbPlaceholder(true, 14));
         rowThumb.dataset.audio = "true";
         delete rowThumb.dataset.image;
       }
     } else {
       if (rowThumb.dataset.audio === "true") {
-        rowThumb.replaceChildren(element("span", "▶"));
+        rowThumb.replaceChildren(createThumbPlaceholder(false, 14));
         rowThumb.dataset.audio = "false";
       }
       paintThumbnail(rowThumb, job.id);
@@ -1494,7 +1527,7 @@ function resetAddDialog() {
   byId("add-batch-count").classList.remove("warn");
   byId("add-name").value = "";
   byId("add-quality").replaceChildren();
-  byId("add-thumbnail").replaceChildren(element("span", "▶"));
+  byId("add-thumbnail").replaceChildren(createThumbPlaceholder(false, 18));
   byId("add-host").textContent = "";
   byId("add-quality-summary").textContent = "";
   byId("add-loading").hidden = true;
@@ -1588,7 +1621,7 @@ async function fetchStreamInfo() {
       img.src = thumbData;
       thumbBox.replaceChildren(img);
     } else {
-      thumbBox.replaceChildren(element("span", "▶"));
+      thumbBox.replaceChildren(createThumbPlaceholder(false, 18));
     }
 
     const select = byId("add-quality");
@@ -1893,7 +1926,7 @@ async function checkAppUpdate(silent = false) {
       if (!silent) {
         feedback.classList.remove("error");
         feedback.classList.add("ok");
-        feedback.textContent = `You are running the latest version (v${info.currentVersion || "0.1.0"}).`;
+        feedback.textContent = `You are running the latest version (v${info.currentVersion || "0.2.0"}).`;
         feedback.hidden = false;
       }
     }

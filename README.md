@@ -40,7 +40,7 @@ Get-FileHash IntClip-portable-windows-x64.zip -Algorithm SHA256
 
 ## Desktop app (`intclip-desktop`)
 
-The standalone Tauri desktop app lives under `crates/intclip-desktop/` and uses Microsoft Edge WebView2 on Windows. It supports manual URL entry (HLS `.m3u8` and web URLs via `yt-dlp`), quality inspection, filtering/sorting, bulk actions, real-time SSE updates, a full-page sidebar Settings view, default download folder configuration, an in-app `yt-dlp` installer, and update checks.
+The standalone Tauri desktop app lives under `crates/intclip-desktop/` and uses Microsoft Edge WebView2 on Windows. It supports single and **Batch URLs** entry (HLS `.m3u8` and web URLs via `yt-dlp`), video or audio-only (**M4A** / **MP3**) export, quality inspection, FIFO download queue with per-download speed limiting and 1-click retry, smart filename templates with collision-safe deduplication, filtering/sorting, bulk actions, real-time SSE updates, system tray with opt-in minimize-to-tray and Start with Windows, native Windows toast notifications, a full-page sidebar Settings view, in-app **FFmpeg** and `yt-dlp` installers, and update checks.
 
 Build the engine and desktop app:
 
@@ -65,17 +65,18 @@ All endpoints run on loopback `http://127.0.0.1:8787`:
 
 - `GET /health` — Engine runtime, version, proxy, `yt-dlp`, FFmpeg, storage mode, and API auth mode
 - `GET /events` — Server-Sent Events (SSE) stream pushing live job updates
-- `GET /settings` / `POST /settings` — Read or update the default download folder
+- `GET /settings` / `POST /settings` — Read or update default download folder, `maxConcurrentJobs`, `speedLimitKBps`, and `filenameTemplate`
 - `GET /ip-check?proxy=0|1` — Egress IP check through the selected route
 - `GET /jobs` / `GET /jobs/:id` — Job list and single snapshot
 - `POST /qualities` — Inspect HLS variants or web video formats
 - `POST /thumbnail` — Extract a preview frame from a short HLS segment
-- `POST /download` — Queue a download job
-- `POST /jobs/:id/cancel` — Cancel an active job
+- `POST /download` — Queue a download job (MP4, audio-only M4A, or MP3)
+- `POST /jobs/:id/retry` — Re-queue a failed or cancelled job
+- `POST /jobs/:id/cancel` — Cancel an active or queued job
 - `POST /jobs/:id/play` / `POST /jobs/:id/open-folder` — Play a completed file or reveal it in the file manager
-- `GET /jobs/:id/thumbnail` — Cached FFmpeg JPEG thumbnail for a completed download
-- `GET /jobs/:id/file` — Serve a completed MP4 file
-- `DELETE /jobs/:id` — Remove terminal metadata (`?deleteFile=1` also removes the MP4 file)
+- `GET /jobs/:id/thumbnail` — Cached FFmpeg JPEG thumbnail for a completed video download
+- `GET /jobs/:id/file` — Serve a completed MP4, M4A, or MP3 file
+- `DELETE /jobs/:id` — Remove terminal metadata (`?deleteFile=1` also removes the media file)
 
 Local API security:
 - Wildcard CORS (`*`) is disabled. Only extension origins (`chrome-extension://`, `edge-extension://`, `moz-extension://`) or callers presenting the per-session `X-IntClip-Token` written to `engine-handshake.json` are accepted.
@@ -84,7 +85,7 @@ Local API security:
 ## Requirements
 
 - Rust toolchain (stable, MSVC on Windows)
-- FFmpeg installed and available on `PATH` (or via `FFMPEG_PATH`)
+- FFmpeg (install directly in-app via **Setup Media Tools** / **Settings → Engine & Tools**, or provide on `PATH` / `FFMPEG_PATH`)
 - Chrome / Chromium / Edge (for the optional extension)
 - Optional: `yt-dlp` (can be installed directly from **Settings → Engine & Tools**)
 
