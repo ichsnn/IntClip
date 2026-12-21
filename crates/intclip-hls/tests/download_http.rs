@@ -91,6 +91,7 @@ fn download_request(playlist_url: String, output_dir: std::path::PathBuf) -> Dow
         selected_quality_id: None,
         ffmpeg_path: None,
         speed_limit_kbps: 0,
+        partial_dir: None,
     }
 }
 
@@ -828,6 +829,7 @@ fn remuxes_hls_with_explicit_managed_ffmpeg_path() {
         selected_quality_id: None,
         ffmpeg_path: Some(managed_ffmpeg),
         speed_limit_kbps: 0,
+        partial_dir: None,
     };
     let result = HlsAdapter
         .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1027,6 +1029,7 @@ fn exports_audio_only_m4a_skipping_video_segments() {
         selected_quality_id: Some("audio-m4a".into()),
         ffmpeg_path: None,
         speed_limit_kbps: 0,
+        partial_dir: None,
     };
     let result = HlsAdapter
         .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1065,6 +1068,7 @@ fn exports_audio_only_mp3_via_ffmpeg_transcode() {
         selected_quality_id: Some("audio-mp3".into()),
         ffmpeg_path: None,
         speed_limit_kbps: 0,
+        partial_dir: None,
     };
     let result = HlsAdapter
         .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1074,4 +1078,233 @@ fn exports_audio_only_mp3_via_ffmpeg_transcode() {
     assert_eq!(result.downloaded_bytes, AUDIO_SEGMENT.len() as u64);
     assert_audio_only_output(&result.path, "mp3");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+fn serve_counting_routes(
+    routes: HashMap<String, (&'static str, Vec<u8>)>,
+) -> (
+    String,
+    Arc<Mutex<HashMap<String, usize>>>,
+    Arc<AtomicBool>,
+    JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let hits = Arc::new(Mutex::new(HashMap::new()));
+    let hits_srv = Arc::clone(&hits);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut request = [0u8; 2048];
+            let Ok(length) = stream.read(&mut request) else {
+                continue;
+            };
+            let line = String::from_utf8_lossy(&request[..length]);
+            let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+            *hits_srv.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
+            let (status, content_type, body) = routes
+                .get(&path)
+                .map(|(kind, body)| ("200 OK", *kind, body.as_slice()))
+                .unwrap_or(("404 Not Found", "text/plain", b"not found".as_slice()));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{address}"), hits, stop, server)
+}
+
+#[test]
+fn pause_mid_download_and_resume_skips_completed_segments_and_remuxes_mp4() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let playlist = "#EXTM3U\n#EXTINF:1,\n0.ts\n#EXTINF:1,\n1.ts\n#EXTINF:1,\n2.ts\n#EXTINF:1,\n3.ts\n#EXT-X-ENDLIST\n";
+    let (base_url, hits, stop, server) = serve_counting_routes(HashMap::from([
+        (
+            "/media.m3u8".into(),
+            ("application/vnd.apple.mpegurl", playlist.as_bytes().to_vec()),
+        ),
+        ("/0.ts".into(), ("video/mp2t", VIDEO_SEGMENT.to_vec())),
+        ("/1.ts".into(), ("video/mp2t", VIDEO_SEGMENT.to_vec())),
+        ("/2.ts".into(), ("video/mp2t", VIDEO_SEGMENT.to_vec())),
+        ("/3.ts".into(), ("video/mp2t", VIDEO_SEGMENT.to_vec())),
+    ]));
+
+    let root = output_dir();
+    let out_dir = root.join("downloads");
+    let partial_dir = root.join("data").join(".partial").join("job-pause-1");
+    let playlist_url = format!("{base_url}/media.m3u8");
+    let req = DownloadRequest {
+        playlist_url: playlist_url.clone(),
+        output_dir: out_dir,
+        file_name: "resumed.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: Some(partial_dir.clone()),
+    };
+    let mut ctx = direct_context();
+    ctx.concurrency = 1;
+
+    // First run: pause right after 2 completed segments.
+    let cancelled = AtomicBool::new(false);
+    let paused = Arc::new(AtomicBool::new(false));
+    let paused_trigger = Arc::clone(&paused);
+    let res1 = HlsAdapter.download_to_resumable(
+        &req,
+        &ctx,
+        &cancelled,
+        &paused,
+        &HashMap::new(),
+        Arc::new(move |done, _total, _bytes| {
+            if done >= 2 {
+                paused_trigger.store(true, Ordering::Relaxed);
+            }
+        }),
+    );
+    assert_eq!(res1, Err(intclip_hls::HlsError::Paused));
+
+    let cp_path = partial_dir.join("checkpoint.json");
+    assert!(cp_path.is_file(), "expected checkpoint.json to persist on pause");
+    let cp_raw = std::fs::read_to_string(&cp_path).unwrap();
+    assert!(!cp_raw.contains(&playlist_url), "checkpoint must not store playlist URL");
+    assert!(!cp_raw.contains("127.0.0.1"), "checkpoint must not store host/URL");
+    let cp: serde_json::Value = serde_json::from_str(&cp_raw).unwrap();
+    assert_eq!(cp["totalSegments"], 4);
+    assert_eq!(cp["completedIndices"].as_array().unwrap().len(), 2);
+
+    // Second run: resume from the same partial directory.
+    let seen_initial = Arc::new(Mutex::new(None::<(u64, u64)>));
+    let seen_initial_cb = Arc::clone(&seen_initial);
+    let res2 = HlsAdapter
+        .download_to_resumable(
+            &req,
+            &ctx,
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            &HashMap::new(),
+            Arc::new(move |done, total, _bytes| {
+                let mut slot = seen_initial_cb.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some((done, total));
+                }
+            }),
+        )
+        .unwrap();
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+
+    // Restored progress must start from 2/4 immediately.
+    assert_eq!(*seen_initial.lock().unwrap(), Some((2, 4)));
+
+    // Each segment must have been fetched exactly once across both runs.
+    let h = hits.lock().unwrap();
+    for seg in ["/0.ts", "/1.ts", "/2.ts", "/3.ts"] {
+        assert_eq!(
+            h.get(seg).copied().unwrap_or(0),
+            1,
+            "expected {seg} to be fetched exactly once, hits={:?}",
+            *h
+        );
+    }
+
+    assert_eq!(res2.downloaded_bytes, VIDEO_SEGMENT.len() as u64 * 4);
+    assert_playable_mp4(&res2.path, false);
+    assert!(
+        !partial_dir.exists(),
+        "partial directory should be cleaned up on completion"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn resume_redownloads_truncated_or_missing_segment_file() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let playlist = "#EXTM3U\n#EXTINF:1,\n0.ts\n#EXTINF:1,\n1.ts\n#EXTINF:1,\n2.ts\n#EXTINF:1,\n3.ts\n#EXT-X-ENDLIST\n";
+    let (base_url, hits, stop, server) = serve_counting_routes(HashMap::from([
+        (
+            "/media.m3u8".into(),
+            ("application/vnd.apple.mpegurl", playlist.as_bytes().to_vec()),
+        ),
+        ("/0.ts".into(), ("video/mp2t", VIDEO_SEGMENT.to_vec())),
+        ("/1.ts".into(), ("video/mp2t", VIDEO_SEGMENT.to_vec())),
+        ("/2.ts".into(), ("video/mp2t", VIDEO_SEGMENT.to_vec())),
+        ("/3.ts".into(), ("video/mp2t", VIDEO_SEGMENT.to_vec())),
+    ]));
+
+    let root = output_dir();
+    let out_dir = root.join("downloads");
+    let partial_dir = root.join("data").join(".partial").join("job-corrupt-1");
+    let req = DownloadRequest {
+        playlist_url: format!("{base_url}/media.m3u8"),
+        output_dir: out_dir,
+        file_name: "repaired.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: Some(partial_dir.clone()),
+    };
+    let mut ctx = direct_context();
+    ctx.concurrency = 1;
+
+    let paused = Arc::new(AtomicBool::new(false));
+    let paused_trigger = Arc::clone(&paused);
+    let res1 = HlsAdapter.download_to_resumable(
+        &req,
+        &ctx,
+        &AtomicBool::new(false),
+        &paused,
+        &HashMap::new(),
+        Arc::new(move |done, _total, _bytes| {
+            if done >= 2 {
+                paused_trigger.store(true, Ordering::Relaxed);
+            }
+        }),
+    );
+    assert_eq!(res1, Err(intclip_hls::HlsError::Paused));
+
+    // Truncate segment 0 and remove segment 1 before resuming.
+    std::fs::write(partial_dir.join("video-00000000.segment"), b"trunc").unwrap();
+    std::fs::remove_file(partial_dir.join("video-00000001.segment")).unwrap();
+
+    let res2 = HlsAdapter
+        .download_to_resumable(
+            &req,
+            &ctx,
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            &HashMap::new(),
+            Arc::new(|_, _, _| {}),
+        )
+        .unwrap();
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+
+    let h = hits.lock().unwrap();
+    assert_eq!(h.get("/0.ts").copied().unwrap_or(0), 2, "truncated segment must re-download");
+    assert_eq!(h.get("/1.ts").copied().unwrap_or(0), 2, "missing segment must re-download");
+    assert_eq!(h.get("/2.ts").copied().unwrap_or(0), 1);
+    assert_eq!(h.get("/3.ts").copied().unwrap_or(0), 1);
+
+    assert_playable_mp4(&res2.path, false);
+    assert!(!partial_dir.exists());
+    let _ = std::fs::remove_dir_all(root);
 }

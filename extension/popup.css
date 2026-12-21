@@ -98,8 +98,10 @@ select:focus,.number-input:focus{outline:none;border-color:var(--accent);box-sha
 .job-actions .download-button{padding:5px 12px}
 .cancel-button{color:var(--err);background:rgba(248,113,113,.08);border:1px solid rgba(248,113,113,.35);border-radius:99px;padding:4px 12px;font-size:10px;font-weight:650;transition:background .18s}
 .cancel-button:hover{background:rgba(248,113,113,.18)}
-.retry-button{color:var(--accent);background:rgba(56,189,248,.1);border:1px solid rgba(56,189,248,.32);border-radius:99px;padding:4px 12px;font-size:10px;font-weight:650;transition:background .18s}
-.retry-button:hover{background:rgba(56,189,248,.2)}
+.pause-button{color:#fbbf24;background:rgba(251,191,36,.08);border:1px solid rgba(251,191,36,.35);border-radius:99px;padding:4px 12px;font-size:10px;font-weight:650;transition:background .18s}
+.pause-button:hover{background:rgba(251,191,36,.18)}
+.resume-button,.retry-button{color:var(--accent);background:rgba(56,189,248,.1);border:1px solid rgba(56,189,248,.32);border-radius:99px;padding:4px 12px;font-size:10px;font-weight:650;transition:background .18s}
+.resume-button:hover,.retry-button:hover{background:rgba(56,189,248,.2)}
 .remove-button,.folder-button{color:var(--text-dim);background:var(--panel-2);border:1px solid var(--line);border-radius:99px;padding:4px 11px;font-size:10px;font-weight:600;transition:color .18s,background .18s,border-color .18s}
 .folder-button{display:inline-flex;align-items:center;gap:5px;padding:5px 12px}
 .remove-button:hover,.folder-button:hover{color:var(--text);background:var(--panel-3);border-color:var(--line-hi)}
@@ -108,6 +110,7 @@ select:focus,.number-input:focus{outline:none;border-color:var(--accent);box-sha
 .job-card{padding:9px 11px;overflow:hidden}
 .job-card::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--grad);opacity:.9}
 .job-card[data-status="queued"]::before{background:#a78bfa}
+.job-card[data-status="paused"]::before{background:#fbbf24}
 .job-card:has(.job-error)::before{background:var(--err)}
 .job-card:has(.history-date)::before{background:var(--ok)}
 .job-top,.job-stats{display:flex;justify-content:space-between;gap:10px;align-items:center}
@@ -116,6 +119,7 @@ select:focus,.number-input:focus{outline:none;border-color:var(--accent);box-sha
 .job-top .video-title{flex:1}
 .job-phase{font-size:9.5px;font-weight:700;letter-spacing:.04em;text-transform:capitalize;color:var(--accent);background:rgba(56,189,248,.1);border:1px solid rgba(56,189,248,.28);padding:2px 8px;border-radius:99px;white-space:nowrap}
 .job-phase[data-status="queued"]{color:#a78bfa;background:rgba(167,139,250,.12);border-color:rgba(167,139,250,.32)}
+.job-phase[data-status="paused"]{color:#fbbf24;background:rgba(251,191,36,.12);border-color:rgba(251,191,36,.32)}
 .job-stats{font-size:10px;color:var(--text-dim)}
 .job-top+.job-stats{margin-top:6px}
 .job-error{font-size:10px;color:var(--err);margin:7px 0 0;overflow-wrap:anywhere}
@@ -134,7 +138,9 @@ select:focus,.number-input:focus{outline:none;border-color:var(--accent);box-sha
 .bar{height:6px;background:var(--panel-3);border-radius:99px;overflow:hidden;margin:8px 0 6px}
 .bar-fill{height:100%;border-radius:99px;background:var(--grad);transition:width .25s ease;position:relative;overflow:hidden}
 .bar-fill::after{content:"";position:absolute;top:0;bottom:0;left:-24px;right:-24px;background:repeating-linear-gradient(-45deg,rgba(255,255,255,.2) 0 8px,transparent 8px 16px);animation:stripes .7s linear infinite}
-.job-card[data-status="queued"] .bar-fill::after{animation:none;background:none}
+.job-card[data-status="queued"] .bar-fill::after,
+.job-card[data-status="paused"] .bar-fill::after{animation:none;background:none}
+.job-card[data-status="paused"] .bar-fill{background:#fbbf24}
 @keyframes stripes{to{transform:translateX(22.63px)}}
 
 /* ============ view headers (history / settings) ============ */

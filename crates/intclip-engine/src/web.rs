@@ -42,6 +42,13 @@ pub struct WebDownloadOutput {
     pub quality_label: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebDownloadError {
+    Cancelled,
+    Paused,
+    Failed(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolSource {
     Env,
@@ -291,6 +298,19 @@ fn ytdlp_output_target(out_path: &Path, output_format: OutputFormat) -> PathBuf 
     }
 }
 
+fn ytdlp_relative_output_target(out_path: &Path, output_format: OutputFormat) -> Option<(PathBuf, std::ffi::OsString)> {
+    let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty())?.to_path_buf();
+    let target = if output_format.is_audio_only() {
+        let stem = out_path.file_stem()?;
+        let mut s = stem.to_os_string();
+        s.push(".%(ext)s");
+        s
+    } else {
+        out_path.file_name()?.to_os_string()
+    };
+    Some((parent, target))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_ytdlp_download_args(
     url: &str,
@@ -302,20 +322,25 @@ fn build_ytdlp_download_args(
     speed_limit_kbps: u64,
     use_proxy: bool,
     proxy_url: Option<&str>,
+    partial_dir: Option<&Path>,
 ) -> Result<Vec<std::ffi::OsString>, String> {
     let fragments = concurrency.clamp(1, 16).to_string();
     let mut args: Vec<std::ffi::OsString> = [
         "--newline",
         "--progress",
         "--no-playlist",
-        "--no-part",
-        "--no-mtime",
-        "--no-warnings",
-        "--no-color",
     ]
     .into_iter()
     .map(std::ffi::OsString::from)
     .collect();
+    if partial_dir.is_some() {
+        args.push("--continue".into());
+    } else {
+        args.push("--no-part".into());
+    }
+    args.push("--no-mtime".into());
+    args.push("--no-warnings".into());
+    args.push("--no-color".into());
     match output_format {
         OutputFormat::Mp4 => {
             args.push("--merge-output-format".into());
@@ -358,8 +383,30 @@ fn build_ytdlp_download_args(
     }
     args.push("-f".into());
     args.push(selector.into());
-    args.push("-o".into());
-    args.push(ytdlp_output_target(out_path, output_format).as_os_str().to_owned());
+    if let Some(pdir) = partial_dir {
+        if let Some((home_dir, rel_target)) = ytdlp_relative_output_target(out_path, output_format) {
+            let mut home_arg = std::ffi::OsString::from("home:");
+            home_arg.push(home_dir.as_os_str());
+            let mut temp_arg = std::ffi::OsString::from("temp:");
+            temp_arg.push(pdir.as_os_str());
+            args.push("-P".into());
+            args.push(home_arg);
+            args.push("-P".into());
+            args.push(temp_arg);
+            args.push("-o".into());
+            args.push(rel_target);
+        } else {
+            let mut temp_arg = std::ffi::OsString::from("temp:");
+            temp_arg.push(pdir.as_os_str());
+            args.push("-P".into());
+            args.push(temp_arg);
+            args.push("-o".into());
+            args.push(ytdlp_output_target(out_path, output_format).as_os_str().to_owned());
+        }
+    } else {
+        args.push("-o".into());
+        args.push(ytdlp_output_target(out_path, output_format).as_os_str().to_owned());
+    }
     args.push("--".into());
     args.push(url.into());
     Ok(args)
@@ -374,12 +421,29 @@ pub fn download_ytdlp(
     speed_limit_kbps: u64,
     use_proxy: bool,
     proxy_url: Option<&str>,
+    partial_dir: Option<&Path>,
     cancel: &Arc<AtomicBool>,
+    pause: &Arc<AtomicBool>,
     on_progress: impl Fn(WebProgress) + Send + Sync + 'static,
-) -> Result<WebDownloadOutput, String> {
+) -> Result<WebDownloadOutput, WebDownloadError> {
     let bin = find_ytdlp().ok_or_else(|| {
-        "yt-dlp is not installed. Install it (e.g. winget install yt-dlp.yt-dlp) to download from YouTube and other websites.".to_owned()
+        WebDownloadError::Failed(
+            "yt-dlp is not installed. Install it (e.g. winget install yt-dlp.yt-dlp) to download from YouTube and other websites.".to_owned(),
+        )
     })?;
+    if let Some(pdir) = partial_dir {
+        std::fs::create_dir_all(pdir)
+            .map_err(|e| WebDownloadError::Failed(format!("Could not create partial download folder: {e}")))?;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        if let Some(pdir) = partial_dir {
+            let _ = std::fs::remove_dir_all(pdir);
+        }
+        return Err(WebDownloadError::Cancelled);
+    }
+    if pause.load(Ordering::Relaxed) {
+        return Err(WebDownloadError::Paused);
+    }
     let selector = format_selector_for(quality_id);
     let label = quality_label_for(quality_id);
     let output_format = OutputFormat::from_quality_id(quality_id);
@@ -394,7 +458,9 @@ pub fn download_ytdlp(
         speed_limit_kbps,
         use_proxy,
         proxy_url,
-    )?;
+        partial_dir,
+    )
+    .map_err(WebDownloadError::Failed)?;
 
     let mut cmd = Command::new(&bin);
     cmd.args(&args);
@@ -405,7 +471,7 @@ pub fn download_ytdlp(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Could not start yt-dlp: {e}"))?;
+        .map_err(|e| WebDownloadError::Failed(format!("Could not start yt-dlp: {e}")))?;
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -450,7 +516,22 @@ pub fn download_ytdlp(
                 let _ = h.join();
             }
             let _ = std::fs::remove_file(out_path);
-            return Err("Download cancelled.".to_owned());
+            if let Some(pdir) = partial_dir {
+                let _ = std::fs::remove_dir_all(pdir);
+            }
+            return Err(WebDownloadError::Cancelled);
+        }
+        if pause.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            // Keep partial_dir and .part files intact for cross-restart resume.
+            return Err(WebDownloadError::Paused);
         }
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -458,7 +539,7 @@ pub fn download_ytdlp(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("Failed waiting for yt-dlp: {e}"));
+                return Err(WebDownloadError::Failed(format!("Failed waiting for yt-dlp: {e}")));
             }
         }
     };
@@ -470,14 +551,28 @@ pub fn download_ytdlp(
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
 
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(out_path);
+        if let Some(pdir) = partial_dir {
+            let _ = std::fs::remove_dir_all(pdir);
+        }
+        return Err(WebDownloadError::Cancelled);
+    }
+    if pause.load(Ordering::Relaxed) {
+        return Err(WebDownloadError::Paused);
+    }
+
     if !status.success() {
         let _ = std::fs::remove_file(out_path);
-        return Err(clean_ytdlp_error(&stderr_text));
+        return Err(WebDownloadError::Failed(clean_ytdlp_error(&stderr_text)));
     }
 
     let size_bytes = std::fs::metadata(out_path)
         .map(|m| m.len())
-        .map_err(|_| "yt-dlp finished, but output file was not found.".to_owned())?;
+        .map_err(|_| WebDownloadError::Failed("yt-dlp finished, but output file was not found.".to_owned()))?;
+    if let Some(pdir) = partial_dir {
+        let _ = std::fs::remove_dir_all(pdir);
+    }
     let downloaded_bytes = (*last_bytes.lock().unwrap()).max(size_bytes);
 
     Ok(WebDownloadOutput {
@@ -1026,6 +1121,7 @@ mod tests {
             0,
             false,
             None,
+            None,
         )
         .unwrap();
         let pos = args_with
@@ -1043,6 +1139,7 @@ mod tests {
             None,
             0,
             false,
+            None,
             None,
         )
         .unwrap();
@@ -1063,6 +1160,7 @@ mod tests {
             1024,
             false,
             None,
+            None,
         )
         .unwrap();
         let pos = limited
@@ -1081,6 +1179,7 @@ mod tests {
             0,
             false,
             None,
+            None,
         )
         .unwrap();
         assert!(!unlimited.iter().any(|a| a == "--limit-rate"));
@@ -1098,6 +1197,7 @@ mod tests {
             None,
             0,
             false,
+            None,
             None,
         )
         .unwrap();
@@ -1119,6 +1219,7 @@ mod tests {
             0,
             false,
             None,
+            None,
         )
         .unwrap();
         assert!(mp3.iter().any(|a| a == "-x"));
@@ -1126,5 +1227,53 @@ mod tests {
         assert_eq!(mp3[fmt_pos + 1], "mp3");
         let o_pos = mp3.iter().position(|a| a == "-o").unwrap();
         assert_eq!(mp3[o_pos + 1], r"C:\Downloads\song.%(ext)s");
+    }
+
+    #[test]
+    fn ytdlp_download_args_use_partial_temp_dir_and_continue_when_enabled() {
+        let out = PathBuf::from(r"C:\Downloads\video.mp4");
+        let partial = PathBuf::from(r"C:\Data\.partial\job-1");
+        let args = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            None,
+            0,
+            false,
+            None,
+            Some(&partial),
+        )
+        .unwrap();
+        assert!(args.iter().any(|a| a == "--continue"));
+        assert!(!args.iter().any(|a| a == "--no-part"));
+        let p_values: Vec<_> = args
+            .windows(2)
+            .filter(|w| w[0] == "-P")
+            .map(|w| w[1].to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(p_values, vec![r"home:C:\Downloads", r"temp:C:\Data\.partial\job-1"]);
+        let o_pos = args.iter().position(|a| a == "-o").unwrap();
+        assert_eq!(args[o_pos + 1], "video.mp4");
+
+        let audio_out = PathBuf::from(r"C:\Downloads\track.m4a");
+        let audio_args = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &audio_out,
+            "bestaudio[ext=m4a]/bestaudio/best",
+            OutputFormat::M4a,
+            4,
+            None,
+            0,
+            false,
+            None,
+            Some(&partial),
+        )
+        .unwrap();
+        assert!(audio_args.iter().any(|a| a == "--continue"));
+        assert!(!audio_args.iter().any(|a| a == "--no-part"));
+        let o_pos = audio_args.iter().position(|a| a == "-o").unwrap();
+        assert_eq!(audio_args[o_pos + 1], "track.%(ext)s");
     }
 }

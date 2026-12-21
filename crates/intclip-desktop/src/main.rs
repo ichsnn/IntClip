@@ -252,28 +252,39 @@ fn desktop_prefs_json(prefs: &DesktopPrefs, start_with_windows: bool) -> Value {
 }
 
 fn is_active_status_str(status: &str) -> bool {
-    !matches!(status, "completed" | "error" | "cancelled")
+    !matches!(status, "completed" | "error" | "cancelled" | "paused")
 }
 
 fn format_tray_status(jobs: &[Value]) -> (String, String) {
     let mut downloading = 0usize;
     let mut queued = 0usize;
+    let mut paused = 0usize;
     for job in jobs {
         let status = job["status"].as_str().unwrap_or("");
         if status == "queued" {
             queued += 1;
+        } else if status == "paused" {
+            paused += 1;
         } else if is_active_status_str(status) {
             downloading += 1;
         }
     }
-    match (downloading, queued) {
-        (0, 0) => ("No active downloads".into(), "IntClip".into()),
-        (d, 0) => (format!("{d} downloading"), format!("IntClip — {d} downloading")),
-        (0, q) => (format!("{q} queued"), format!("IntClip — {q} queued")),
-        (d, q) => (
-            format!("{d} downloading · {q} queued"),
-            format!("IntClip — {d} downloading · {q} queued"),
-        ),
+    let mut parts = Vec::new();
+    if downloading > 0 {
+        parts.push(format!("{downloading} downloading"));
+    }
+    if queued > 0 {
+        parts.push(format!("{queued} queued"));
+    }
+    if paused > 0 {
+        parts.push(format!("{paused} paused"));
+    }
+    if parts.is_empty() {
+        ("No active downloads".into(), "IntClip".into())
+    } else {
+        let summary = parts.join(" · ");
+        let tooltip = format!("IntClip — {summary}");
+        (summary, tooltip)
     }
 }
 
@@ -1149,12 +1160,14 @@ fn valid_id(id: &str) -> bool {
 fn allowed_route(method: &str, path: &str) -> bool {
     match (method, path) {
         ("GET", "/jobs" | "/health" | "/settings" | "/ip-check?proxy=0" | "/ip-check?proxy=1")
-        | ("POST", "/qualities" | "/thumbnail" | "/download" | "/settings") => true,
+        | ("POST", "/qualities" | "/thumbnail" | "/download" | "/settings" | "/partial-cache/clear") => true,
         ("POST", path) => path
             .strip_prefix("/jobs/")
             .and_then(|rest| {
                 rest.strip_suffix("/cancel")
                     .or_else(|| rest.strip_suffix("/retry"))
+                    .or_else(|| rest.strip_suffix("/pause"))
+                    .or_else(|| rest.strip_suffix("/resume"))
             })
             .is_some_and(valid_id),
         _ => false,
@@ -1164,7 +1177,7 @@ fn allowed_route(method: &str, path: &str) -> bool {
 fn is_active(job: &Value) -> bool {
     !matches!(
         job["status"].as_str(),
-        Some("completed" | "error" | "cancelled")
+        Some("completed" | "error" | "cancelled" | "paused")
     )
 }
 
@@ -2500,6 +2513,18 @@ mod tests {
                 "IntClip — 1 downloading · 1 queued".into()
             )
         );
+        let jobs_paused = vec![json!({ "status": "paused" }), json!({ "status": "paused" })];
+        assert_eq!(
+            format_tray_status(&jobs_paused),
+            ("2 paused".into(), "IntClip — 2 paused".into())
+        );
+        assert!(!is_active(&json!({ "status": "paused" })));
+        assert!(!should_notify_transition(
+            Some("downloading_segments"),
+            "paused",
+            false,
+            true
+        ));
     }
 
     #[test]
@@ -2639,12 +2664,17 @@ mod tests {
     }
 
     #[test]
-    fn allowed_route_permits_retry_and_cancel_with_valid_ids() {
+    fn allowed_route_permits_retry_cancel_pause_resume_and_cache_clear() {
         assert!(allowed_route("POST", "/jobs/12345-abc/cancel"));
         assert!(allowed_route("POST", "/jobs/12345-abc/retry"));
+        assert!(allowed_route("POST", "/jobs/12345-abc/pause"));
+        assert!(allowed_route("POST", "/jobs/12345-abc/resume"));
+        assert!(allowed_route("POST", "/partial-cache/clear"));
         assert!(!allowed_route("POST", "/jobs/../evil/retry"));
-        assert!(!allowed_route("POST", "/jobs/bad!id/retry"));
+        assert!(!allowed_route("POST", "/jobs/../evil/pause"));
+        assert!(!allowed_route("POST", "/jobs/bad!id/resume"));
         assert!(!allowed_route("GET", "/jobs/12345-abc/retry"));
+        assert!(!allowed_route("GET", "/jobs/12345-abc/pause"));
         assert!(allowed_route("GET", "/settings"));
         assert!(allowed_route("POST", "/settings"));
     }

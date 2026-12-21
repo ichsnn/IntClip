@@ -222,6 +222,7 @@ pub enum JobStatus {
     DownloadingSegments,
     Merging,
     Remuxing,
+    Paused,
     Completed,
     Error,
     Cancelled,
@@ -232,6 +233,17 @@ impl JobStatus {
         matches!(self, Self::Completed | Self::Error | Self::Cancelled)
     }
 
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Queued
+                | Self::DownloadingPlaylist
+                | Self::DownloadingSegments
+                | Self::Merging
+                | Self::Remuxing
+        )
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
@@ -239,6 +251,7 @@ impl JobStatus {
             Self::DownloadingSegments => "downloading_segments",
             Self::Merging => "merging",
             Self::Remuxing => "remuxing",
+            Self::Paused => "paused",
             Self::Completed => "completed",
             Self::Error => "error",
             Self::Cancelled => "cancelled",
@@ -488,28 +501,47 @@ impl Job {
     }
 
     pub fn transition(&mut self, next: JobStatus) -> Result<(), CoreError> {
+        let prev = self.status;
         let allowed = matches!(
-            (self.status, next),
+            (prev, next),
             (
                 JobStatus::Queued,
-                JobStatus::DownloadingPlaylist | JobStatus::Cancelled | JobStatus::Error
+                JobStatus::DownloadingPlaylist
+                    | JobStatus::Paused
+                    | JobStatus::Cancelled
+                    | JobStatus::Error
             ) | (
                 JobStatus::DownloadingPlaylist,
-                JobStatus::DownloadingSegments | JobStatus::Cancelled | JobStatus::Error
+                JobStatus::DownloadingSegments
+                    | JobStatus::Paused
+                    | JobStatus::Cancelled
+                    | JobStatus::Error
             ) | (
                 JobStatus::DownloadingSegments,
-                JobStatus::Merging | JobStatus::Cancelled | JobStatus::Error
+                JobStatus::Merging
+                    | JobStatus::Paused
+                    | JobStatus::Cancelled
+                    | JobStatus::Error
             ) | (
                 JobStatus::Merging,
-                JobStatus::Remuxing | JobStatus::Cancelled | JobStatus::Error
+                JobStatus::Remuxing
+                    | JobStatus::Paused
+                    | JobStatus::Cancelled
+                    | JobStatus::Error
             ) | (
                 JobStatus::Remuxing,
-                JobStatus::Completed | JobStatus::Cancelled | JobStatus::Error
+                JobStatus::Completed
+                    | JobStatus::Paused
+                    | JobStatus::Cancelled
+                    | JobStatus::Error
+            ) | (
+                JobStatus::Paused,
+                JobStatus::Queued | JobStatus::Cancelled | JobStatus::Error
             )
         );
         if !allowed {
             return Err(CoreError::InvalidTransition {
-                from: self.status,
+                from: prev,
                 to: next,
             });
         }
@@ -517,8 +549,14 @@ impl Job {
         self.phase = next.as_str().to_owned();
         let now = now_ms();
         self.updated_at_ms = now;
-        if self.started_at_ms.is_none() && next != JobStatus::Cancelled {
+        if self.started_at_ms.is_none()
+            && !matches!(next, JobStatus::Cancelled | JobStatus::Paused | JobStatus::Queued)
+        {
             self.started_at_ms = Some(now);
+        }
+        if next == JobStatus::Paused || (prev == JobStatus::Paused && next == JobStatus::Queued) {
+            self.speed_bytes_per_sec = None;
+            self.error = None;
         }
         if next.is_terminal() {
             self.finished_at_ms = Some(now);
@@ -834,5 +872,131 @@ mod tests {
         assert_eq!(OutputFormat::from_file_name("Clip.M4A"), OutputFormat::M4a);
         assert_eq!(OutputFormat::from_file_name("Song.mp3"), OutputFormat::Mp3);
         assert_eq!(OutputFormat::from_file_name("Movie.mp4"), OutputFormat::Mp4);
+    }
+
+    #[test]
+    fn job_pause_and_resume_transitions_preserve_progress() {
+        let mut q = Job::new("j-queued", "hls", "clip.mp4");
+        assert!(q.status.is_active());
+        assert!(!q.status.is_terminal());
+        q.transition(JobStatus::Paused).unwrap();
+        assert_eq!(q.status, JobStatus::Paused);
+        assert_eq!(q.phase, "paused");
+        assert!(!q.status.is_active());
+        assert!(!q.status.is_terminal());
+        assert!(q.started_at_ms.is_none());
+        assert!(q.finished_at_ms.is_none());
+
+        let mut pl = Job::new("j-pl", "hls", "clip.mp4");
+        pl.transition(JobStatus::DownloadingPlaylist).unwrap();
+        pl.transition(JobStatus::Paused).unwrap();
+        assert_eq!(pl.status, JobStatus::Paused);
+        assert!(pl.finished_at_ms.is_none());
+
+        let mut seg = Job::new("j-seg", "hls", "clip.mp4");
+        seg.transition(JobStatus::DownloadingPlaylist).unwrap();
+        seg.transition(JobStatus::DownloadingSegments).unwrap();
+        seg.progress = 50;
+        seg.downloaded_bytes = 2048;
+        seg.completed_segments = Some(2);
+        seg.total_segments = Some(4);
+        seg.speed_bytes_per_sec = Some(1024);
+        seg.error = Some("transient".into());
+        seg.transition(JobStatus::Paused).unwrap();
+        assert_eq!(seg.status, JobStatus::Paused);
+        assert_eq!(seg.progress, 50);
+        assert_eq!(seg.downloaded_bytes, 2048);
+        assert_eq!(seg.completed_segments, Some(2));
+        assert_eq!(seg.total_segments, Some(4));
+        assert!(seg.speed_bytes_per_sec.is_none());
+        assert!(seg.error.is_none());
+        assert!(seg.finished_at_ms.is_none());
+
+        // Resume back to queued preserves progress and clears speed/error.
+        seg.speed_bytes_per_sec = Some(512);
+        seg.error = Some("stale".into());
+        seg.transition(JobStatus::Queued).unwrap();
+        assert_eq!(seg.status, JobStatus::Queued);
+        assert_eq!(seg.progress, 50);
+        assert_eq!(seg.downloaded_bytes, 2048);
+        assert_eq!(seg.completed_segments, Some(2));
+        assert_eq!(seg.total_segments, Some(4));
+        assert!(seg.speed_bytes_per_sec.is_none());
+        assert!(seg.error.is_none());
+
+        // Paused -> Cancelled is valid and terminal.
+        let mut cancel_paused = Job::new("j-cp", "hls", "clip.mp4");
+        cancel_paused.transition(JobStatus::Paused).unwrap();
+        cancel_paused.transition(JobStatus::Cancelled).unwrap();
+        assert_eq!(cancel_paused.status, JobStatus::Cancelled);
+        assert!(cancel_paused.finished_at_ms.is_some());
+
+        // Reject invalid pause/resume transitions.
+        let mut done = Job::new("j-done", "hls", "clip.mp4");
+        done.transition(JobStatus::DownloadingPlaylist).unwrap();
+        done.transition(JobStatus::DownloadingSegments).unwrap();
+        done.transition(JobStatus::Merging).unwrap();
+        done.transition(JobStatus::Remuxing).unwrap();
+        done.transition(JobStatus::Completed).unwrap();
+        assert!(matches!(
+            done.transition(JobStatus::Paused),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+
+        let mut err = Job::new("j-err", "hls", "clip.mp4");
+        err.transition(JobStatus::Error).unwrap();
+        assert!(matches!(
+            err.transition(JobStatus::Paused),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+
+        assert!(matches!(
+            cancel_paused.transition(JobStatus::Paused),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+
+        let mut paused = Job::new("j-p", "hls", "clip.mp4");
+        paused.transition(JobStatus::Paused).unwrap();
+        assert!(matches!(
+            paused.transition(JobStatus::Completed),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+        assert!(matches!(
+            paused.transition(JobStatus::DownloadingSegments),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+    }
+
+    #[test]
+    fn fifo_queue_releases_slot_on_pause_and_requeues_on_resume() {
+        let mut q = FifoQueue::new(1);
+        q.enqueue("j1", 1);
+        q.enqueue("j2", 2);
+        q.enqueue("j3", 3);
+
+        assert_eq!(q.next_dispatchable(), Some(("j1".into(), 1)));
+        assert_eq!(q.next_dispatchable(), None);
+
+        // Pausing active j1 releases its slot so j2 dispatches next.
+        assert_eq!(q.finish(1), Some("j1".into()));
+        assert_eq!(q.next_dispatchable(), Some(("j2".into(), 2)));
+
+        // Pausing queued j3 removes it without blocking others.
+        assert_eq!(q.cancel_queued("j3"), vec![3]);
+        assert_eq!(q.queued_count(), 0);
+
+        // Re-enqueue j1 on resume; cannot overlap j2 while max_concurrent == 1.
+        q.enqueue("j1", 4);
+        assert_eq!(q.next_dispatchable(), None);
+
+        // Prevent overlapping runs for the same job ID even when capacity > 1.
+        q.set_max_concurrent(2);
+        q.enqueue("j2", 5);
+        assert_eq!(q.next_dispatchable(), Some(("j1".into(), 4)));
+        assert_eq!(q.next_dispatchable(), None);
+
+        // Once j2's earlier run finishes, its newer run may dispatch.
+        assert_eq!(q.finish(2), Some("j2".into()));
+        assert_eq!(q.next_dispatchable(), Some(("j2".into(), 5)));
     }
 }

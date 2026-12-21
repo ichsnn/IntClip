@@ -35,6 +35,8 @@ let downloadDir = "";
 let maxConcurrentJobs = 2;
 let speedLimitKBps = 0;
 let filenameTemplate = "{title}";
+let partialCacheBytes = 0;
+let partialCacheCount = 0;
 let addMode = "single";
 let desktopPrefs = {
   minimizeToTray: false,
@@ -62,7 +64,10 @@ const message = text => {
   node.title = value;
 };
 
-const active = job => !["completed", "error", "cancelled"].includes(job.status);
+const active = job => !["completed", "error", "cancelled", "paused"].includes(job.status);
+const isPaused = job => job.status === "paused";
+const canPause = job => active(job) && job.canPause !== false;
+const canResume = job => isPaused(job) && job.canResume !== false;
 const canRetry = job => ["error", "cancelled"].includes(job.status) && job.canRetry !== false;
 const isAudioOnlyJob = job => /\.(m4a|mp3)$/i.test(job?.fileName || "") || ["m4a", "mp3"].includes(job?.outputFormat);
 
@@ -70,6 +75,26 @@ async function retryJob(id) {
   if (!id) return;
   try {
     await call("POST", `/jobs/${id}/retry`, {});
+    await refreshJobs();
+  } catch (error) {
+    message(error);
+  }
+}
+
+async function pauseJob(id) {
+  if (!id) return;
+  try {
+    await call("POST", `/jobs/${id}/pause`, {});
+    await refreshJobs();
+  } catch (error) {
+    message(error);
+  }
+}
+
+async function resumeJob(id) {
+  if (!id) return;
+  try {
+    await call("POST", `/jobs/${id}/resume`, {});
     await refreshJobs();
   } catch (error) {
     message(error);
@@ -137,6 +162,7 @@ function formatStatus(status) {
 
 function jobCategory(job) {
   if (job.status === "completed") return job.fileAvailable ? "completed" : "missing";
+  if (job.status === "paused") return "paused";
   if (job.status === "error") return "failed";
   if (active(job)) return "uncompleted";
   return "other";
@@ -152,11 +178,12 @@ function jobSize(job) {
   return value != null && Number.isFinite(num) ? num : null;
 }
 
-const statusRank = { uncompleted: 0, completed: 1, missing: 2, failed: 3, other: 4 };
+const statusRank = { uncompleted: 0, paused: 1, completed: 2, missing: 3, failed: 4, other: 5 };
 const statusOptionLabels = [
   ["all", "All statuses"],
   ["completed", "Completed"],
   ["uncompleted", "Uncompleted"],
+  ["paused", "Paused"],
   ["failed", "Failed"],
   ["missing", "Missing"],
   ["other", "Other"]
@@ -207,7 +234,7 @@ function compareJobs(a, b, mode) {
 }
 
 function updateFilterCounts() {
-  const counts = { all: jobs.length, completed: 0, uncompleted: 0, failed: 0, missing: 0, other: 0 };
+  const counts = { all: jobs.length, completed: 0, uncompleted: 0, paused: 0, failed: 0, missing: 0, other: 0 };
   for (const job of jobs) counts[jobCategory(job)]++;
   const select = byId("status-filter");
   for (const [value, label] of statusOptionLabels) {
@@ -224,7 +251,15 @@ function pluralFiles(count) {
 
 function buildRowSubtitle(job) {
   if (job.status === "queued") {
-    return { text: "Waiting in queue…", isError: false };
+    const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 0)));
+    return { text: pct > 0 ? `Waiting in queue · ${pct}% saved` : "Waiting in queue…", isError: false };
+  }
+  if (job.status === "paused") {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 0)));
+    const parts = [`Paused · ${pct}%`];
+    if (job.totalSegments > 0) parts.push(`${job.completedSegments || 0}/${job.totalSegments} segs`);
+    else if (job.downloadedBytes > 0) parts.push(formatSize(job.downloadedBytes));
+    return { text: parts.join(" · "), isError: false };
   }
   if (active(job)) {
     const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 0)));
@@ -302,6 +337,8 @@ function selectJob(id) {
 
 const iconPaths = {
   play: "M8 5l12 7-12 7z",
+  resume: "M8 5l12 7-12 7z",
+  pause: "M7 5h4v14H7zM13 5h4v14h-4z",
   retry: "M21 12a9 9 0 1 1-2.64-6.36L21 8M21 3v5h-5",
   folder: "M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
   delete: "M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"
@@ -320,7 +357,7 @@ function rowAction(kind, label, handler) {
   svg.setAttribute("aria-hidden", "true");
   const path = document.createElementNS(ns, "path");
   path.setAttribute("d", iconPaths[kind]);
-  path.setAttribute("fill", kind === "play" ? "currentColor" : "none");
+  path.setAttribute("fill", (kind === "play" || kind === "resume" || kind === "pause") ? "currentColor" : "none");
   path.setAttribute("stroke", "currentColor");
   path.setAttribute("stroke-width", "1.75");
   path.setAttribute("stroke-linecap", "round");
@@ -402,16 +439,27 @@ function syncSelectionUI() {
     .map(id => jobs.find(item => item.id === id))
     .filter(Boolean);
   const activeCount = selectedJobs.filter(active).length;
+  const pausableCount = selectedJobs.filter(canPause).length;
+  const resumableCount = selectedJobs.filter(canResume).length;
+  const cancellableCount = selectedJobs.filter(job => active(job) || isPaused(job)).length;
   const retryableCount = selectedJobs.filter(canRetry).length;
   const deletableCount = selectedJobs.length - activeCount;
+
+  const resumeBtn = byId("bulk-resume");
+  resumeBtn.hidden = resumableCount === 0;
+  resumeBtn.textContent = resumableCount === 1 ? "Resume (1)" : `Resume (${resumableCount})`;
+
+  const pauseBtn = byId("bulk-pause");
+  pauseBtn.hidden = pausableCount === 0;
+  pauseBtn.textContent = pausableCount === 1 ? "Pause (1)" : `Pause (${pausableCount})`;
 
   const retryBtn = byId("bulk-retry");
   retryBtn.hidden = retryableCount === 0;
   retryBtn.textContent = retryableCount === 1 ? "Retry (1)" : `Retry (${retryableCount})`;
 
   const cancelBtn = byId("bulk-cancel");
-  cancelBtn.hidden = activeCount === 0;
-  cancelBtn.textContent = activeCount === 1 ? "Cancel (1)" : `Cancel (${activeCount})`;
+  cancelBtn.hidden = cancellableCount === 0;
+  cancelBtn.textContent = cancellableCount === 1 ? "Cancel (1)" : `Cancel (${cancellableCount})`;
 
   const deleteBtn = byId("bulk-delete");
   deleteBtn.hidden = deletableCount === 0;
@@ -447,6 +495,7 @@ function renderSelection() {
   byId("detail-name").textContent = job.fileName || "Download";
   const viewStatus = displayStatus(job);
   const isActive = active(job);
+  const paused = isPaused(job);
   const isQueued = job.status === "queued";
   const status = byId("detail-status");
   status.textContent = formatStatus(viewStatus);
@@ -460,7 +509,7 @@ function renderSelection() {
   byId("detail-progress-value").textContent = `${Math.round(pct)}%`;
   byId("detail-progress-label").textContent = viewStatus === "missing"
     ? "File missing"
-    : isQueued ? "Queued" : job.status === "completed" ? "Completed" : "Progress";
+    : paused ? "Paused" : isQueued ? "Queued" : job.status === "completed" ? "Completed" : "Progress";
 
   const date = job.createdAt ? new Date(job.createdAt).toLocaleString() : "—";
   const fields = [
@@ -483,11 +532,15 @@ function renderSelection() {
   byId("detail-error").textContent = job.error || "";
 
   const retryable = canRetry(job);
+  const pausable = canPause(job);
+  const resumable = canResume(job);
+  byId("detail-resume").hidden = !resumable;
+  byId("detail-pause").hidden = !pausable;
   byId("detail-retry").hidden = !retryable;
   byId("detail-play").hidden = !job.fileAvailable;
   byId("show-folder").hidden = !job.fileAvailable;
   byId("detail-delete").hidden = isActive;
-  byId("cancel-job").hidden = !isActive;
+  byId("cancel-job").hidden = !(isActive || paused);
 }
 
 function renderJobs() {
@@ -563,6 +616,8 @@ function renderJobs() {
 
       const actions = element("div", undefined, "row-actions");
       actions.append(
+        rowAction("pause", "Pause download", () => pauseJob(job.id)),
+        rowAction("resume", "Resume download", () => resumeJob(job.id)),
         rowAction("retry", "Retry download", () => retryJob(job.id)),
         rowAction("play", "Play video", () => invoke("play_job", { id: job.id })),
         rowAction("folder", "Show in folder", () => invoke("show_in_folder", { id: job.id })),
@@ -578,20 +633,27 @@ function renderJobs() {
     if (container.children[index] !== row) container.insertBefore(row, container.children[index] || null);
 
     const isActive = active(job);
+    const paused = isPaused(job);
     const fileName = job.fileName || "Download";
     row.dataset.status = job.status;
     row.dataset.selected = String(selectedId === job.id);
     row.querySelector(".file-cell").setAttribute("aria-pressed", String(selectedId === job.id));
 
+    const pausable = canPause(job);
+    const resumable = canResume(job);
     const retryable = canRetry(job);
     const isQueued = job.status === "queued";
+    const pauseBtn = row.querySelector(".row-action.pause");
+    const resumeBtn = row.querySelector(".row-action.resume");
     const retryBtn = row.querySelector(".row-action.retry");
     const playBtn = row.querySelector(".row-action.play");
     const folderBtn = row.querySelector(".row-action.folder");
     const deleteBtn = row.querySelector(".row-action.delete");
+    pauseBtn.hidden = !pausable;
+    resumeBtn.hidden = !resumable;
     retryBtn.hidden = !retryable;
-    playBtn.hidden = retryable;
-    folderBtn.hidden = retryable;
+    playBtn.hidden = pausable || resumable || retryable;
+    folderBtn.hidden = pausable || resumable || retryable;
     playBtn.disabled = folderBtn.disabled = !job.fileAvailable;
     deleteBtn.disabled = isActive;
 
@@ -608,8 +670,12 @@ function renderJobs() {
     subEl.classList.toggle("error-text", sub.isError);
 
     const progEl = row.querySelector(".row-progress");
-    progEl.hidden = !isActive || isQueued;
-    if (isActive && !isQueued) progEl.value = Math.max(0, Math.min(100, Number(job.progress) || 0));
+    const showProgress = (isActive && !isQueued) || paused;
+    progEl.hidden = !showProgress;
+    if (showProgress) {
+      progEl.value = Math.max(0, Math.min(100, Number(job.progress) || 0));
+      progEl.dataset.status = paused ? "paused" : job.status;
+    }
 
     const viewStatus = displayStatus(job);
     const pill = row.querySelector(".status-pill");
@@ -882,6 +948,27 @@ function applyEngineSettingsSnapshot(data) {
   if (typeof data.filenameTemplate === "string" && data.filenameTemplate) {
     filenameTemplate = data.filenameTemplate;
   }
+  if (typeof data.partialCacheBytes === "number" && Number.isFinite(data.partialCacheBytes)) {
+    partialCacheBytes = Math.max(0, Math.round(data.partialCacheBytes));
+  }
+  if (typeof data.partialCacheCount === "number" && Number.isFinite(data.partialCacheCount)) {
+    partialCacheCount = Math.max(0, Math.round(data.partialCacheCount));
+  }
+}
+
+function setPartialFeedback(text, variant) {
+  const el = byId("setting-partial-feedback");
+  if (!el) return;
+  if (!text) {
+    el.hidden = true;
+    el.textContent = "";
+    el.classList.remove("ok", "error");
+    return;
+  }
+  el.textContent = text;
+  el.classList.remove("ok", "error");
+  if (variant) el.classList.add(variant);
+  el.hidden = false;
 }
 
 async function refreshEngineSettings() {
@@ -980,6 +1067,18 @@ function syncSettingsUI() {
   byId("setting-browse-dir").disabled = !online;
   byId("setting-open-dir").disabled = !online && !downloadDir;
   dirInput.disabled = !online;
+  const partialCacheEl = byId("setting-partial-cache");
+  const clearPartialBtn = byId("setting-clear-partial");
+  if (partialCacheEl) {
+    partialCacheEl.textContent = online
+      ? (partialCacheCount > 0
+        ? `${formatSize(partialCacheBytes)} (${partialCacheCount} ${partialCacheCount === 1 ? "item" : "items"})`
+        : "Empty (0 B)")
+      : "—";
+  }
+  if (clearPartialBtn) {
+    clearPartialBtn.disabled = !online || (partialCacheCount === 0 && partialCacheBytes === 0);
+  }
 
   if (online && engineHealth) {
     const name = engineHealth.engine || "IntClip Rust Engine";
@@ -1341,6 +1440,7 @@ async function openSettingsView() {
   setDirFeedback("");
   setQueueFeedback("");
   setTemplateFeedback("");
+  setPartialFeedback("");
   setDesktopPrefsFeedback("");
   renderSelection();
   const prefsPromise = refreshDesktopPrefs();
@@ -1773,6 +1873,28 @@ document.querySelectorAll(".settings-nav-item").forEach(btn => {
 });
 byId("setting-browse-dir").addEventListener("click", browseDownloadFolder);
 byId("setting-open-dir").addEventListener("click", openDownloadFolder);
+byId("setting-clear-partial").addEventListener("click", async () => {
+  if (!online) return;
+  const btn = byId("setting-clear-partial");
+  btn.disabled = true;
+  try {
+    const res = await call("POST", "/partial-cache/clear", {});
+    applyEngineSettingsSnapshot(res);
+    syncSettingsUI();
+    const removed = Number(res?.removedEntries) || 0;
+    const freed = Number(res?.freedBytes) || 0;
+    setPartialFeedback(
+      removed > 0
+        ? `Cleared ${removed} partial ${removed === 1 ? "entry" : "entries"} (${formatSize(freed)} freed).`
+        : "No inactive partial cache entries to clear.",
+      "ok"
+    );
+    await refreshJobs();
+  } catch (error) {
+    syncSettingsUI();
+    setPartialFeedback(String(error), "error");
+  }
+});
 byId("setting-download-dir").addEventListener("keydown", event => {
   if (event.key === "Enter") {
     event.preventDefault();
@@ -2018,6 +2140,7 @@ byId("settings-reset").addEventListener("click", async () => {
   setDirFeedback("");
   setQueueFeedback("");
   setTemplateFeedback("");
+  setPartialFeedback("");
   setDesktopPrefsFeedback("");
   try {
     const res = await invoke("set_desktop_prefs", {
@@ -2108,6 +2231,38 @@ byId("bulk-clear").addEventListener("click", () => {
 byId("bulk-delete").addEventListener("click", () => {
   openDelete([...checkedIds]);
 });
+byId("bulk-resume").addEventListener("click", async () => {
+  const targets = [...checkedIds]
+    .map(id => jobs.find(item => item.id === id))
+    .filter(job => job && canResume(job));
+  if (!targets.length) return;
+  const btn = byId("bulk-resume");
+  btn.disabled = true;
+  const errors = [];
+  for (const job of targets) {
+    try { await call("POST", `/jobs/${job.id}/resume`, {}); }
+    catch (error) { errors.push(String(error)); }
+  }
+  btn.disabled = false;
+  if (errors.length) message(errors[0]);
+  await refreshJobs();
+});
+byId("bulk-pause").addEventListener("click", async () => {
+  const targets = [...checkedIds]
+    .map(id => jobs.find(item => item.id === id))
+    .filter(job => job && canPause(job));
+  if (!targets.length) return;
+  const btn = byId("bulk-pause");
+  btn.disabled = true;
+  const errors = [];
+  for (const job of targets) {
+    try { await call("POST", `/jobs/${job.id}/pause`, {}); }
+    catch (error) { errors.push(String(error)); }
+  }
+  btn.disabled = false;
+  if (errors.length) message(errors[0]);
+  await refreshJobs();
+});
 byId("bulk-retry").addEventListener("click", async () => {
   const targets = [...checkedIds]
     .map(id => jobs.find(item => item.id === id))
@@ -2127,7 +2282,7 @@ byId("bulk-retry").addEventListener("click", async () => {
 byId("bulk-cancel").addEventListener("click", async () => {
   const targets = [...checkedIds]
     .map(id => jobs.find(item => item.id === id))
-    .filter(job => job && active(job));
+    .filter(job => job && (active(job) || isPaused(job)));
   if (!targets.length) return;
   const btn = byId("bulk-cancel");
   btn.disabled = true;
@@ -2170,6 +2325,22 @@ byId("delete-confirm").addEventListener("click", async () => {
 });
 
 byId("close-details").addEventListener("click", () => selectJob(null));
+byId("detail-resume").addEventListener("click", async () => {
+  const id = selectedId;
+  if (!id) return;
+  const btn = byId("detail-resume");
+  btn.disabled = true;
+  try { await resumeJob(id); }
+  finally { btn.disabled = false; }
+});
+byId("detail-pause").addEventListener("click", async () => {
+  const id = selectedId;
+  if (!id) return;
+  const btn = byId("detail-pause");
+  btn.disabled = true;
+  try { await pauseJob(id); }
+  finally { btn.disabled = false; }
+});
 byId("detail-retry").addEventListener("click", async () => {
   const id = selectedId;
   if (!id) return;

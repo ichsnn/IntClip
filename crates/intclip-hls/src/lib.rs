@@ -2,9 +2,9 @@ use intclip_core::{CoreError, OperationContext, OutputFormat, SourceAdapter};
 use reqwest::blocking::Client;
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, copy};
+use std::io::{self, copy, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -75,6 +75,23 @@ pub struct DownloadRequest {
     pub selected_quality_id: Option<String>,
     pub ffmpeg_path: Option<PathBuf>,
     pub speed_limit_kbps: u64,
+    pub partial_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HlsCheckpoint {
+    pub schema_version: u32,
+    pub manifest_checksum: String,
+    pub selected_quality_id: Option<String>,
+    pub output_format: String,
+    pub clip_start_seconds: Option<f64>,
+    pub clip_end_seconds: Option<f64>,
+    pub clip_accurate: bool,
+    pub total_segments: usize,
+    pub completed_indices: Vec<usize>,
+    pub segment_sizes: BTreeMap<usize, u64>,
+    pub updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +104,7 @@ pub struct DownloadResult {
 
 #[derive(Debug, Clone)]
 struct SegmentTask {
+    index: usize,
     url: String,
     path: PathBuf,
 }
@@ -125,6 +143,7 @@ pub enum HlsError {
     Io(String),
     Ffmpeg(String),
     Cancelled,
+    Paused,
     Core(CoreError),
 }
 
@@ -145,6 +164,7 @@ impl HlsError {
             Self::NoSelectableQuality => "This playlist has no selectable quality variants. Refresh the stream and choose source quality.".into(),
             Self::Network(message) | Self::Io(message) | Self::Ffmpeg(message) => message.clone(),
             Self::Cancelled => "Download cancelled.".into(),
+            Self::Paused => "Download paused.".into(),
             Self::Core(CoreError::ProxyUnavailable) => "Proxy mode dipilih, tetapi HLS_PROXY_URL belum dikonfigurasi.".into(),
             Self::Core(CoreError::InvalidConcurrency(value)) => format!("Invalid concurrency: {value}."),
             Self::Core(CoreError::InvalidTransition { .. }) => "Invalid job status transition.".into(),
@@ -198,15 +218,38 @@ impl HlsAdapter {
         browser_headers: &HashMap<String, HeaderMap>,
         progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
     ) -> Result<DownloadResult, HlsError> {
+        let never_paused = AtomicBool::new(false);
+        self.download_to_resumable(
+            request,
+            context,
+            cancelled,
+            &never_paused,
+            browser_headers,
+            progress,
+        )
+    }
+
+    pub fn download_to_resumable(
+        &self,
+        request: &DownloadRequest,
+        context: &OperationContext,
+        cancelled: &AtomicBool,
+        paused: &AtomicBool,
+        browser_headers: &HashMap<String, HeaderMap>,
+        progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+    ) -> Result<DownloadResult, HlsError> {
         context.validate().map_err(HlsError::Core)?;
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(HlsError::Cancelled);
+        if let Some(err) = stop_error(cancelled, paused) {
+            return Err(err);
         }
 
         let parsed_url = validate_source_url(&request.playlist_url)?;
         let client = make_client(context)?;
         let async_client = make_async_client(context)?;
         let master_text = fetch_text(&client, &request.playlist_url, browser_headers)?;
+        if let Some(err) = stop_error(cancelled, paused) {
+            return Err(err);
+        }
         let master = parse_playlist(&master_text)?;
         let master_url = parsed_url;
 
@@ -335,8 +378,17 @@ impl HlsAdapter {
             None
         };
 
-        let nonce = unique_nonce();
-        let work_dir = std::env::temp_dir().join(format!("intclip-{nonce}"));
+        if let Some(err) = stop_error(cancelled, paused) {
+            return Err(err);
+        }
+        let use_persistent_partial = request.partial_dir.is_some();
+        let work_dir = match request.partial_dir.clone() {
+            Some(dir) => dir,
+            None => {
+                let nonce = unique_nonce();
+                std::env::temp_dir().join(format!("intclip-{nonce}"))
+            }
+        };
         fs::create_dir_all(&work_dir).map_err(io_error)?;
         let quality_label = match output_format {
             OutputFormat::M4a => Some("Audio only (M4A)".into()),
@@ -348,15 +400,29 @@ impl HlsAdapter {
             request,
             context,
             cancelled,
+            paused,
             progress,
             quality_label,
             video,
             audio,
             output_format,
             &work_dir,
+            use_persistent_partial,
             browser_headers,
         );
-        let _ = fs::remove_dir_all(&work_dir);
+        if !use_persistent_partial {
+            let _ = fs::remove_dir_all(&work_dir);
+        } else {
+            match &result {
+                Ok(_) | Err(HlsError::Cancelled) => {
+                    let _ = fs::remove_dir_all(&work_dir);
+                }
+                Err(_) => {
+                    // Preserve completed segments and checkpoint.json for resume; clean temp/joined files.
+                    cleanup_partial_scratch(&work_dir);
+                }
+            }
+        }
         result
     }
 
@@ -367,14 +433,22 @@ impl HlsAdapter {
         request: &DownloadRequest,
         context: &OperationContext,
         cancelled: &AtomicBool,
+        paused: &AtomicBool,
         progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
         quality_label: Option<String>,
         video: Option<(MediaPlaylist, reqwest::Url)>,
         audio: Option<(MediaPlaylist, reqwest::Url)>,
         output_format: OutputFormat,
         work_dir: &Path,
+        use_persistent_partial: bool,
         browser_headers: &HashMap<String, HeaderMap>,
     ) -> Result<DownloadResult, HlsError> {
+        let checksum = compute_manifest_checksum(
+            output_format.extension(),
+            request.selected_quality_id.as_deref(),
+            video.as_ref(),
+            audio.as_ref(),
+        );
         let mut tracks = Vec::new();
         let mut tasks = Vec::new();
         for (name, (playlist, base_url)) in video
@@ -384,7 +458,9 @@ impl HlsAdapter {
         {
             let init_path = if let Some(uri) = playlist.init_segment {
                 let path = work_dir.join(format!("{name}-init.segment"));
+                let index = tasks.len();
                 tasks.push(SegmentTask {
+                    index,
                     url: resolve_url(&base_url, &uri)?,
                     path: path.clone(),
                 });
@@ -393,9 +469,11 @@ impl HlsAdapter {
                 None
             };
             let mut segment_paths = Vec::new();
-            for (index, segment) in playlist.segments.iter().enumerate() {
-                let path = work_dir.join(format!("{name}-{index:08}.segment"));
+            for (seg_idx, segment) in playlist.segments.iter().enumerate() {
+                let path = work_dir.join(format!("{name}-{seg_idx:08}.segment"));
+                let index = tasks.len();
                 tasks.push(SegmentTask {
+                    index,
                     url: resolve_url(&base_url, &segment.uri)?,
                     path: path.clone(),
                 });
@@ -411,100 +489,209 @@ impl HlsAdapter {
             return Err(HlsError::MissingSegmentUri);
         }
 
-        let task_count = tasks.len() as u64;
-        let queue = Arc::new(Mutex::new(VecDeque::from(tasks)));
+        let task_count = tasks.len();
+        let mut completed_set: HashSet<usize> = HashSet::new();
+        let mut segment_sizes: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut initial_bytes = 0u64;
+
+        if use_persistent_partial {
+            let loaded = load_checkpoint(work_dir);
+            if let Some(cp) = loaded.filter(|cp| {
+                cp.schema_version == 1
+                    && cp.manifest_checksum == checksum
+                    && cp.total_segments == task_count
+            }) {
+                for idx in cp.completed_indices {
+                    if idx >= task_count {
+                        continue;
+                    }
+                    let seg_path = &tasks[idx].path;
+                    let expected_size = cp.segment_sizes.get(&idx).copied();
+                    let valid = fs::metadata(seg_path)
+                        .ok()
+                        .filter(|m| m.is_file() && m.len() > 0)
+                        .filter(|m| expected_size.is_none_or(|exp| m.len() == exp));
+                    if let Some(meta) = valid {
+                        let len = meta.len();
+                        if completed_set.insert(idx) {
+                            segment_sizes.insert(idx, len);
+                            initial_bytes = initial_bytes.saturating_add(len);
+                        }
+                    } else {
+                        let _ = fs::remove_file(seg_path);
+                    }
+                }
+            } else {
+                clear_stale_partial_files(work_dir);
+            }
+        }
+
+        let initial_completed = completed_set.len();
+        let mut sorted_completed: Vec<usize> = completed_set.iter().copied().collect();
+        sorted_completed.sort_unstable();
+        let checkpoint = Arc::new(Mutex::new(HlsCheckpoint {
+            schema_version: 1,
+            manifest_checksum: checksum,
+            selected_quality_id: request.selected_quality_id.clone(),
+            output_format: output_format.extension().to_owned(),
+            clip_start_seconds: None,
+            clip_end_seconds: None,
+            clip_accurate: false,
+            total_segments: task_count,
+            completed_indices: sorted_completed,
+            segment_sizes,
+            updated_at_ms: now_ms(),
+        }));
+        if use_persistent_partial {
+            let cp = checkpoint.lock().unwrap().clone();
+            let _ = save_checkpoint(work_dir, &cp);
+        }
+
+        let pending_tasks: Vec<SegmentTask> = tasks
+            .into_iter()
+            .filter(|task| !completed_set.contains(&task.index))
+            .collect();
+
+        progress(initial_completed as u64, task_count as u64, initial_bytes);
+
+        let queue = Arc::new(Mutex::new(VecDeque::from(pending_tasks)));
         let failure = Arc::new(Mutex::new(None::<String>));
-        let completed = Arc::new(AtomicUsize::new(0));
-        let downloaded_bytes = Arc::new(AtomicU64::new(0));
-        let transferred_bytes = Arc::new(AtomicU64::new(0));
+        let completed = Arc::new(AtomicUsize::new(initial_completed));
+        let downloaded_bytes = Arc::new(AtomicU64::new(initial_bytes));
+        let transferred_bytes = Arc::new(AtomicU64::new(initial_bytes));
+        let last_cp_save = Arc::new(Mutex::new(Instant::now()));
         let limiter = (request.speed_limit_kbps > 0).then(|| {
             Arc::new(TokenBucket::new(
                 request.speed_limit_kbps.saturating_mul(1024),
             ))
         });
-        let worker_count = context.concurrency.min(task_count as usize).max(1);
-        let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(worker_count)
-                .enable_all()
-                .build()
-                .map_err(|error| {
-                    HlsError::Network(format!("Could not start async HTTP runtime: {error}"))
-                })?,
-        );
-        std::thread::scope(|scope| {
-            for _ in 0..worker_count {
-                let client = client.clone();
-                let queue = Arc::clone(&queue);
-                let failure = Arc::clone(&failure);
-                let completed = Arc::clone(&completed);
-                let downloaded_bytes = Arc::clone(&downloaded_bytes);
-                let transferred_bytes = Arc::clone(&transferred_bytes);
-                let completed_for_transfer = Arc::clone(&completed);
-                let progress = Arc::clone(&progress);
-                let runtime = Arc::clone(&runtime);
-                let browser_headers = browser_headers.clone();
-                let limiter = limiter.clone();
-                scope.spawn(move || {
-                    loop {
-                        if cancelled.load(Ordering::Relaxed) || failure.lock().unwrap().is_some() {
-                            break;
-                        }
-                        let task = queue.lock().unwrap().pop_front();
-                        let Some(task) = task else {
-                            break;
-                        };
-                        let transfer_callback: Arc<dyn Fn(u64) + Send + Sync> = Arc::new({
-                            let progress = Arc::clone(&progress);
-                            let completed = Arc::clone(&completed_for_transfer);
-                            move |bytes| {
-                                progress(
-                                    completed.load(Ordering::Relaxed) as u64,
-                                    task_count,
-                                    bytes,
-                                )
-                            }
-                        });
-                        match runtime.block_on(download_with_retry(
-                            &client,
-                            &task.url,
-                            &task.path,
-                            headers_for_url(&task.url, &browser_headers),
-                            cancelled,
-                            Arc::clone(&transferred_bytes),
-                            transfer_callback,
-                            limiter.clone(),
-                        )) {
-                            Ok(bytes) => {
-                                downloaded_bytes.fetch_add(bytes, Ordering::Relaxed);
-                                let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                                progress(
-                                    done as u64,
-                                    task_count,
-                                    transferred_bytes.load(Ordering::Relaxed),
-                                );
-                            }
-                            Err(error) => {
-                                *failure.lock().unwrap() = Some(error);
+        let worker_count = context.concurrency.min(task_count).max(1);
+        if initial_completed < task_count {
+            let runtime = Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(worker_count)
+                    .enable_all()
+                    .build()
+                    .map_err(|error| {
+                        HlsError::Network(format!("Could not start async HTTP runtime: {error}"))
+                    })?,
+            );
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    let client = client.clone();
+                    let queue = Arc::clone(&queue);
+                    let failure = Arc::clone(&failure);
+                    let completed = Arc::clone(&completed);
+                    let downloaded_bytes = Arc::clone(&downloaded_bytes);
+                    let transferred_bytes = Arc::clone(&transferred_bytes);
+                    let completed_for_transfer = Arc::clone(&completed);
+                    let progress = Arc::clone(&progress);
+                    let runtime = Arc::clone(&runtime);
+                    let browser_headers = browser_headers.clone();
+                    let limiter = limiter.clone();
+                    let checkpoint = Arc::clone(&checkpoint);
+                    let last_cp_save = Arc::clone(&last_cp_save);
+                    scope.spawn(move || {
+                        loop {
+                            if stop_error(cancelled, paused).is_some()
+                                || failure.lock().unwrap().is_some()
+                            {
                                 break;
                             }
+                            let task = queue.lock().unwrap().pop_front();
+                            let Some(task) = task else {
+                                break;
+                            };
+                            let transfer_callback: Arc<dyn Fn(u64) + Send + Sync> = Arc::new({
+                                let progress = Arc::clone(&progress);
+                                let completed = Arc::clone(&completed_for_transfer);
+                                move |bytes| {
+                                    progress(
+                                        completed.load(Ordering::Relaxed) as u64,
+                                        task_count as u64,
+                                        bytes,
+                                    )
+                                }
+                            });
+                            match runtime.block_on(download_with_retry(
+                                &client,
+                                &task.url,
+                                &task.path,
+                                headers_for_url(&task.url, &browser_headers),
+                                cancelled,
+                                paused,
+                                Arc::clone(&transferred_bytes),
+                                transfer_callback,
+                                limiter.clone(),
+                            )) {
+                                Ok(bytes) => {
+                                    downloaded_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                    let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                                    if use_persistent_partial {
+                                        let mut cp = checkpoint.lock().unwrap();
+                                        if !cp.completed_indices.contains(&task.index) {
+                                            cp.completed_indices.push(task.index);
+                                            cp.completed_indices.sort_unstable();
+                                        }
+                                        cp.segment_sizes.insert(task.index, bytes);
+                                        cp.updated_at_ms = now_ms();
+                                        let should_save = {
+                                            let mut last = last_cp_save.lock().unwrap();
+                                            if done == task_count
+                                                || last.elapsed() >= Duration::from_millis(250)
+                                            {
+                                                *last = Instant::now();
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        };
+                                        let snapshot = should_save.then(|| cp.clone());
+                                        drop(cp);
+                                        if let Some(snap) = snapshot {
+                                            let _ = save_checkpoint(work_dir, &snap);
+                                        }
+                                    }
+                                    progress(
+                                        done as u64,
+                                        task_count as u64,
+                                        transferred_bytes.load(Ordering::Relaxed),
+                                    );
+                                }
+                                Err(error) => {
+                                    if stop_error(cancelled, paused).is_none()
+                                        && error != "download cancelled"
+                                        && error != "download paused"
+                                    {
+                                        *failure.lock().unwrap() = Some(error);
+                                    }
+                                    break;
+                                }
+                            }
                         }
-                    }
-                });
-            }
-        });
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(HlsError::Cancelled);
+                    });
+                }
+            });
+        }
+        if use_persistent_partial && !cancelled.load(Ordering::Relaxed) {
+            let cp = checkpoint.lock().unwrap().clone();
+            let _ = save_checkpoint(work_dir, &cp);
+        }
+        if let Some(err) = stop_error(cancelled, paused) {
+            return Err(err);
         }
         if let Some(error) = failure.lock().unwrap().clone() {
             return Err(HlsError::Network(error));
         }
-        if completed.load(Ordering::Relaxed) != task_count as usize {
+        if completed.load(Ordering::Relaxed) != task_count {
             return Err(HlsError::Network("segment download ended early".into()));
         }
 
         let mut joined = Vec::new();
         for track in &tracks {
+            if let Some(err) = stop_error(cancelled, paused) {
+                return Err(err);
+            }
             let path = work_dir.join(format!("joined-{}.media", track.name));
             let mut output = File::create(&path).map_err(io_error)?;
             if let Some(init) = &track.init_path {
@@ -514,6 +701,9 @@ impl HlsAdapter {
                 copy(&mut File::open(segment).map_err(io_error)?, &mut output).map_err(io_error)?;
             }
             joined.push((track.name, path));
+        }
+        if let Some(err) = stop_error(cancelled, paused) {
+            return Err(err);
         }
 
         fs::create_dir_all(&request.output_dir).map_err(io_error)?;
@@ -579,8 +769,8 @@ impl HlsAdapter {
                 };
                 return Err(HlsError::Ffmpeg(format!("FFmpeg gagal: {detail}")));
             }
-            if cancelled.load(Ordering::Relaxed) {
-                return Err(HlsError::Cancelled);
+            if let Some(err) = stop_error(cancelled, paused) {
+                return Err(err);
             }
             fs::rename(&temporary_output, &output_path).map_err(io_error)?;
             Ok(())
@@ -591,8 +781,8 @@ impl HlsAdapter {
         }
         let size_bytes = fs::metadata(&output_path).map_err(io_error)?.len();
         progress(
-            task_count,
-            task_count,
+            task_count as u64,
+            task_count as u64,
             transferred_bytes.load(Ordering::Relaxed),
         );
         Ok(DownloadResult {
@@ -864,25 +1054,233 @@ impl TokenBucket {
         }
     }
 
-    async fn acquire(&self, bytes: usize, cancelled: &AtomicBool) -> Result<(), String> {
-        if cancelled.load(Ordering::Relaxed) {
-            return Err("download cancelled".to_owned());
+    async fn acquire(
+        &self,
+        bytes: usize,
+        cancelled: &AtomicBool,
+        paused: &AtomicBool,
+    ) -> Result<(), String> {
+        if let Some(msg) = stop_message(cancelled, paused) {
+            return Err(msg.to_owned());
         }
         let wait = self.reserve(bytes);
         if wait.is_zero() {
             return Ok(());
         }
         tokio::select! {
-            _ = wait_for_cancel(cancelled) => Err("download cancelled".to_owned()),
+            msg = wait_for_stop(cancelled, paused) => Err(msg.to_owned()),
             _ = tokio::time::sleep(wait) => {
-                if cancelled.load(Ordering::Relaxed) {
-                    Err("download cancelled".to_owned())
+                if let Some(msg) = stop_message(cancelled, paused) {
+                    Err(msg.to_owned())
                 } else {
                     Ok(())
                 }
             }
         }
     }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn stop_error(cancelled: &AtomicBool, paused: &AtomicBool) -> Option<HlsError> {
+    if cancelled.load(Ordering::Relaxed) {
+        Some(HlsError::Cancelled)
+    } else if paused.load(Ordering::Relaxed) {
+        Some(HlsError::Paused)
+    } else {
+        None
+    }
+}
+
+fn stop_message(cancelled: &AtomicBool, paused: &AtomicBool) -> Option<&'static str> {
+    if cancelled.load(Ordering::Relaxed) {
+        Some("download cancelled")
+    } else if paused.load(Ordering::Relaxed) {
+        Some("download paused")
+    } else {
+        None
+    }
+}
+
+fn checkpoint_path(work_dir: &Path) -> PathBuf {
+    work_dir.join("checkpoint.json")
+}
+
+fn load_checkpoint(work_dir: &Path) -> Option<HlsCheckpoint> {
+    let raw = fs::read(checkpoint_path(work_dir)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn save_checkpoint(work_dir: &Path, checkpoint: &HlsCheckpoint) -> io::Result<()> {
+    let target = checkpoint_path(work_dir);
+    let tmp = work_dir.join("checkpoint.json.tmp");
+    let bytes = serde_json::to_vec(checkpoint)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    fs::write(&tmp, bytes)?;
+    replace_file_atomic(&tmp, &target)
+}
+
+fn replace_file_atomic(tmp: &Path, target: &Path) -> io::Result<()> {
+    match fs::rename(tmp, target) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if target.exists() {
+                fs::remove_file(target)?;
+                fs::rename(tmp, target)
+            } else {
+                let _ = fs::remove_file(tmp);
+                Err(first)
+            }
+        }
+    }
+}
+
+fn cleanup_partial_scratch(work_dir: &Path) {
+    let Ok(entries) = fs::read_dir(work_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".tmp") || (name.starts_with("joined-") && name.ends_with(".media")) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn clear_stale_partial_files(work_dir: &Path) {
+    let Ok(entries) = fs::read_dir(work_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".segment")
+            || name.ends_with(".tmp")
+            || name.ends_with(".media")
+            || name == "checkpoint.json"
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn compute_manifest_checksum(
+    output_format: &str,
+    selected_quality_id: Option<&str>,
+    video: Option<&(MediaPlaylist, reqwest::Url)>,
+    audio: Option<&(MediaPlaylist, reqwest::Url)>,
+) -> String {
+    let mut material = String::new();
+    material.push_str("v1|fmt=");
+    material.push_str(output_format);
+    material.push_str("|q=");
+    material.push_str(selected_quality_id.unwrap_or(""));
+    material.push_str("|cs=|ce=|ca=0");
+    for (name, track) in [("video", video), ("audio", audio)] {
+        if let Some((playlist, _base_url)) = track {
+            material.push_str("|track=");
+            material.push_str(name);
+            material.push_str("|init=");
+            material.push_str(playlist.init_segment.as_deref().unwrap_or(""));
+            material.push_str(&format!("|n={}", playlist.segments.len()));
+            for seg in &playlist.segments {
+                material.push('|');
+                material.push_str(&seg.uri);
+                material.push('@');
+                if let Some(d) = seg.duration_seconds {
+                    material.push_str(&format!("{d:.6}"));
+                }
+            }
+        }
+    }
+    sha256_hex(material.as_bytes())
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for word in h {
+        for byte in word.to_be_bytes() {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -892,36 +1290,40 @@ async fn download_with_retry(
     path: &Path,
     headers: HeaderMap,
     cancelled: &AtomicBool,
+    paused: &AtomicBool,
     transferred_bytes: Arc<AtomicU64>,
     transfer_progress: Arc<dyn Fn(u64) + Send + Sync>,
     limiter: Option<Arc<TokenBucket>>,
 ) -> Result<u64, String> {
+    let tmp_path = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("seg")
+    ));
     let mut last_error = String::new();
     for attempt in 0..3 {
-        if cancelled.load(Ordering::Relaxed) {
-            return Err("download cancelled".into());
+        if let Some(msg) = stop_message(cancelled, paused) {
+            return Err(msg.into());
         }
         let result = async {
             let send = client.get(url).headers(headers.clone()).send();
             tokio::pin!(send);
             let response = tokio::select! {
-                _ = wait_for_cancel(cancelled) => return Err("download cancelled".to_owned()),
+                msg = wait_for_stop(cancelled, paused) => return Err(msg.to_owned()),
                 result = &mut send => result.map_err(normalize_network_error)?,
             };
             let mut response = response
                 .error_for_status()
                 .map_err(normalize_network_error)?;
-            let mut file = File::create(path).map_err(|error| error.to_string())?;
+            let mut file = File::create(&tmp_path).map_err(|error| error.to_string())?;
             let mut downloaded = 0u64;
             loop {
                 let next_chunk = response.chunk();
                 tokio::pin!(next_chunk);
                 let chunk = tokio::select! {
-                    _ = wait_for_cancel(cancelled) => return Err("download cancelled".to_owned()),
+                    msg = wait_for_stop(cancelled, paused) => return Err(msg.to_owned()),
                     result = &mut next_chunk => result.map_err(normalize_network_error)?,
                 };
                 let Some(chunk) = chunk else { break };
-                use std::io::Write;
                 file.write_all(&chunk).map_err(|error| error.to_string())?;
                 downloaded += chunk.len() as u64;
                 let total_received = transferred_bytes
@@ -929,12 +1331,15 @@ async fn download_with_retry(
                     + chunk.len() as u64;
                 transfer_progress(total_received);
                 if let Some(limiter) = limiter.as_deref() {
-                    limiter.acquire(chunk.len(), cancelled).await?;
+                    limiter.acquire(chunk.len(), cancelled, paused).await?;
                 }
             }
             if downloaded == 0 {
                 return Err("Segmen kosong.".to_owned());
             }
+            file.flush().map_err(|error| error.to_string())?;
+            drop(file);
+            replace_file_atomic(&tmp_path, path).map_err(|error| error.to_string())?;
             Ok(downloaded)
         }
         .await;
@@ -942,14 +1347,17 @@ async fn download_with_retry(
             Ok(bytes) => return Ok(bytes),
             Err(error) => {
                 last_error = error;
-                let _ = fs::remove_file(path);
-                if cancelled.load(Ordering::Relaxed) || last_error == "download cancelled" {
-                    return Err("download cancelled".into());
+                let _ = fs::remove_file(&tmp_path);
+                if let Some(msg) = stop_message(cancelled, paused) {
+                    return Err(msg.into());
+                }
+                if last_error == "download cancelled" || last_error == "download paused" {
+                    return Err(last_error);
                 }
                 if attempt < 2 {
                     let backoff = Duration::from_millis(150 * (attempt + 1));
                     tokio::select! {
-                        _ = wait_for_cancel(cancelled) => return Err("download cancelled".into()),
+                        msg = wait_for_stop(cancelled, paused) => return Err(msg.into()),
                         _ = tokio::time::sleep(backoff) => {}
                     }
                 }
@@ -959,8 +1367,14 @@ async fn download_with_retry(
     Err(format!("Segmen gagal setelah 3 percobaan: {last_error}"))
 }
 
-async fn wait_for_cancel(cancelled: &AtomicBool) {
-    while !cancelled.load(Ordering::Relaxed) {
+async fn wait_for_stop(cancelled: &AtomicBool, paused: &AtomicBool) -> &'static str {
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return "download cancelled";
+        }
+        if paused.load(Ordering::Relaxed) {
+            return "download paused";
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -1563,6 +1977,7 @@ mod tests {
                 selected_quality_id: None,
                 ffmpeg_path: None,
                 speed_limit_kbps: 0,
+                partial_dir: None,
             };
             assert_eq!(
                 HlsAdapter.download_to(
@@ -1623,8 +2038,9 @@ mod tests {
         // requires ~200ms wait.
         let bucket = TokenBucket::new(10 * 1024);
         let cancelled = AtomicBool::new(false);
+        let paused = AtomicBool::new(false);
         let start = Instant::now();
-        rt.block_on(bucket.acquire(4560, &cancelled)).unwrap();
+        rt.block_on(bucket.acquire(4560, &cancelled, &paused)).unwrap();
         assert!(start.elapsed() >= Duration::from_millis(120));
 
         // Cancellation check: requesting 100 KiB at 1 KiB/s would wait ~100s,
@@ -1637,8 +2053,20 @@ mod tests {
             cancel_trigger.store(true, Ordering::Relaxed);
         });
         let cancel_start = Instant::now();
-        let res = rt.block_on(slow_bucket.acquire(100 * 1024, &cancel_flag));
+        let res = rt.block_on(slow_bucket.acquire(100 * 1024, &cancel_flag, &paused));
         assert_eq!(res, Err("download cancelled".to_owned()));
         assert!(cancel_start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn sha256_hex_matches_standard_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

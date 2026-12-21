@@ -145,7 +145,7 @@ async function checkExtensionUpdate(manual = false) {
 if (chrome.runtime?.onUpdateAvailable) {
   chrome.runtime.onUpdateAvailable.addListener(async () => {
     const stored = await localGet([JOBS_KEY]);
-    const hasActive = (stored[JOBS_KEY] || []).some(j => !["completed", "error", "cancelled"].includes(j.status));
+    const hasActive = (stored[JOBS_KEY] || []).some(j => !["completed", "error", "cancelled", "paused"].includes(j.status));
     if (!hasActive) {
       chrome.runtime.reload();
     }

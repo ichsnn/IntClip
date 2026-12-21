@@ -425,7 +425,7 @@ async function startDownload(item, button) {
 }
 
 function isActiveJob(job) {
-  return !["completed", "error", "cancelled"].includes(job.status);
+  return !["completed", "error", "cancelled", "paused"].includes(job.status);
 }
 
 function formatElapsedMs(ms) {
@@ -464,6 +464,26 @@ async function cancelJob(jobId) {
     await apiFetch(`/jobs/${jobId}/cancel`, { method: "POST" });
     await refreshJobs();
   } catch { $("footerStatus").textContent = "Could not cancel download"; }
+}
+
+async function pauseJob(jobId) {
+  try {
+    const response = await apiFetch(`/jobs/${jobId}/pause`, { method: "POST" });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || "Could not pause download.");
+    $("footerStatus").textContent = "Download paused";
+    await refreshJobs();
+  } catch (error) { $("footerStatus").textContent = error.message || "Could not pause download"; }
+}
+
+async function resumeJob(jobId) {
+  try {
+    const response = await apiFetch(`/jobs/${jobId}/resume`, { method: "POST" });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || "Could not resume download.");
+    $("footerStatus").textContent = "Download resumed";
+    await refreshJobs();
+  } catch (error) { $("footerStatus").textContent = error.message || "Could not resume download"; }
 }
 
 async function retryJob(jobId) {
@@ -533,6 +553,7 @@ async function openJobAction(jobId, action, failMessage) {
 
 function makeJobCard(job, history = false) {
   const isQueued = !history && job.status === "queued";
+  const isPaused = !history && job.status === "paused";
   const row = document.createElement("article"); row.className = history ? "job-card history-card" : "job-card";
   row.dataset.status = history ? "completed" : job.status;
   const detail = document.createElement("div"); detail.className = "job-top";
@@ -546,15 +567,20 @@ function makeJobCard(job, history = false) {
   if (history) {
     progress.textContent = job.qualityLabel || "MP4";
   } else if (isQueued) {
-    progress.textContent = "Waiting in queue";
+    const pct = Number.isFinite(job.progress) ? job.progress : 0;
+    progress.textContent = pct > 0 ? `Waiting in queue · ${pct}% saved` : "Waiting in queue";
+  } else if (isPaused) {
+    const pct = Number.isFinite(job.progress) ? job.progress : 0;
+    const segmentsText = job.totalSegments > 0 ? ` · ${job.completedSegments || 0}/${job.totalSegments} segments` : "";
+    progress.textContent = `Paused · ${pct}%${segmentsText}`;
   } else {
     const pct = Number.isFinite(job.progress) ? job.progress : 0;
     const segmentsText = job.totalSegments > 0 ? ` · ${job.completedSegments || 0}/${job.totalSegments} segments` : "";
     progress.textContent = `${job.qualityLabel ? `${job.qualityLabel} · ` : ""}${pct}%${segmentsText}`;
   }
-  const speed = document.createElement("span"); speed.textContent = history ? (job.fileSize ? `${(job.fileSize / 1_000_000).toFixed(1)} MB` : "Complete") : (isQueued ? "" : speedText(job.speedBytesPerSec));
+  const speed = document.createElement("span"); speed.textContent = history ? (job.fileSize ? `${(job.fileSize / 1_000_000).toFixed(1)} MB` : "Complete") : ((isQueued || isPaused) ? "" : speedText(job.speedBytesPerSec));
   const elapsed = document.createElement("span"); elapsed.className = "elapsed-time"; elapsed.textContent = isQueued ? "" : `Elapsed ${elapsedText(job)}`;
-  if (!history && !isQueued && isActiveJob(job)) {
+  if (!history && !isQueued && !isPaused && isActiveJob(job)) {
     const startedAt = Number(job.startedAt || job.createdAt || 0);
     if (startedAt > 0) elapsed.dataset.startedAt = String(startedAt);
   }
@@ -595,8 +621,23 @@ function makeJobCard(job, history = false) {
     folder.addEventListener("click", () => openJobAction(job.id, "open-folder", "Could not open folder."));
     actions.append(play, folder);
   } else if (["queued", "downloading_playlist", "downloading_segments", "merging", "remuxing", "running"].includes(job.status)) {
+    const pause = document.createElement("button"); pause.className = "pause-button"; pause.textContent = "Pause";
+    pause.addEventListener("click", () => pauseJob(job.id));
     const cancel = document.createElement("button"); cancel.className = "cancel-button"; cancel.textContent = "Cancel";
-    cancel.addEventListener("click", () => cancelJob(job.id)); actions.append(cancel);
+    cancel.addEventListener("click", () => cancelJob(job.id));
+    actions.append(pause, cancel);
+  } else if (job.status === "paused") {
+    if (job.canResume !== false) {
+      const resume = document.createElement("button"); resume.className = "resume-button"; resume.textContent = "Resume";
+      resume.addEventListener("click", () => resumeJob(job.id));
+      actions.append(resume);
+    }
+    const cancel = document.createElement("button"); cancel.className = "cancel-button"; cancel.textContent = "Cancel";
+    cancel.addEventListener("click", () => cancelJob(job.id));
+    const remove = document.createElement("button"); remove.className = "remove-button"; remove.textContent = "Remove";
+    remove.title = "Remove this paused download and its partial checkpoint.";
+    remove.addEventListener("click", () => removeJob(job));
+    actions.append(cancel, remove);
   }
   if (["error", "cancelled"].includes(job.status) && job.canRetry !== false) {
     const retry = document.createElement("button"); retry.className = "retry-button"; retry.textContent = "Retry";

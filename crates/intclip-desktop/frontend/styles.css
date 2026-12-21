@@ -378,6 +378,7 @@ button.icon-button.spinning .refresh-icon { animation: spin .65s linear infinite
 }
 .row-progress::-webkit-progress-bar { background: var(--panel-3); }
 .row-progress::-webkit-progress-value { background: var(--grad); border-radius: 99px; }
+.row-progress[data-status=paused]::-webkit-progress-value { background: var(--warn); }
 
 /* Thumbnails */
 .thumbnail,
@@ -440,6 +441,11 @@ button.icon-button.spinning .refresh-icon { animation: spin .65s linear infinite
   background: rgba(167, 139, 250, .12);
   border-color: rgba(167, 139, 250, .3);
 }
+.status-pill[data-status=paused] {
+  color: var(--warn);
+  background: rgba(251, 191, 36, .1);
+  border-color: rgba(251, 191, 36, .3);
+}
 .status-pill[data-status=completed] {
   color: var(--ok);
   background: rgba(52, 211, 153, .1);
@@ -492,10 +498,16 @@ button.icon-button.spinning .refresh-icon { animation: spin .65s linear infinite
   border-color: var(--line-hi);
 }
 .row-action.play:hover:not(:disabled),
+.row-action.resume:hover:not(:disabled),
 .row-action.retry:hover:not(:disabled) {
   color: var(--accent);
   background: rgba(56, 189, 248, .12);
   border-color: rgba(56, 189, 248, .28);
+}
+.row-action.pause:hover:not(:disabled) {
+  color: var(--warn);
+  background: rgba(251, 191, 36, .12);
+  border-color: rgba(251, 191, 36, .28);
 }
 .row-action.delete:hover:not(:disabled) {
   color: var(--err);
@@ -651,6 +663,7 @@ progress {
 progress::-webkit-progress-bar { background: var(--panel-3); }
 progress::-webkit-progress-value { background: var(--grad); border-radius: 99px; }
 progress[data-status=queued]::-webkit-progress-value { background: #a78bfa; }
+progress[data-status=paused]::-webkit-progress-value { background: var(--warn); }
 progress[data-status=completed]::-webkit-progress-value { background: var(--ok); }
 progress[data-status=missing]::-webkit-progress-value { background: var(--warn); }
 progress[data-status=error]::-webkit-progress-value { background: var(--err); }
@@ -734,6 +747,18 @@ progress[data-status=cancelled]::-webkit-progress-value { background: var(--fain
   color: var(--err);
   background: rgba(248, 113, 113, .1);
   border-color: rgba(248, 113, 113, .3);
+}
+.detail-actions .pause-btn,
+.bulk-actions .pause-btn {
+  color: var(--warn);
+  background: rgba(251, 191, 36, .08);
+  border-color: rgba(251, 191, 36, .32);
+}
+.detail-actions .pause-btn { flex: 1; }
+.detail-actions .pause-btn:hover:not(:disabled),
+.bulk-actions .pause-btn:hover:not(:disabled) {
+  background: rgba(251, 191, 36, .16);
+  border-color: rgba(251, 191, 36, .5);
 }
 .detail-actions .cancel-btn {
   flex: 1;
