@@ -1548,3 +1548,67 @@ fn clip_trim_audio_only_m4a_and_mp3_produces_trimmed_audio() {
     assert_eq!(h.get("/seg2.ts").copied().unwrap_or(0), 2);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn downloads_bmp_disguised_hls_segments_and_remuxes_playable_mp4() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let root = output_dir();
+    let mut routes = generate_4s_hls_routes(&root.join("fixture-bmp"));
+    // Minimal 54-byte BMP header (1x1 24-bit) — triggers FFmpeg's
+    // "Could not find tag for codec bmp in stream #0" if not stripped.
+    let mut bmp_header = vec![0u8; 54];
+    bmp_header[0..2].copy_from_slice(b"BM");
+    bmp_header[2..6].copy_from_slice(&58u32.to_le_bytes());
+    bmp_header[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp_header[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp_header[18..22].copy_from_slice(&1i32.to_le_bytes());
+    bmp_header[22..26].copy_from_slice(&1i32.to_le_bytes());
+    bmp_header[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp_header[28..30].copy_from_slice(&24u16.to_le_bytes());
+    for i in 0..4 {
+        let key = format!("/seg{i}.ts");
+        let (_, ts_bytes) = routes.remove(&key).unwrap();
+        let mut disguised = bmp_header.clone();
+        disguised.extend_from_slice(&ts_bytes);
+        routes.insert(key, ("image/bmp", disguised));
+    }
+    let (base_url, _hits, stop, server) = serve_counting_routes(routes);
+    let playlist_url = format!("{base_url}/media.m3u8");
+
+    let req = DownloadRequest {
+        playlist_url: playlist_url.clone(),
+        output_dir: root.join("out"),
+        file_name: "bmp-disguised.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+    };
+    let result = HlsAdapter
+        .download_to(
+            &req,
+            &direct_context(),
+            &AtomicBool::new(false),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+    assert_playable_mp4(&result.path, true);
+
+    let preview = HlsAdapter
+        .preview_with_ffmpeg(&playlist_url, &direct_context(), None)
+        .unwrap()
+        .expect("expected preview data URL");
+    assert!(
+        preview.starts_with("data:image/jpeg;base64,"),
+        "unexpected preview prefix"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(root);
+}

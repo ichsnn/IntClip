@@ -4,7 +4,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, copy, Write};
+use std::io::{self, copy, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -822,19 +822,41 @@ impl HlsAdapter {
         }
 
         let mut joined = Vec::new();
+        let mut probe_buf = vec![0u8; SEGMENT_PROBE_BUF_SIZE];
         for track in &tracks {
             if let Some(err) = stop_error(cancelled, paused) {
                 return Err(err);
             }
             let path = work_dir.join(format!("joined-{}.media", track.name));
             let mut output = File::create(&path).map_err(io_error)?;
+            let expect_fmp4 = track.init_path.is_some();
+            let mut track_format = if expect_fmp4 {
+                SegmentFormat::Fmp4
+            } else {
+                SegmentFormat::Other
+            };
             if let Some(init) = &track.init_path {
-                copy(&mut File::open(init).map_err(io_error)?, &mut output).map_err(io_error)?;
+                append_normalized_segment(init, &mut output, &mut probe_buf, true)?;
             }
             for segment in &track.segment_paths {
-                copy(&mut File::open(segment).map_err(io_error)?, &mut output).map_err(io_error)?;
+                let seg_fmt =
+                    append_normalized_segment(segment, &mut output, &mut probe_buf, expect_fmp4)?;
+                if !expect_fmp4 {
+                    if seg_fmt == SegmentFormat::MpegTs {
+                        track_format = SegmentFormat::MpegTs;
+                    } else if track_format == SegmentFormat::Other && seg_fmt == SegmentFormat::Fmp4
+                    {
+                        track_format = SegmentFormat::Fmp4;
+                    }
+                }
             }
-            joined.push((track.name, path, track.first_kept_start_seconds, track.total_duration_seconds));
+            joined.push((
+                track.name,
+                path,
+                track_format,
+                track.first_kept_start_seconds,
+                track.total_duration_seconds,
+            ));
         }
         if let Some(err) = stop_error(cancelled, paused) {
             return Err(err);
@@ -862,33 +884,36 @@ impl HlsAdapter {
         let effective_start = clip_start.unwrap_or(0.0).max(0.0);
         let known_total_duration = joined
             .iter()
-            .filter_map(|(_, _, _, dur)| *dur)
+            .filter_map(|(_, _, _, _, dur)| *dur)
             .reduce(f64::min);
         let effective_end = clip_end.map(|e| match known_total_duration {
             Some(total) => e.min(total),
             None => e,
         });
         let clip_duration = effective_end.map(|e| (e - effective_start).max(0.001));
-        let common_first_start = joined.first().map(|(_, _, s, _)| *s).unwrap_or(0.0);
+        let common_first_start = joined.first().map(|(_, _, _, s, _)| *s).unwrap_or(0.0);
         let shared_segment_origin = joined
             .iter()
-            .all(|(_, _, s, _)| (*s - common_first_start).abs() <= 0.001);
+            .all(|(_, _, _, s, _)| (*s - common_first_start).abs() <= 0.001);
         let use_output_seek = clip_range.is_some()
             && (clip_accurate || output_format == OutputFormat::Mp3)
             && shared_segment_origin;
 
-        for (_, path, first_kept_start, _) in &joined {
+        for (_, path, track_format, first_kept_start, _) in &joined {
             if clip_range.is_some() && !use_output_seek {
                 let rel_start = (effective_start - *first_kept_start).max(0.0);
                 if rel_start > 0.001 {
                     command.arg("-ss").arg(format!("{rel_start:.3}"));
                 }
             }
+            if *track_format == SegmentFormat::MpegTs {
+                command.args(["-f", "mpegts"]);
+            }
             command.arg("-i").arg(path);
         }
         let has_separate_audio =
-            joined.iter().any(|(name, _, _, _)| *name == "video")
-                && joined.iter().any(|(name, _, _, _)| *name == "audio");
+            joined.iter().any(|(name, _, _, _, _)| *name == "video")
+                && joined.iter().any(|(name, _, _, _, _)| *name == "audio");
         if use_output_seek {
             let rel_start = (effective_start - common_first_start).max(0.0);
             if rel_start > 0.001 {
@@ -901,7 +926,7 @@ impl HlsAdapter {
         }
         match output_format {
             OutputFormat::Mp4 => {
-                command.args(["-map", "0:v:0?"]);
+                command.args(["-map", "0:V:0?"]);
                 if has_separate_audio {
                     command.args(["-map", "1:a:0?"]);
                 } else {
@@ -1020,8 +1045,17 @@ impl HlsAdapter {
         let segment = media.segments.first().ok_or(HlsError::MissingSegmentUri)?;
         let mut sample = fetch_bytes(&client, &resolve_url(&media_url, &segment.uri)?)?;
         let is_fmp4 = media.init_segment.is_some();
+        let (sample_offset, sample_format) =
+            detect_segment_payload_offset(&sample, sample.len() as u64, is_fmp4);
+        if sample_offset > 0 {
+            sample = sample.split_off(sample_offset);
+        }
         if let Some(init_uri) = media.init_segment {
-            let init = fetch_bytes(&client, &resolve_url(&media_url, &init_uri)?)?;
+            let mut init = fetch_bytes(&client, &resolve_url(&media_url, &init_uri)?)?;
+            let (init_offset, _) = detect_segment_payload_offset(&init, init.len() as u64, true);
+            if init_offset > 0 {
+                init = init.split_off(init_offset);
+            }
             let mut combined = init;
             combined.append(&mut sample);
             sample = combined;
@@ -1045,8 +1079,12 @@ impl HlsAdapter {
                 use std::os::windows::process::CommandExt;
                 command.creation_flags(0x08000000);
             }
+            command.args(["-hide_banner", "-loglevel", "error"]);
+            if !is_fmp4 && sample_format == SegmentFormat::MpegTs {
+                command.args(["-f", "mpegts"]);
+            }
             let output = command
-                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg("-i")
                 .arg(&sample_path)
                 .arg("-ss")
                 .arg(seek.to_string())
@@ -1089,6 +1127,247 @@ impl HlsAdapter {
         let _ = fs::remove_dir_all(&work_dir);
         result
     }
+}
+
+const SEGMENT_PROBE_SCAN_LIMIT: usize = 512 * 1024;
+const SEGMENT_PROBE_BUF_SIZE: usize = SEGMENT_PROBE_SCAN_LIMIT + 188 * 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentFormat {
+    MpegTs,
+    Fmp4,
+    Other,
+}
+
+fn is_valid_ts_packet_header(slice: &[u8]) -> bool {
+    slice.len() >= 4
+        && slice[0] == 0x47
+        && (slice[1] & 0x80) == 0
+        && (slice[3] & 0x30) != 0
+}
+
+fn is_m2ts_at_zero(data: &[u8]) -> bool {
+    data.len() >= 192 * 3
+        && is_valid_ts_packet_header(&data[4..])
+        && is_valid_ts_packet_header(&data[196..])
+        && is_valid_ts_packet_header(&data[388..])
+}
+
+fn matches_mpegts_at(data: &[u8], offset: usize, min_packets: usize) -> bool {
+    let mut matched = 0usize;
+    for i in 0..5 {
+        let pos = offset + i * 188;
+        if pos + 4 > data.len() {
+            break;
+        }
+        if !is_valid_ts_packet_header(&data[pos..]) {
+            return false;
+        }
+        matched += 1;
+    }
+    matched >= min_packets
+}
+
+fn has_known_image_magic(data: &[u8]) -> bool {
+    data.starts_with(b"BM")
+        || data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || data.starts_with(b"GIF87a")
+        || data.starts_with(b"GIF89a")
+        || data.starts_with(&[0xFF, 0xD8, 0xFF])
+        || (data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP")
+        || data.starts_with(&[0x00, 0x00, 0x01, 0x00])
+}
+
+fn iso_bmff_box_type_at(data: &[u8], offset: usize, total_len: u64) -> Option<[u8; 4]> {
+    if offset + 8 > data.len() {
+        return None;
+    }
+    let size32 = u32::from_be_bytes([
+        data[offset],
+        data[offset + 1],
+        data[offset + 2],
+        data[offset + 3],
+    ]);
+    let box_type = [
+        data[offset + 4],
+        data[offset + 5],
+        data[offset + 6],
+        data[offset + 7],
+    ];
+    let box_size = if size32 == 0 {
+        total_len.checked_sub(offset as u64)?
+    } else if size32 == 1 {
+        if offset + 16 > data.len() {
+            return None;
+        }
+        let size64 = u64::from_be_bytes([
+            data[offset + 8],
+            data[offset + 9],
+            data[offset + 10],
+            data[offset + 11],
+            data[offset + 12],
+            data[offset + 13],
+            data[offset + 14],
+            data[offset + 15],
+        ]);
+        if size64 < 16 {
+            return None;
+        }
+        size64
+    } else if size32 >= 8 {
+        size32 as u64
+    } else {
+        return None;
+    };
+    if (offset as u64).checked_add(box_size)? > total_len {
+        return None;
+    }
+    Some(box_type)
+}
+
+fn is_iso_bmff_box_at(data: &[u8], offset: usize, total_len: u64) -> bool {
+    let Some(box_type) = iso_bmff_box_type_at(data, offset, total_len) else {
+        return false;
+    };
+    matches!(
+        &box_type,
+        b"ftyp"
+            | b"styp"
+            | b"moof"
+            | b"moov"
+            | b"sidx"
+            | b"emsg"
+            | b"prft"
+            | b"free"
+            | b"skip"
+            | b"mdat"
+            | b"uuid"
+    )
+}
+
+fn is_top_level_iso_bmff_box_at(data: &[u8], offset: usize, total_len: u64) -> bool {
+    let Some(box_type) = iso_bmff_box_type_at(data, offset, total_len) else {
+        return false;
+    };
+    matches!(
+        &box_type,
+        b"ftyp" | b"styp" | b"moof" | b"moov" | b"sidx" | b"emsg" | b"prft"
+    )
+}
+
+fn is_packed_audio_at_zero(data: &[u8]) -> bool {
+    if data.len() >= 10
+        && &data[0..3] == b"ID3"
+        && data[3] < 0xFF
+        && data[4] < 0xFF
+        && (data[6] & 0x80) == 0
+        && (data[7] & 0x80) == 0
+        && (data[8] & 0x80) == 0
+        && (data[9] & 0x80) == 0
+    {
+        return true;
+    }
+    if data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xF6) == 0xF0 {
+        return true;
+    }
+    if data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0 && (data[1] & 0x06) != 0 {
+        return true;
+    }
+    data.len() >= 2 && data[0] == 0x0B && data[1] == 0x77
+}
+
+fn detect_segment_payload_offset(
+    data: &[u8],
+    total_len: u64,
+    expect_fmp4: bool,
+) -> (usize, SegmentFormat) {
+    if expect_fmp4 {
+        if is_iso_bmff_box_at(data, 0, total_len) {
+            return (0, SegmentFormat::Fmp4);
+        }
+        if has_known_image_magic(data) {
+            let scan_end = data.len().min(SEGMENT_PROBE_SCAN_LIMIT).saturating_sub(8);
+            for off in 1..scan_end {
+                if is_top_level_iso_bmff_box_at(data, off, total_len) {
+                    return (off, SegmentFormat::Fmp4);
+                }
+            }
+        }
+        return (0, SegmentFormat::Fmp4);
+    }
+
+    if matches_mpegts_at(data, 0, 3)
+        || (data.len() >= 188
+            && data.len() < 564
+            && is_valid_ts_packet_header(data)
+            && (data.len() < 376 || is_valid_ts_packet_header(&data[188..])))
+    {
+        return (0, SegmentFormat::MpegTs);
+    }
+    if is_m2ts_at_zero(data) {
+        return (0, SegmentFormat::MpegTs);
+    }
+    if is_iso_bmff_box_at(data, 0, total_len) {
+        return (0, SegmentFormat::Fmp4);
+    }
+    if is_packed_audio_at_zero(data) {
+        return (0, SegmentFormat::Other);
+    }
+
+    let is_image = has_known_image_magic(data);
+    let scan_end = data.len().min(SEGMENT_PROBE_SCAN_LIMIT);
+    for offset in 1..scan_end {
+        if data[offset] != 0x47 {
+            continue;
+        }
+        if matches_mpegts_at(data, offset, 3) {
+            return (offset, SegmentFormat::MpegTs);
+        }
+        if is_image
+            && matches_mpegts_at(data, offset, 2)
+            && total_len.saturating_sub(offset as u64) % 188 == 0
+        {
+            return (offset, SegmentFormat::MpegTs);
+        }
+    }
+
+    if is_image {
+        let bmff_scan_end = scan_end.saturating_sub(8);
+        for off in 1..bmff_scan_end {
+            if is_top_level_iso_bmff_box_at(data, off, total_len) {
+                return (off, SegmentFormat::Fmp4);
+            }
+        }
+    }
+
+    (0, SegmentFormat::Other)
+}
+
+fn read_up_to(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = file.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
+fn append_normalized_segment(
+    path: &Path,
+    output: &mut File,
+    probe_buf: &mut [u8],
+    expect_fmp4: bool,
+) -> Result<SegmentFormat, HlsError> {
+    let mut file = File::open(path).map_err(io_error)?;
+    let total_len = file.metadata().map_err(io_error)?.len();
+    let n = read_up_to(&mut file, probe_buf).map_err(io_error)?;
+    let (offset, format) = detect_segment_payload_offset(&probe_buf[..n], total_len, expect_fmp4);
+    output.write_all(&probe_buf[offset..n]).map_err(io_error)?;
+    copy(&mut file, output).map_err(io_error)?;
+    Ok(format)
 }
 
 fn make_client(context: &OperationContext) -> Result<Client, HlsError> {
@@ -2371,5 +2650,120 @@ mod tests {
         );
         assert_ne!(c_none, c_fast);
         assert_ne!(c_fast, c_acc);
+    }
+
+    fn make_ts_packets(count: usize) -> Vec<u8> {
+        let mut out = vec![0u8; count * 188];
+        for i in 0..count {
+            let base = i * 188;
+            out[base] = 0x47;
+            out[base + 1] = 0x40;
+            out[base + 2] = 0x11;
+            out[base + 3] = 0x10 | ((i as u8) & 0x0F);
+        }
+        out
+    }
+
+    fn make_ftyp_box() -> Vec<u8> {
+        let mut out = Vec::with_capacity(24);
+        out.extend_from_slice(&24u32.to_be_bytes());
+        out.extend_from_slice(b"ftyp");
+        out.extend_from_slice(b"isom");
+        out.extend_from_slice(&512u32.to_be_bytes());
+        out.extend_from_slice(b"isommp41");
+        out
+    }
+
+    #[test]
+    fn detect_segment_payload_offset_strips_image_disguised_mpegts_and_fmp4() {
+        let ts = make_ts_packets(4);
+        let mut bmp = b"BM".to_vec();
+        bmp.resize(54, 0);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(64, 1);
+        let mut gif = b"GIF89a".to_vec();
+        gif.resize(32, 2);
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.resize(48, 3);
+        let mut webp = b"RIFF\x20\x00\x00\x00WEBP".to_vec();
+        webp.resize(40, 4);
+        let arbitrary = vec![0xAA; 17];
+
+        for prefix in [bmp.as_slice(), png.as_slice(), gif.as_slice(), jpeg.as_slice(), webp.as_slice(), arbitrary.as_slice()] {
+            let mut disguised = prefix.to_vec();
+            disguised.extend_from_slice(&ts);
+            let res = detect_segment_payload_offset(&disguised, disguised.len() as u64, false);
+            assert_eq!(res, (prefix.len(), SegmentFormat::MpegTs));
+        }
+
+        // 2-packet BMP-disguised MPEG-TS (exact 188-byte remainder)
+        let mut two_pkt = bmp.clone();
+        two_pkt.extend_from_slice(&make_ts_packets(2));
+        assert_eq!(
+            detect_segment_payload_offset(&two_pkt, two_pkt.len() as u64, false),
+            (bmp.len(), SegmentFormat::MpegTs)
+        );
+
+        // BMP prefix before fMP4 ftyp box
+        let mut disguised_fmp4 = bmp.clone();
+        disguised_fmp4.extend_from_slice(&make_ftyp_box());
+        assert_eq!(
+            detect_segment_payload_offset(&disguised_fmp4, disguised_fmp4.len() as u64, true),
+            (bmp.len(), SegmentFormat::Fmp4)
+        );
+        assert_eq!(
+            detect_segment_payload_offset(&disguised_fmp4, disguised_fmp4.len() as u64, false),
+            (bmp.len(), SegmentFormat::Fmp4)
+        );
+    }
+
+    #[test]
+    fn detect_segment_payload_offset_preserves_valid_ts_m2ts_fmp4_and_packed_audio() {
+        let ts = make_ts_packets(4);
+        assert_eq!(
+            detect_segment_payload_offset(&ts, ts.len() as u64, false),
+            (0, SegmentFormat::MpegTs)
+        );
+
+        let mut m2ts = vec![0u8; 192 * 3];
+        for i in 0..3 {
+            let base = i * 192 + 4;
+            m2ts[base] = 0x47;
+            m2ts[base + 1] = 0x40;
+            m2ts[base + 2] = 0x11;
+            m2ts[base + 3] = 0x10;
+        }
+        assert_eq!(
+            detect_segment_payload_offset(&m2ts, m2ts.len() as u64, false),
+            (0, SegmentFormat::MpegTs)
+        );
+
+        let fmp4 = make_ftyp_box();
+        assert_eq!(
+            detect_segment_payload_offset(&fmp4, fmp4.len() as u64, true),
+            (0, SegmentFormat::Fmp4)
+        );
+        assert_eq!(
+            detect_segment_payload_offset(&fmp4, fmp4.len() as u64, false),
+            (0, SegmentFormat::Fmp4)
+        );
+
+        let id3 = b"ID3\x04\x00\x00\x00\x00\x00\x10extra-audio-bytes";
+        assert_eq!(
+            detect_segment_payload_offset(id3, id3.len() as u64, false),
+            (0, SegmentFormat::Other)
+        );
+
+        let adts = &[0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC, 0x00];
+        assert_eq!(
+            detect_segment_payload_offset(adts, adts.len() as u64, false),
+            (0, SegmentFormat::Other)
+        );
+
+        let mp3 = &[0xFF, 0xFB, 0x90, 0x64, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(
+            detect_segment_payload_offset(mp3, mp3.len() as u64, false),
+            (0, SegmentFormat::Other)
+        );
     }
 }

@@ -52,6 +52,8 @@ const APP_USER_MODEL_ID: &str = "dev.intclip.desktop";
 const FALLBACK_TOAST_AUMID: &str =
     r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe";
 const MAX_ACTIVE_TOASTS: usize = 32;
+const SINGLE_INSTANCE_MUTEX_NAME: &str = r"Local\IntClip.Desktop.SingleInstance.Mutex";
+const SINGLE_INSTANCE_ACTIVATE_EVENT_NAME: &str = r"Local\IntClip.Desktop.SingleInstance.Activate";
 const TRAY_ICON_ID: &str = "main-tray";
 const APP_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 const DEFAULT_BTBN_FFMPEG_URL: &str =
@@ -589,6 +591,189 @@ fn trigger_tray_quit(app: tauri::AppHandle) {
     });
 }
 
+#[cfg(windows)]
+mod single_instance {
+    use std::ffi::c_void;
+    use std::thread;
+    use std::time::Duration;
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0,
+    };
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
+        WaitForMultipleObjects,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    use windows::core::{HSTRING, PCWSTR};
+
+    struct OwnedHandle(HANDLE);
+
+    unsafe impl Send for OwnedHandle {}
+
+    impl OwnedHandle {
+        fn invalid() -> Self {
+            Self(HANDLE(std::ptr::null_mut()))
+        }
+
+        fn is_valid(&self) -> bool {
+            !self.0.is_invalid() && !self.0.0.is_null()
+        }
+
+        fn as_raw_usize(&self) -> usize {
+            self.0.0 as usize
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if self.is_valid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub struct SingleInstanceGuard {
+        watcher: Option<thread::JoinHandle<()>>,
+        shutdown_event: OwnedHandle,
+        activate_event: OwnedHandle,
+        _mutex: OwnedHandle,
+    }
+
+    impl SingleInstanceGuard {
+        fn disabled() -> Self {
+            Self {
+                watcher: None,
+                shutdown_event: OwnedHandle::invalid(),
+                activate_event: OwnedHandle::invalid(),
+                _mutex: OwnedHandle::invalid(),
+            }
+        }
+
+        pub fn start_watcher<F>(&mut self, on_activate: F)
+        where
+            F: Fn() + Send + 'static,
+        {
+            if !self.activate_event.is_valid() || !self.shutdown_event.is_valid() {
+                return;
+            }
+            let activate_raw = self.activate_event.as_raw_usize();
+            let shutdown_raw = self.shutdown_event.as_raw_usize();
+            let handle = thread::Builder::new()
+                .name("intclip-single-instance".into())
+                .spawn(move || {
+                    let activate = HANDLE(activate_raw as *mut c_void);
+                    let shutdown = HANDLE(shutdown_raw as *mut c_void);
+                    let handles = [activate, shutdown];
+                    loop {
+                        let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                        if wait == WAIT_OBJECT_0 {
+                            on_activate();
+                        } else {
+                            break;
+                        }
+                    }
+                });
+            if let Ok(join_handle) = handle {
+                self.watcher = Some(join_handle);
+            }
+        }
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if self.shutdown_event.is_valid() {
+                unsafe {
+                    let _ = SetEvent(self.shutdown_event.0);
+                }
+            }
+            if let Some(watcher) = self.watcher.take() {
+                let _ = watcher.join();
+            }
+        }
+    }
+
+    pub enum SingleInstanceOutcome {
+        Primary(SingleInstanceGuard),
+        SecondaryNotified,
+    }
+
+    pub fn acquire_single_instance_named(
+        mutex_name: &str,
+        event_name: &str,
+        notify_existing: bool,
+    ) -> SingleInstanceOutcome {
+        let mutex_wide = HSTRING::from(mutex_name);
+        let event_wide = HSTRING::from(event_name);
+
+        let mutex_result = unsafe { CreateMutexW(None, false, PCWSTR(mutex_wide.as_ptr())) };
+        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+
+        let mutex = match mutex_result {
+            Ok(handle) => OwnedHandle(handle),
+            Err(err) => {
+                eprintln!("[intclip-desktop] single-instance mutex error: {err}");
+                return SingleInstanceOutcome::Primary(SingleInstanceGuard::disabled());
+            }
+        };
+
+        if already_exists {
+            drop(mutex);
+            if notify_existing {
+                unsafe {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                }
+                for _ in 0..20 {
+                    let opened = unsafe {
+                        OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event_wide.as_ptr()))
+                    };
+                    if let Ok(ev) = opened {
+                        let ev = OwnedHandle(ev);
+                        unsafe {
+                            let _ = SetEvent(ev.0);
+                        }
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            return SingleInstanceOutcome::SecondaryNotified;
+        }
+
+        let activate_event =
+            match unsafe { CreateEventW(None, false, false, PCWSTR(event_wide.as_ptr())) } {
+                Ok(handle) => OwnedHandle(handle),
+                Err(err) => {
+                    eprintln!("[intclip-desktop] single-instance activate event error: {err}");
+                    OwnedHandle::invalid()
+                }
+            };
+        let shutdown_event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+            Ok(handle) => OwnedHandle(handle),
+            Err(err) => {
+                eprintln!("[intclip-desktop] single-instance shutdown event error: {err}");
+                OwnedHandle::invalid()
+            }
+        };
+
+        SingleInstanceOutcome::Primary(SingleInstanceGuard {
+            watcher: None,
+            shutdown_event,
+            activate_event,
+            _mutex: mutex,
+        })
+    }
+
+    pub fn acquire_single_instance(notify_existing: bool) -> SingleInstanceOutcome {
+        acquire_single_instance_named(
+            super::SINGLE_INSTANCE_MUTEX_NAME,
+            super::SINGLE_INSTANCE_ACTIVATE_EVENT_NAME,
+            notify_existing,
+        )
+    }
+}
+
 fn main() {
     #[cfg(windows)]
     unsafe {
@@ -598,13 +783,21 @@ fn main() {
         );
     }
 
+    let autostart_launch = std::env::args().any(|arg| arg == "--autostart");
+
+    #[cfg(windows)]
+    let mut single_instance =
+        match single_instance::acquire_single_instance(!autostart_launch) {
+            single_instance::SingleInstanceOutcome::Primary(guard) => guard,
+            single_instance::SingleInstanceOutcome::SecondaryNotified => return,
+        };
+
     let storage = resolve_storage_paths();
     let initial_prefs = load_desktop_prefs(&storage.data_dir);
     let prefs_state = DesktopPrefsState {
         data_dir: storage.data_dir.clone(),
         prefs: Arc::new(Mutex::new(initial_prefs)),
     };
-    let autostart_launch = std::env::args().any(|arg| arg == "--autostart");
 
     let app = tauri::Builder::default()
         .manage(DesktopState::default())
@@ -712,11 +905,23 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to build IntClip desktop");
 
+    #[cfg(windows)]
+    {
+        let handle = app.handle().clone();
+        single_instance.start_watcher(move || {
+            let h = handle.clone();
+            let _ = handle.run_on_main_thread(move || show_main_window(&h));
+        });
+    }
+
     app.run(|app, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             stop_engine(&app.state::<DesktopState>());
         }
     });
+
+    #[cfg(windows)]
+    drop(single_instance);
 }
 
 #[tauri::command]
@@ -2979,5 +3184,62 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
         assert!(leftovers.is_empty(), "unexpected leftover files: {leftovers:?}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn single_instance_blocks_second_acquire_and_signals_activate_event() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let pid = std::process::id();
+        let mutex_name = format!(r"Local\IntClip.Test.Mutex.{pid}.{nonce}");
+        let event_name = format!(r"Local\IntClip.Test.Event.{pid}.{nonce}");
+
+        let mut guard = match single_instance::acquire_single_instance_named(
+            &mutex_name,
+            &event_name,
+            true,
+        ) {
+            single_instance::SingleInstanceOutcome::Primary(g) => g,
+            single_instance::SingleInstanceOutcome::SecondaryNotified => {
+                panic!("first acquire must be primary");
+            }
+        };
+
+        let (tx, rx) = mpsc::channel();
+        guard.start_watcher(move || {
+            let _ = tx.send(());
+        });
+
+        let second =
+            single_instance::acquire_single_instance_named(&mutex_name, &event_name, true);
+        assert!(matches!(
+            second,
+            single_instance::SingleInstanceOutcome::SecondaryNotified
+        ));
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("expected activate signal from second instance");
+
+        let third =
+            single_instance::acquire_single_instance_named(&mutex_name, &event_name, false);
+        assert!(matches!(
+            third,
+            single_instance::SingleInstanceOutcome::SecondaryNotified
+        ));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "notify_existing=false must not signal activate event"
+        );
+
+        drop(guard);
+
+        let after_drop =
+            single_instance::acquire_single_instance_named(&mutex_name, &event_name, true);
+        assert!(matches!(
+            after_drop,
+            single_instance::SingleInstanceOutcome::Primary(_)
+        ));
     }
 }
