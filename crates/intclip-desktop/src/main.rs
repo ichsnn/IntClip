@@ -88,6 +88,40 @@ struct DesktopPrefsState {
 #[derive(Default, Clone)]
 struct TrayState(Arc<Mutex<Option<MenuItem<tauri::Wry>>>>);
 
+#[derive(Default, Clone)]
+struct AllowExitState(Arc<AtomicBool>);
+
+#[derive(Default, Clone)]
+struct PendingFocusJob(Arc<Mutex<Option<String>>>);
+
+#[derive(Default, Clone)]
+struct AutoUpdateChecked(Arc<AtomicBool>);
+
+fn should_prevent_exit(code: Option<i32>, allow_exit: bool) -> bool {
+    code.is_none() && !allow_exit
+}
+
+fn set_pending_focus_job(state: &PendingFocusJob, job_id: String) {
+    if let Ok(mut slot) = state.0.lock() {
+        *slot = Some(job_id);
+    }
+}
+
+fn take_pending_focus_job_inner(state: &PendingFocusJob) -> Option<String> {
+    state.0.lock().ok().and_then(|mut slot| slot.take())
+}
+
+fn consume_auto_update_check(state: &AutoUpdateChecked) -> bool {
+    !state.0.swap(true, Ordering::AcqRel)
+}
+
+fn request_app_exit(app: &tauri::AppHandle) {
+    app.state::<AllowExitState>()
+        .0
+        .store(true, Ordering::SeqCst);
+    app.exit(0);
+}
+
 #[cfg(windows)]
 struct ToastRequest {
     app: tauri::AppHandle,
@@ -481,8 +515,20 @@ fn toast_worker_loop(rx: mpsc::Receiver<ToastRequest>) {
         let job_id_cb = req.job_id.clone();
         let active_act = Arc::clone(&active);
         let activated = TypedEventHandler::new(move |_, _| {
-            show_main_window(&app_cb);
-            let _ = app_cb.emit("intclip-focus-job", json!({ "id": job_id_cb }));
+            let app_for_main = app_cb.clone();
+            let job_id_for_main = job_id_cb.clone();
+            let _ = app_cb.run_on_main_thread(move || {
+                if app_for_main.get_webview_window("main").is_some() {
+                    show_main_window(&app_for_main);
+                    let _ = app_for_main.emit("intclip-focus-job", json!({ "id": job_id_for_main }));
+                } else {
+                    set_pending_focus_job(
+                        &app_for_main.state::<PendingFocusJob>(),
+                        job_id_for_main,
+                    );
+                    show_main_window(&app_for_main);
+                }
+            });
             remove_active_toast(&active_act, toast_id);
             Ok(())
         });
@@ -602,6 +648,24 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        return;
+    }
+    let Some(config) = app.config().app.windows.first() else {
+        eprintln!("[intclip-desktop] missing main window config");
+        return;
+    };
+    match tauri::WebviewWindowBuilder::from_config(app, config).and_then(|builder| builder.build())
+    {
+        Ok(window) => {
+            #[cfg(windows)]
+            apply_windows_frame_style(&window);
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+        Err(err) => {
+            eprintln!("[intclip-desktop] failed creating main window: {err}");
+        }
     }
 }
 
@@ -617,7 +681,7 @@ fn trigger_tray_quit(app: tauri::AppHandle) {
     thread::spawn(move || {
         let engine_state = app.state::<DesktopState>().inner().clone();
         let _ = shutdown_engine_gracefully(&engine_state, true);
-        app.exit(0);
+        request_app_exit(&app);
     });
 }
 
@@ -833,6 +897,9 @@ fn main() {
         .manage(DesktopState::default())
         .manage(prefs_state)
         .manage(TrayState::default())
+        .manage(AllowExitState::default())
+        .manage(PendingFocusJob::default())
+        .manage(AutoUpdateChecked::default())
         .manage(ToastDispatcher::new())
         .setup(move |app| {
             let open_item =
@@ -881,11 +948,6 @@ fn main() {
             }
             tray_builder.build(app)?;
 
-            #[cfg(windows)]
-            if let Some(window) = app.get_webview_window("main") {
-                apply_windows_frame_style(&window);
-            }
-
             let minimize_on_autostart = app
                 .state::<DesktopPrefsState>()
                 .prefs
@@ -893,9 +955,15 @@ fn main() {
                 .map(|p| p.minimize_to_tray)
                 .unwrap_or(false);
             if autostart_launch && minimize_on_autostart {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
-                }
+                let app_handle = app.handle().clone();
+                let engine_state = app.state::<DesktopState>().inner().clone();
+                thread::spawn(move || {
+                    if let Err(err) = ensure_engine_started(app_handle, engine_state) {
+                        eprintln!("[intclip-desktop] failed starting engine in tray mode: {err}");
+                    }
+                });
+            } else {
+                show_main_window(app.handle());
             }
 
             let data_dir = app.state::<DesktopPrefsState>().data_dir.clone();
@@ -918,11 +986,11 @@ fn main() {
             open_download_folder,
             get_desktop_prefs,
             set_desktop_prefs,
+            take_window_init_state,
             quit_app
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
                 let minimize_to_tray = window
                     .app_handle()
                     .state::<DesktopPrefsState>()
@@ -930,9 +998,8 @@ fn main() {
                     .lock()
                     .map(|p| p.minimize_to_tray)
                     .unwrap_or(false);
-                if minimize_to_tray {
-                    let _ = window.hide();
-                } else {
+                if !minimize_to_tray {
+                    api.prevent_close();
                     let _ = window.emit("intclip-close-requested", ());
                 }
             }
@@ -949,10 +1016,17 @@ fn main() {
         });
     }
 
-    app.run(|app, event| {
-        if matches!(event, tauri::RunEvent::Exit) {
+    app.run(|app, event| match event {
+        tauri::RunEvent::ExitRequested { api, code, .. } => {
+            let allow_exit = app.state::<AllowExitState>().0.load(Ordering::SeqCst);
+            if should_prevent_exit(code, allow_exit) {
+                api.prevent_exit();
+            }
+        }
+        tauri::RunEvent::Exit => {
             stop_engine(&app.state::<DesktopState>());
         }
+        _ => {}
     });
 
     #[cfg(windows)]
@@ -1111,37 +1185,50 @@ async fn job_thumbnail(state: State<'_, DesktopState>, id: String) -> Result<Vec
     .map_err(|e| e.to_string())?
 }
 
+fn ensure_engine_started(app: tauri::AppHandle, state: DesktopState) -> Result<String, String> {
+    let mut engine = state.0.lock().map_err(|_| "Engine state unavailable.")?;
+    if let Some(process) = engine.as_mut() {
+        if process
+            .child
+            .try_wait()
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Ok(process.base_url.clone());
+        }
+    }
+    let process = start_engine()?;
+    let url = process.base_url.clone();
+    spawn_sse_bridge(
+        app,
+        url.clone(),
+        process.api_token.clone(),
+        Arc::clone(&process.sse_stop),
+    );
+    *engine = Some(process);
+    Ok(url)
+}
+
+#[tauri::command]
+fn take_window_init_state(
+    pending_focus: State<'_, PendingFocusJob>,
+    auto_update_checked: State<'_, AutoUpdateChecked>,
+) -> Value {
+    json!({
+        "pendingFocusJobId": take_pending_focus_job_inner(&pending_focus),
+        "shouldAutoCheckUpdate": consume_auto_update_check(&auto_update_checked),
+    })
+}
+
 #[tauri::command]
 async fn engine_start(
     app: tauri::AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<String, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut engine = state.0.lock().map_err(|_| "Engine state unavailable.")?;
-        if let Some(process) = engine.as_mut() {
-            if process
-                .child
-                .try_wait()
-                .map_err(|e| e.to_string())?
-                .is_none()
-            {
-                return Ok(process.base_url.clone());
-            }
-        }
-        let process = start_engine()?;
-        let url = process.base_url.clone();
-        spawn_sse_bridge(
-            app,
-            url.clone(),
-            process.api_token.clone(),
-            Arc::clone(&process.sse_stop),
-        );
-        *engine = Some(process);
-        Ok(url)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || ensure_engine_started(app, state))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 fn spawn_sse_bridge(
@@ -1448,7 +1535,7 @@ async fn quit_app(
     tauri::async_runtime::spawn_blocking(move || shutdown_engine_gracefully(&state, cancel))
         .await
         .map_err(|e| e.to_string())??;
-    app.exit(0);
+    request_app_exit(&app);
     Ok(())
 }
 
@@ -2747,7 +2834,7 @@ Remove-Item -Recurse -Force -LiteralPath $env:INTCLIP_UPDATE_ROOT -ErrorAction S
             let app_handle = app.clone();
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(250));
-                app_handle.exit(0);
+                request_app_exit(&app_handle);
             });
         }
         #[cfg(not(windows))]
@@ -3354,5 +3441,29 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
             format_windows_explorer_select_arg(r"\\?\UNC\server\share\clip 1.mp4"),
             r#"/select,"\\server\share\clip 1.mp4""#
         );
+    }
+
+    #[test]
+    fn prevent_exit_only_when_no_code_and_not_allowed() {
+        assert!(should_prevent_exit(None, false));
+        assert!(!should_prevent_exit(None, true));
+        assert!(!should_prevent_exit(Some(0), false));
+        assert!(!should_prevent_exit(Some(0), true));
+    }
+
+    #[test]
+    fn pending_focus_job_and_auto_update_check_are_consumed_once() {
+        let pending = PendingFocusJob::default();
+        assert_eq!(take_pending_focus_job_inner(&pending), None);
+        set_pending_focus_job(&pending, "job-123".to_owned());
+        assert_eq!(
+            take_pending_focus_job_inner(&pending).as_deref(),
+            Some("job-123")
+        );
+        assert_eq!(take_pending_focus_job_inner(&pending), None);
+
+        let checked = AutoUpdateChecked::default();
+        assert!(consume_auto_update_check(&checked));
+        assert!(!consume_auto_update_check(&checked));
     }
 }

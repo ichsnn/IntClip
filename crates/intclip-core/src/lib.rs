@@ -37,6 +37,144 @@ pub enum OutputFormat {
     Mp3,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubtitleMode {
+    #[default]
+    None,
+    SidecarSrt,
+    SidecarVtt,
+    EmbedMp4,
+}
+
+impl SubtitleMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SidecarSrt => "sidecar-srt",
+            Self::SidecarVtt => "sidecar-vtt",
+            Self::EmbedMp4 => "embed-mp4",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "none" => Ok(Self::None),
+            "sidecar-srt" => Ok(Self::SidecarSrt),
+            "sidecar-vtt" => Ok(Self::SidecarVtt),
+            "embed-mp4" => Ok(Self::EmbedMp4),
+            other => Err(format!("Unsupported subtitle mode: {other}.")),
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub const fn requires_ffmpeg(self) -> bool {
+        matches!(self, Self::SidecarSrt | Self::EmbedMp4)
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::SidecarSrt => "Sidecar SRT",
+            Self::SidecarVtt => "Sidecar VTT",
+            Self::EmbedMp4 => "Embed MP4",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleOptions {
+    pub mode: SubtitleMode,
+    #[serde(default)]
+    pub languages: Vec<String>,
+}
+
+impl SubtitleOptions {
+    pub fn is_active(&self) -> bool {
+        self.mode.is_active() && !self.languages.is_empty()
+    }
+
+    pub fn effective_for(&self, output_format: OutputFormat) -> Option<Self> {
+        if output_format.is_audio_only() || !self.is_active() {
+            None
+        } else {
+            Some(self.clone())
+        }
+    }
+
+    pub fn display_label(&self) -> Option<String> {
+        if !self.is_active() {
+            return None;
+        }
+        Some(format!("{} · {}", self.mode.display_name(), self.languages.join(", ")))
+    }
+}
+
+pub fn normalize_subtitle_languages(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 24
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!("Invalid subtitle language code: {trimmed}."));
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_owned());
+            if out.len() > 16 {
+                return Err("Too many subtitle languages selected (max 16).".to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn to_iso639_2_language(lang: &str) -> String {
+    let primary = lang
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mapped = match primary.as_str() {
+        "en" => "eng",
+        "id" => "ind",
+        "ja" => "jpn",
+        "ko" => "kor",
+        "zh" => "zho",
+        "es" => "spa",
+        "fr" => "fra",
+        "de" => "deu",
+        "pt" => "por",
+        "ru" => "rus",
+        "ar" => "ara",
+        "it" => "ita",
+        "th" => "tha",
+        "vi" => "vie",
+        "hi" => "hin",
+        "nl" => "nld",
+        "pl" => "pol",
+        "tr" => "tur",
+        "sv" => "swe",
+        "ms" => "msa",
+        "fil" | "tl" => "tgl",
+        other if other.len() == 3 && other.bytes().all(|b| b.is_ascii_lowercase()) => other,
+        _ => "und",
+    };
+    mapped.to_owned()
+}
+
 impl OutputFormat {
     pub const fn extension(self) -> &'static str {
         match self {
@@ -1305,5 +1443,52 @@ mod tests {
             render_filename_template_with_clip("{title} [{quality}] [{clip}]", "Demo", None, None, None),
             "Demo"
         );
+    }
+
+    #[test]
+    fn subtitle_mode_and_options_validation_and_audio_skip() {
+        assert_eq!(SubtitleMode::parse("none"), Ok(SubtitleMode::None));
+        assert_eq!(SubtitleMode::parse("sidecar-srt"), Ok(SubtitleMode::SidecarSrt));
+        assert_eq!(SubtitleMode::parse("sidecar-vtt"), Ok(SubtitleMode::SidecarVtt));
+        assert_eq!(SubtitleMode::parse("embed-mp4"), Ok(SubtitleMode::EmbedMp4));
+        assert!(SubtitleMode::parse("burn-in").is_err());
+
+        assert!(!SubtitleMode::None.requires_ffmpeg());
+        assert!(!SubtitleMode::SidecarVtt.requires_ffmpeg());
+        assert!(SubtitleMode::SidecarSrt.requires_ffmpeg());
+        assert!(SubtitleMode::EmbedMp4.requires_ffmpeg());
+
+        let langs = normalize_subtitle_languages(&[
+            " en ".into(),
+            "EN".into(),
+            "id-ID".into(),
+            "".into(),
+        ])
+        .unwrap();
+        assert_eq!(langs, vec!["en", "id-ID"]);
+        assert!(normalize_subtitle_languages(&["bad/lang".into()]).is_err());
+
+        let opts = SubtitleOptions {
+            mode: SubtitleMode::EmbedMp4,
+            languages: langs,
+        };
+        assert!(opts.is_active());
+        assert_eq!(opts.display_label().as_deref(), Some("Embed MP4 · en, id-ID"));
+        assert!(opts.effective_for(OutputFormat::Mp4).is_some());
+        assert!(opts.effective_for(OutputFormat::M4a).is_none());
+        assert!(opts.effective_for(OutputFormat::Mp3).is_none());
+    }
+
+    #[test]
+    fn to_iso639_2_maps_common_bcp47_and_fallbacks() {
+        assert_eq!(to_iso639_2_language("en"), "eng");
+        assert_eq!(to_iso639_2_language("en-US"), "eng");
+        assert_eq!(to_iso639_2_language("id_ID"), "ind");
+        assert_eq!(to_iso639_2_language("ja"), "jpn");
+        assert_eq!(to_iso639_2_language("fil"), "tgl");
+        assert_eq!(to_iso639_2_language("tl-PH"), "tgl");
+        assert_eq!(to_iso639_2_language("eng"), "eng");
+        assert_eq!(to_iso639_2_language("xx"), "und");
+        assert_eq!(to_iso639_2_language(""), "und");
     }
 }

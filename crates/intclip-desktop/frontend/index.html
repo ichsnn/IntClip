@@ -692,6 +692,38 @@
             <p id="add-clip-summary" class="clip-summary-note">Leave blank to download the full video. Accepts SS, MM:SS, or HH:MM:SS.</p>
           </div>
         </details>
+
+        <details id="add-sub-details" class="clip-section" hidden>
+          <summary class="clip-summary">
+            <span>Subtitles (optional)</span>
+            <span id="add-sub-badge" class="clip-badge" hidden></span>
+          </summary>
+          <div class="clip-body">
+            <p id="add-sub-audio-note" class="field-hint" hidden>Subtitles are skipped for audio-only exports.</p>
+            <p id="add-sub-ffmpeg-warn" class="info-banner" hidden>
+              FFmpeg is required for SRT conversion or embedding subtitles into MP4. Open <strong>Settings → Engine &amp; Tools</strong> to install FFmpeg.
+            </p>
+            <div class="form-field">
+              <label for="add-sub-mode">Export mode</label>
+              <div class="select-wrap full-width">
+                <select id="add-sub-mode">
+                  <option value="none">None (skip subtitles)</option>
+                  <option value="embed-mp4">Embed into MP4 (mov_text)</option>
+                  <option value="sidecar-srt">Sidecar .srt file(s)</option>
+                  <option value="sidecar-vtt">Sidecar .vtt file(s)</option>
+                </select>
+                <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6"/>
+                </svg>
+              </div>
+            </div>
+            <div class="sub-langs-head">
+              <span class="sub-langs-label">Languages</span>
+              <button id="add-sub-clear" class="subtle-btn compact-btn" type="button">Clear</button>
+            </div>
+            <div id="add-sub-langs" class="sub-langs-list" role="group" aria-label="Subtitle languages"></div>
+          </div>
+        </details>
       </div>
     </div>
 

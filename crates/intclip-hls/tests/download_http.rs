@@ -1,4 +1,4 @@
-use intclip_core::{NetworkRoute, OperationContext, RoutingConfig, SourceAdapter};
+use intclip_core::{NetworkRoute, OperationContext, RoutingConfig, SourceAdapter, SubtitleMode};
 use intclip_hls::{DownloadRequest, HlsAdapter};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -95,6 +95,8 @@ fn download_request(playlist_url: String, output_dir: std::path::PathBuf) -> Dow
         clip_start_seconds: None,
         clip_end_seconds: None,
         clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
     }
 }
 
@@ -836,6 +838,8 @@ fn remuxes_hls_with_explicit_managed_ffmpeg_path() {
         clip_start_seconds: None,
         clip_end_seconds: None,
         clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
     };
     let result = HlsAdapter
         .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1039,6 +1043,8 @@ fn exports_audio_only_m4a_skipping_video_segments() {
         clip_start_seconds: None,
         clip_end_seconds: None,
         clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
     };
     let result = HlsAdapter
         .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1081,6 +1087,8 @@ fn exports_audio_only_mp3_via_ffmpeg_transcode() {
         clip_start_seconds: None,
         clip_end_seconds: None,
         clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
     };
     let result = HlsAdapter
         .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1171,6 +1179,8 @@ fn pause_mid_download_and_resume_skips_completed_segments_and_remuxes_mp4() {
         clip_start_seconds: None,
         clip_end_seconds: None,
         clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
     };
     let mut ctx = direct_context();
     ctx.concurrency = 1;
@@ -1278,6 +1288,8 @@ fn resume_redownloads_truncated_or_missing_segment_file() {
         clip_start_seconds: None,
         clip_end_seconds: None,
         clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
     };
     let mut ctx = direct_context();
     ctx.concurrency = 1;
@@ -1433,6 +1445,8 @@ fn clip_trim_fetches_only_overlapping_segments_and_matches_duration() {
         clip_start_seconds: Some(1.0),
         clip_end_seconds: Some(3.0),
         clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
     };
     let fast_res = HlsAdapter
         .download_to(
@@ -1469,6 +1483,8 @@ fn clip_trim_fetches_only_overlapping_segments_and_matches_duration() {
         clip_start_seconds: Some(1.2),
         clip_end_seconds: Some(2.7),
         clip_accurate: true,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
     };
     let acc_res = HlsAdapter
         .download_to(
@@ -1521,6 +1537,8 @@ fn clip_trim_audio_only_m4a_and_mp3_produces_trimmed_audio() {
             clip_start_seconds: Some(1.0),
             clip_end_seconds: Some(3.0),
             clip_accurate: false,
+            subtitle_mode: SubtitleMode::None,
+            subtitle_languages: Vec::new(),
         };
         let res = HlsAdapter
             .download_to(
@@ -1588,6 +1606,8 @@ fn downloads_bmp_disguised_hls_segments_and_remuxes_playable_mp4() {
         clip_start_seconds: None,
         clip_end_seconds: None,
         clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
     };
     let result = HlsAdapter
         .download_to(
@@ -1633,6 +1653,8 @@ fn download_reports_merging_and_remuxing_phases() {
         clip_start_seconds: None,
         clip_end_seconds: None,
         clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
     };
     let events = Arc::new(Mutex::new(Vec::<(intclip_hls::HlsPhase, u8)>::new()));
     let events_cb = Arc::clone(&events);
@@ -1664,6 +1686,193 @@ fn download_reports_merging_and_remuxing_phases() {
             .any(|(phase, pct)| *phase == intclip_hls::HlsPhase::Remuxing && (95..=99).contains(pct)),
         "expected Remuxing phase in 95..=99, got {recorded:?}"
     );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn subtitles_hls_sidecar_vtt_srt_and_embed_mp4_plus_audio_skip() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let root = output_dir();
+    let mut routes = generate_4s_hls_routes(&root.join("fixture-subs"));
+    let master_m3u8 = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE=\"en\",URI=\"sub-en.m3u8\"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Indonesian\",DEFAULT=NO,AUTOSELECT=YES,LANGUAGE=\"id\",URI=\"sub-id.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=320x240,SUBTITLES=\"subs\"
+media.m3u8
+";
+    let sub_en_m3u8 = "#EXTM3U\n#EXTINF:2,\nen-0.vtt\n#EXTINF:2,\nen-1.vtt\n#EXT-X-ENDLIST\n";
+    let sub_id_m3u8 = "#EXTM3U\n#EXTINF:2,\nid-0.vtt\n#EXT-X-ENDLIST\n";
+    let en_0 = "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nHello\n\n00:00:01.500 --> 00:00:02.500\nShared line\n";
+    let en_1 = "WEBVTT\n\n00:00:01.500 --> 00:00:02.500\nShared line\n\n00:00:02.500 --> 00:00:04.000\nGoodbye\n";
+    let id_0 = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHalo\n";
+
+    routes.insert("/master.m3u8".into(), ("application/vnd.apple.mpegurl", master_m3u8.as_bytes().to_vec()));
+    routes.insert("/sub-en.m3u8".into(), ("application/vnd.apple.mpegurl", sub_en_m3u8.as_bytes().to_vec()));
+    routes.insert("/sub-id.m3u8".into(), ("application/vnd.apple.mpegurl", sub_id_m3u8.as_bytes().to_vec()));
+    routes.insert("/en-0.vtt".into(), ("text/vtt", en_0.as_bytes().to_vec()));
+    routes.insert("/en-1.vtt".into(), ("text/vtt", en_1.as_bytes().to_vec()));
+    routes.insert("/id-0.vtt".into(), ("text/vtt", id_0.as_bytes().to_vec()));
+
+    let (base_url, hits, stop, server) = serve_counting_routes(routes);
+    let master_url = format!("{base_url}/master.m3u8");
+
+    // 1. Fail-closed proxy mode rejects before any subtitle/media network access.
+    let bad_proxy_ctx = OperationContext {
+        routing: RoutingConfig {
+            route: NetworkRoute::Proxy,
+            proxy_url: None,
+        },
+        concurrency: 2,
+    };
+    let proxy_req = DownloadRequest {
+        playlist_url: master_url.clone(),
+        output_dir: root.join("proxy-fail"),
+        file_name: "fail.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::SidecarVtt,
+        subtitle_languages: vec!["en".into()],
+    };
+    assert!(HlsAdapter
+        .download_to(&proxy_req, &bad_proxy_ctx, &AtomicBool::new(false), Arc::new(|_, _| {}))
+        .is_err());
+    assert_eq!(hits.lock().unwrap().len(), 0);
+
+    // 2. Sidecar VTT (en + id) with header and cue deduplication.
+    let vtt_dir = root.join("vtt");
+    let vtt_req = DownloadRequest {
+        playlist_url: master_url.clone(),
+        output_dir: vtt_dir.clone(),
+        file_name: "video-vtt.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::SidecarVtt,
+        subtitle_languages: vec!["en".into(), "id".into()],
+    };
+    let vtt_res = HlsAdapter
+        .download_to(&vtt_req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
+        .unwrap();
+    assert_playable_mp4(&vtt_res.path, true);
+    assert_eq!(vtt_res.subtitle_files.len(), 2);
+    let en_vtt_content = std::fs::read_to_string(vtt_dir.join("video-vtt.en.vtt")).unwrap();
+    assert_eq!(en_vtt_content.matches("WEBVTT").count(), 1);
+    assert_eq!(en_vtt_content.matches("Shared line").count(), 1);
+    let id_vtt_content = std::fs::read_to_string(vtt_dir.join("video-vtt.id.vtt")).unwrap();
+    assert!(id_vtt_content.contains("Halo"));
+
+    // 3. Sidecar SRT (en) via FFmpeg conversion.
+    let srt_dir = root.join("srt");
+    let srt_req = DownloadRequest {
+        playlist_url: master_url.clone(),
+        output_dir: srt_dir.clone(),
+        file_name: "video-srt.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::SidecarSrt,
+        subtitle_languages: vec!["en".into()],
+    };
+    let srt_res = HlsAdapter
+        .download_to(&srt_req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
+        .unwrap();
+    assert_eq!(srt_res.subtitle_files.len(), 1);
+    let en_srt_content = std::fs::read_to_string(srt_dir.join("video-srt.en.srt")).unwrap();
+    assert!(en_srt_content.contains("00:00:00,000 --> 00:00:01,500"), "unexpected srt: {en_srt_content}");
+    assert!(en_srt_content.contains("Goodbye"));
+
+    // 4. Embed into MP4 (mov_text) with eng/ind language tags verified via ffprobe.
+    let embed_dir = root.join("embed");
+    let embed_req = DownloadRequest {
+        playlist_url: master_url.clone(),
+        output_dir: embed_dir.clone(),
+        file_name: "video-embed.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::EmbedMp4,
+        subtitle_languages: vec!["en".into(), "id".into()],
+    };
+    let embed_res = HlsAdapter
+        .download_to(&embed_req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
+        .unwrap();
+    assert_playable_mp4(&embed_res.path, true);
+    assert!(embed_res.subtitle_files.is_empty());
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "s",
+            "-show_entries",
+            "stream=codec_name:stream_tags=language",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&embed_res.path)
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let sub_probe = String::from_utf8_lossy(&probe.stdout);
+    assert!(sub_probe.contains("mov_text"), "expected mov_text track, got: {sub_probe}");
+    assert!(sub_probe.contains("eng"), "expected eng language tag, got: {sub_probe}");
+    assert!(sub_probe.contains("ind"), "expected ind language tag, got: {sub_probe}");
+
+    // 5. Audio-only (m4a) skips subtitle requests and emits no sidecar files.
+    let before_sub_hits = {
+        let h = hits.lock().unwrap();
+        h.get("/sub-en.m3u8").copied().unwrap_or(0)
+            + h.get("/sub-id.m3u8").copied().unwrap_or(0)
+    };
+    let audio_dir = root.join("audio-skip");
+    let audio_req = DownloadRequest {
+        playlist_url: master_url,
+        output_dir: audio_dir.clone(),
+        file_name: "track.m4a".into(),
+        selected_quality_id: Some("audio-m4a".into()),
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::SidecarVtt,
+        subtitle_languages: vec!["en".into(), "id".into()],
+    };
+    let audio_res = HlsAdapter
+        .download_to(&audio_req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
+        .unwrap();
+    assert_audio_only_output(&audio_res.path, "m4a");
+    assert!(audio_res.subtitle_files.is_empty());
+    let after_sub_hits = {
+        let h = hits.lock().unwrap();
+        h.get("/sub-en.m3u8").copied().unwrap_or(0)
+            + h.get("/sub-id.m3u8").copied().unwrap_or(0)
+    };
+    assert_eq!(after_sub_hits, before_sub_hits, "audio-only export must skip subtitle requests");
 
     stop.store(true, Ordering::Relaxed);
     let _ = server.join();

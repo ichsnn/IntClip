@@ -12,6 +12,7 @@
       {
         "label": "main",
         "title": "IntClip",
+        "create": false,
         "width": 980,
         "height": 760,
         "minWidth": 720,

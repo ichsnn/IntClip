@@ -4,8 +4,9 @@ use intclip_core::{
     ClipRange, CoreError, DEFAULT_FILENAME_TEMPLATE, DEFAULT_MAX_CONCURRENT_JOBS,
     DEFAULT_SPEED_LIMIT_KBPS, FifoQueue, MAX_MAX_CONCURRENT_JOBS, MAX_SPEED_LIMIT_KBPS,
     MIN_MAX_CONCURRENT_JOBS, NetworkRoute, OperationContext, OutputFormat, RoutingConfig,
-    SourceAdapter, is_valid_filename_template, render_filename_template_with_clip,
-    sanitize_filename_stem, unique_output_path,
+    SourceAdapter, SubtitleMode, SubtitleOptions, is_valid_filename_template,
+    normalize_subtitle_languages, render_filename_template_with_clip, sanitize_filename_stem,
+    unique_output_path,
 };
 use intclip_hls::{DownloadRequest, HlsAdapter};
 use reqwest::blocking::Client;
@@ -86,6 +87,7 @@ struct DownloadParams {
     browser_headers: SessionHeaders,
     prior_elapsed_ms: u64,
     clip: Option<ClipRange>,
+    subtitles: Option<SubtitleOptions>,
 }
 
 struct PendingTask {
@@ -1230,12 +1232,17 @@ fn inspect_hls_text(
     base_url: &str,
     use_proxy: bool,
     headers: &HashMap<String, HeaderMap>,
-) -> Result<(Vec<Value>, String, Option<f64>), String> {
+) -> Result<(Vec<Value>, String, Option<f64>, Vec<Value>), String> {
     let ctx = context(use_proxy, 8)?;
     let parsed = HlsAdapter.inspect(text, &ctx).map_err(|e| e.message())?;
     let mut duration_secs: Option<f64> = None;
+    let mut subtitles: Vec<Value> = Vec::new();
     let mut qualities = match parsed {
-        intclip_hls::Inspection::Master { qualities, .. } => {
+        intclip_hls::Inspection::Master {
+            qualities,
+            subtitle_renditions,
+            ..
+        } => {
             if let Some(first) = qualities.first() {
                 if let Ok(base) = reqwest::Url::parse(base_url) {
                     if let Ok(variant_url) = base.join(&first.uri) {
@@ -1250,6 +1257,23 @@ fn inspect_hls_text(
                         }
                     }
                 }
+            }
+            let mut seen_sub_langs = HashSet::new();
+            for sub in subtitle_renditions {
+                if sub.uri.is_none() {
+                    continue;
+                }
+                let lang = sub.effective_lang();
+                if !seen_sub_langs.insert(lang.to_ascii_lowercase()) {
+                    continue;
+                }
+                subtitles.push(json!({
+                    "lang": lang,
+                    "label": sub.display_label(),
+                    "source": "hls",
+                    "isDefault": sub.is_default,
+                    "forced": sub.forced
+                }));
             }
             qualities
                 .into_iter()
@@ -1296,7 +1320,7 @@ fn inspect_hls_text(
         "height": 0,
         "format": "mp3"
     }));
-    Ok((qualities, selected, duration_secs))
+    Ok((qualities, selected, duration_secs, subtitles))
 }
 
 fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
@@ -1317,14 +1341,15 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
     let result: Result<Value, String> = (|| {
         if web::is_m3u8_url(url) {
             let (text, final_url) = fetch_playlist(url, use_proxy, &headers)?;
-            let (q, selected, duration_secs) =
+            let (q, selected, duration_secs, subtitles) =
                 inspect_hls_text(&text, &final_url, use_proxy, &headers)?;
             return Ok(json!({
                 "sourceType": "hls",
                 "resolvedUrl": final_url,
                 "durationSecs": duration_secs,
                 "qualities": q,
-                "selectedId": selected
+                "selectedId": selected,
+                "subtitles": subtitles
             }));
         }
 
@@ -1334,19 +1359,20 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
                 Err(e) => return Err(fallback_err.unwrap_or(e)),
             };
             if web::is_hls_body(&text) {
-                let (q, selected, duration_secs) =
+                let (q, selected, duration_secs, subtitles) =
                     inspect_hls_text(&text, &final_url, use_proxy, &headers)?;
                 return Ok(json!({
                     "sourceType": "hls",
                     "resolvedUrl": final_url,
                     "durationSecs": duration_secs,
                     "qualities": q,
-                    "selectedId": selected
+                    "selectedId": selected,
+                    "subtitles": subtitles
                 }));
             }
             if let Some(found) = web::extract_hls_from_html(&text, &final_url) {
                 let (hls_text, resolved) = fetch_playlist(&found.m3u8_url, use_proxy, &headers)?;
-                let (q, selected, duration_secs) =
+                let (q, selected, duration_secs, subtitles) =
                     inspect_hls_text(&hls_text, &resolved, use_proxy, &headers)?;
                 let thumbnail = found.poster_url.as_deref().and_then(|poster| {
                     let client = request_client(use_proxy, 10).ok()?;
@@ -1359,7 +1385,8 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
                     "thumbnail": thumbnail,
                     "durationSecs": duration_secs,
                     "qualities": q,
-                    "selectedId": selected
+                    "selectedId": selected,
+                    "subtitles": subtitles
                 }));
             }
             Err(fallback_err.unwrap_or_else(|| {
@@ -1379,7 +1406,8 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
                         "extractor": info.extractor,
                         "durationSecs": info.duration_secs,
                         "qualities": info.qualities,
-                        "selectedId": info.selected_id
+                        "selectedId": info.selected_id,
+                        "subtitles": info.subtitles
                     }));
                 }
                 Err(ytdlp_err) => try_html_or_hls(Some(ytdlp_err)),
@@ -1648,6 +1676,48 @@ fn clip_range_from_job(job: &Value) -> Option<ClipRange> {
     .flatten()
 }
 
+fn parse_subtitle_options_from_payload(p: &Value) -> Result<Option<SubtitleOptions>, String> {
+    let mode = match p.get("subtitleMode") {
+        None | Some(Value::Null) => SubtitleMode::None,
+        Some(Value::String(raw)) => SubtitleMode::parse(raw)?,
+        Some(_) => return Err("subtitleMode must be a string.".into()),
+    };
+    let raw_langs: Vec<String> = match p.get("subtitleLanguages") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Some(_) => return Err("subtitleLanguages must be an array of strings.".into()),
+    };
+    let languages = normalize_subtitle_languages(&raw_langs)?;
+    let opts = SubtitleOptions { mode, languages };
+    if opts.is_active() {
+        Ok(Some(opts))
+    } else {
+        Ok(None)
+    }
+}
+
+fn subtitle_options_from_job(job: &Value) -> Option<SubtitleOptions> {
+    let mode = job["subtitleMode"]
+        .as_str()
+        .and_then(|s| SubtitleMode::parse(s).ok())?;
+    let raw_langs: Vec<String> = job["subtitleLanguages"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let languages = normalize_subtitle_languages(&raw_langs).ok()?;
+    let opts = SubtitleOptions { mode, languages };
+    opts.is_active().then_some(opts)
+}
+
 fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io::Result<()> {
     let Some(url) = p["url"].as_str() else {
         return response(
@@ -1686,6 +1756,18 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let output_format = OutputFormat::from_quality_id(quality_id.as_deref());
+    let raw_subtitles = match parse_subtitle_options_from_payload(p) {
+        Ok(s) => s,
+        Err(e) => return response(stream, 400, json!({"error": e})),
+    };
+    let subtitles = raw_subtitles.and_then(|s| s.effective_for(output_format));
+    if subtitles.as_ref().is_some_and(|s| s.mode.requires_ffmpeg()) && web::find_ffmpeg().is_none() {
+        return response(
+            stream,
+            400,
+            json!({"error":"FFmpeg is required for SRT conversion or embedding subtitles into MP4. Open Settings -> Engine & Tools to install FFmpeg, or add it to PATH."}),
+        );
+    }
     let output_dir = p["outputDir"]
         .as_str()
         .map(str::trim)
@@ -1739,6 +1821,10 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         "clipEndSeconds": clip.and_then(|c| c.end_seconds),
         "clipAccurate": clip.is_some_and(|c| c.accurate),
         "clipLabel": clip_label,
+        "subtitleMode": subtitles.as_ref().map_or("none", |s| s.mode.as_str()),
+        "subtitleLanguages": subtitles.as_ref().map(|s| s.languages.clone()).unwrap_or_default(),
+        "subtitleLabel": subtitles.as_ref().and_then(SubtitleOptions::display_label),
+        "subtitleFiles": [],
         "createdAt": now_ts,
         "updatedAt": now_ts,
         "startedAt": null,
@@ -1781,6 +1867,7 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
             browser_headers: parsed_headers,
             prior_elapsed_ms: 0,
             clip,
+            subtitles,
         },
         control: RunControl::new(),
     };
@@ -1839,6 +1926,7 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
     let quality_token = compact_quality_token(quality_id.as_deref(), quality_label.as_deref());
     let date_token = utc_date_iso();
     let clip = clip_range_from_job(job);
+    let subtitles = subtitle_options_from_job(job).and_then(|s| s.effective_for(output_format));
     let clip_token = clip.and_then(|c| c.filename_token());
     let templated_stem = render_filename_template_with_clip(
         &template,
@@ -1908,6 +1996,7 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
             browser_headers: headers,
             prior_elapsed_ms: 0,
             clip,
+            subtitles,
         },
         control: RunControl::new(),
     };
@@ -2064,6 +2153,7 @@ fn prepare_resume_task(
     app.reserved_outputs.lock().unwrap().insert(res_key.clone());
 
     let clip = clip_range_from_job(job);
+    let subtitles = subtitle_options_from_job(job).and_then(|s| s.effective_for(output_format));
     let prior_elapsed_ms = job["elapsedMs"].as_u64().unwrap_or(0);
     job["status"] = json!("queued");
     job["phase"] = json!("queued");
@@ -2100,6 +2190,7 @@ fn prepare_resume_task(
             browser_headers: resolved_headers,
             prior_elapsed_ms,
             clip,
+            subtitles,
         },
         control: RunControl::new(),
     };
@@ -2229,6 +2320,7 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                 proxy_url.as_deref(),
                 Some(&partial_dir),
                 params.clip.as_ref(),
+                params.subtitles.as_ref(),
                 &cancel,
                 &pause,
                 {
@@ -2301,6 +2393,12 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                 size_bytes: out_res.size_bytes,
                 downloaded_bytes: out_res.downloaded_bytes,
                 selected_quality_label: Some(out_res.quality_label),
+                subtitle_files: out_res.subtitle_files,
+                subtitle_languages: params
+                    .subtitles
+                    .as_ref()
+                    .map(|s| s.languages.clone())
+                    .unwrap_or_default(),
             });
         }
         let req = DownloadRequest {
@@ -2314,6 +2412,15 @@ fn run_download(task: PendingTask, app: Arc<App>) {
             clip_start_seconds: params.clip.and_then(|c| c.start_seconds),
             clip_end_seconds: params.clip.and_then(|c| c.end_seconds),
             clip_accurate: params.clip.is_some_and(|c| c.accurate),
+            subtitle_mode: params
+                .subtitles
+                .as_ref()
+                .map_or(SubtitleMode::None, |s| s.mode),
+            subtitle_languages: params
+                .subtitles
+                .as_ref()
+                .map(|s| s.languages.clone())
+                .unwrap_or_default(),
         };
         let session_base_bytes = Arc::new(Mutex::new(None::<u64>));
         let last_phase_persist = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(5)));
@@ -2502,6 +2609,10 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                 job["elapsedMs"] = json!(total_elapsed_ms);
                 job["output"] = json!({"path":r.path,"sizeBytes":r.size_bytes});
                 job["qualityLabel"] = json!(r.selected_quality_label);
+                job["subtitleFiles"] = json!(r.subtitle_files);
+                if !r.subtitle_languages.is_empty() {
+                    job["subtitleLanguages"] = json!(r.subtitle_languages);
+                }
                 job["error"] = Value::Null;
                 job["finishedAt"] = json!(now());
                 println!(
@@ -3477,6 +3588,7 @@ mod tests {
                     browser_headers: HashMap::new(),
                     prior_elapsed_ms: 0,
                     clip: None,
+                    subtitles: None,
                 },
                 control: RunControl::new(),
             }
@@ -3845,6 +3957,7 @@ mod tests {
                     browser_headers: HashMap::new(),
                     prior_elapsed_ms: 0,
                     clip: None,
+                    subtitles: None,
                 },
                 control: RunControl::new(),
             };
@@ -4072,5 +4185,89 @@ mod tests {
             format_windows_explorer_select_arg(Path::new(r"\\?\C:/Downloads/my video.mp4")),
             r#"/select,"C:\Downloads\my video.mp4""#
         );
+    }
+
+    #[test]
+    fn subtitle_payload_validation_audio_skip_and_retry_resume_preservation() {
+        let parsed = parse_subtitle_options_from_payload(&json!({
+            "subtitleMode": "embed-mp4",
+            "subtitleLanguages": ["en", "id", "EN"]
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.mode, SubtitleMode::EmbedMp4);
+        assert_eq!(parsed.languages, vec!["en", "id"]);
+        assert!(parsed.effective_for(OutputFormat::Mp4).is_some());
+        assert!(parsed.effective_for(OutputFormat::M4a).is_none());
+        assert!(parsed.effective_for(OutputFormat::Mp3).is_none());
+
+        assert!(parse_subtitle_options_from_payload(&json!({
+            "subtitleMode": "invalid-mode",
+            "subtitleLanguages": ["en"]
+        }))
+        .is_err());
+
+        let root = std::env::temp_dir().join(format!(
+            "intclip-sub-meta-{}",
+            now_nanos()
+        ));
+        let job_dir = root.join("jobs");
+        let out_dir = root.join("out");
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let job_id = "abcd-1234";
+        let job = json!({
+            "id": job_id,
+            "sourceType": "hls",
+            "status": "paused",
+            "phase": "paused",
+            "sourceUrl": "https://example.test/master.m3u8",
+            "selectedQualityId": "1080p",
+            "fileName": "video.mp4",
+            "outputName": "video",
+            "subtitleMode": "sidecar-srt",
+            "subtitleLanguages": ["en", "id"],
+            "subtitleLabel": "Sidecar SRT · en, id",
+            "concurrency": 4,
+            "useProxy": false,
+            "elapsedMs": 100
+        });
+        persist(&job_dir, &job).unwrap();
+
+        let app = load_app(
+            root.clone(),
+            job_dir,
+            out_dir.clone(),
+            EngineSettings {
+                output_dir: out_dir,
+                custom_output_dir: None,
+                max_concurrent_jobs: 2,
+                speed_limit_kbps: 0,
+                filename_template: DEFAULT_FILENAME_TEMPLATE.into(),
+            },
+            &root,
+        )
+        .unwrap();
+        let (resume_task, _) = prepare_resume_task(&app, job_id, &json!({})).unwrap();
+        assert_eq!(
+            resume_task.params.subtitles,
+            Some(SubtitleOptions {
+                mode: SubtitleMode::SidecarSrt,
+                languages: vec!["en".into(), "id".into()],
+            })
+        );
+
+        app.jobs.lock().unwrap().get_mut(job_id).unwrap()["status"] = json!("error");
+        let (retry_task, _) = prepare_retry_task(&app, job_id).unwrap();
+        assert_eq!(
+            retry_task.params.subtitles,
+            Some(SubtitleOptions {
+                mode: SubtitleMode::SidecarSrt,
+                languages: vec!["en".into(), "id".into()],
+            })
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

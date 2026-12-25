@@ -1,4 +1,4 @@
-use intclip_core::{ClipRange, OutputFormat};
+use intclip_core::{ClipRange, OutputFormat, SubtitleMode, SubtitleOptions};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -19,6 +19,7 @@ pub struct WebInspect {
     pub duration_secs: Option<f64>,
     pub qualities: Vec<Value>,
     pub selected_id: String,
+    pub subtitles: Vec<Value>,
 }
 
 pub struct HtmlExtraction {
@@ -40,6 +41,7 @@ pub struct WebDownloadOutput {
     pub size_bytes: u64,
     pub downloaded_bytes: u64,
     pub quality_label: String,
+    pub subtitle_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,6 +246,7 @@ pub fn inspect_ytdlp(
     let thumbnail = thumb_url.and_then(|t| fetch_thumbnail_data_url(client, t));
 
     let (qualities, selected_id) = build_quality_options(&meta);
+    let subtitles = extract_ytdlp_subtitles(&meta);
 
     Ok(WebInspect {
         title,
@@ -252,7 +255,113 @@ pub fn inspect_ytdlp(
         duration_secs,
         qualities,
         selected_id,
+        subtitles,
     })
+}
+
+pub fn extract_ytdlp_subtitles(meta: &Value) -> Vec<Value> {
+    let mut manual = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(obj) = meta["subtitles"].as_object() {
+        for (lang, tracks) in obj {
+            let lang = lang.trim();
+            if lang.is_empty() || lang.eq_ignore_ascii_case("live_chat") {
+                continue;
+            }
+            let key = lang.to_ascii_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
+            let name = tracks
+                .as_array()
+                .and_then(|arr| arr.iter().find_map(|t| t["name"].as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(lang);
+            manual.push((
+                lang.to_owned(),
+                json!({
+                    "lang": lang,
+                    "label": name,
+                    "source": "manual",
+                    "isDefault": false,
+                    "forced": false
+                }),
+            ));
+        }
+    }
+    manual.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+
+    let mut auto = Vec::new();
+    if let Some(obj) = meta["automatic_captions"].as_object() {
+        for (lang, tracks) in obj {
+            let lang = lang.trim();
+            if lang.is_empty() || lang.eq_ignore_ascii_case("live_chat") {
+                continue;
+            }
+            let key = lang.to_ascii_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
+            let name = tracks
+                .as_array()
+                .and_then(|arr| arr.iter().find_map(|t| t["name"].as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(lang);
+            auto.push((
+                lang.to_owned(),
+                json!({
+                    "lang": lang,
+                    "label": name,
+                    "source": "auto",
+                    "isDefault": false,
+                    "forced": false
+                }),
+            ));
+        }
+    }
+    const PRIORITY: &[&str] = &["en", "en-orig", "id", "ja", "ko", "zh-hans", "zh-hant", "es", "fr", "de", "pt", "ru"];
+    auto.sort_by(|a, b| {
+        let rank = |s: &str| {
+            let lc = s.to_ascii_lowercase();
+            PRIORITY.iter().position(|p| *p == lc).unwrap_or(usize::MAX)
+        };
+        rank(&a.0)
+            .cmp(&rank(&b.0))
+            .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+    });
+    auto.truncate(30);
+
+    let mut out: Vec<Value> = manual.into_iter().map(|(_, v)| v).collect();
+    out.extend(auto.into_iter().map(|(_, v)| v));
+    out
+}
+
+fn collect_sidecar_subtitles(out_path: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(stem)) = (out_path.parent(), out_path.file_stem()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}.", stem.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if name.starts_with(&prefix) && (lower.ends_with(".vtt") || lower.ends_with(".srt")) {
+            found.push(path);
+        }
+    }
+    found.sort();
+    found
 }
 
 pub fn quality_label_for(quality_id: Option<&str>) -> String {
@@ -324,6 +433,7 @@ fn build_ytdlp_download_args(
     proxy_url: Option<&str>,
     partial_dir: Option<&Path>,
     clip: Option<&ClipRange>,
+    subtitles: Option<&SubtitleOptions>,
 ) -> Result<Vec<std::ffi::OsString>, String> {
     let fragments = concurrency.clamp(1, 16).to_string();
     let mut args: Vec<std::ffi::OsString> = [
@@ -381,6 +491,34 @@ fn build_ytdlp_download_args(
             args.push("--force-keyframes-at-cuts".into());
         }
     }
+    if let Some(subs) = subtitles.and_then(|s| s.effective_for(output_format)) {
+        args.push("--write-subs".into());
+        args.push("--write-auto-subs".into());
+        args.push("--sub-langs".into());
+        args.push(subs.languages.join(",").into());
+        match subs.mode {
+            SubtitleMode::SidecarVtt => {
+                args.push("--sub-format".into());
+                args.push("vtt/best".into());
+                if ffmpeg_path.is_some() {
+                    args.push("--convert-subs".into());
+                    args.push("vtt".into());
+                }
+            }
+            SubtitleMode::SidecarSrt => {
+                args.push("--sub-format".into());
+                args.push("srt/vtt/best".into());
+                args.push("--convert-subs".into());
+                args.push("srt".into());
+            }
+            SubtitleMode::EmbedMp4 => {
+                args.push("--embed-subs".into());
+                args.push("--sub-format".into());
+                args.push("vtt/srt/best".into());
+            }
+            SubtitleMode::None => {}
+        }
+    }
     if use_proxy {
         let proxy = proxy_url
             .filter(|s| !s.is_empty())
@@ -433,6 +571,7 @@ pub fn download_ytdlp(
     proxy_url: Option<&str>,
     partial_dir: Option<&Path>,
     clip: Option<&ClipRange>,
+    subtitles: Option<&SubtitleOptions>,
     cancel: &Arc<AtomicBool>,
     pause: &Arc<AtomicBool>,
     on_progress: impl Fn(WebProgress) + Send + Sync + 'static,
@@ -464,6 +603,12 @@ pub fn download_ytdlp(
             "FFmpeg is required for clip trimming. Open Settings -> Engine & Tools to install FFmpeg, or add it to PATH.".to_owned(),
         ));
     }
+    let effective_subs = subtitles.and_then(|s| s.effective_for(output_format));
+    if effective_subs.as_ref().is_some_and(|s| s.mode.requires_ffmpeg()) && ffmpeg.is_none() {
+        return Err(WebDownloadError::Failed(
+            "FFmpeg is required for SRT conversion or embedding subtitles into MP4. Open Settings -> Engine & Tools to install FFmpeg, or add it to PATH.".to_owned(),
+        ));
+    }
     let args = build_ytdlp_download_args(
         url,
         out_path,
@@ -476,6 +621,7 @@ pub fn download_ytdlp(
         proxy_url,
         partial_dir,
         clip,
+        effective_subs.as_ref(),
     )
     .map_err(WebDownloadError::Failed)?;
 
@@ -591,12 +737,21 @@ pub fn download_ytdlp(
         let _ = std::fs::remove_dir_all(pdir);
     }
     let downloaded_bytes = (*last_bytes.lock().unwrap()).max(size_bytes);
+    let subtitle_files = if effective_subs
+        .as_ref()
+        .is_some_and(|s| matches!(s.mode, SubtitleMode::SidecarVtt | SubtitleMode::SidecarSrt))
+    {
+        collect_sidecar_subtitles(out_path)
+    } else {
+        Vec::new()
+    };
 
     Ok(WebDownloadOutput {
         path: out_path.to_path_buf(),
         size_bytes,
         downloaded_bytes,
         quality_label: label,
+        subtitle_files,
     })
 }
 
@@ -1140,6 +1295,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         let pos = args_with
@@ -1157,6 +1313,7 @@ mod tests {
             None,
             0,
             false,
+            None,
             None,
             None,
             None,
@@ -1181,6 +1338,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         let pos = limited
@@ -1198,6 +1356,7 @@ mod tests {
             None,
             0,
             false,
+            None,
             None,
             None,
             None,
@@ -1221,6 +1380,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(m4a.iter().any(|a| a == "-x"));
@@ -1240,6 +1400,7 @@ mod tests {
             None,
             0,
             false,
+            None,
             None,
             None,
             None,
@@ -1268,6 +1429,7 @@ mod tests {
             None,
             Some(&partial),
             None,
+            None,
         )
         .unwrap();
         assert!(args.iter().any(|a| a == "--continue"));
@@ -1293,6 +1455,7 @@ mod tests {
             false,
             None,
             Some(&partial),
+            None,
             None,
         )
         .unwrap();
@@ -1322,6 +1485,7 @@ mod tests {
             None,
             None,
             Some(&fast),
+            None,
         )
         .unwrap();
         let pos = args_fast
@@ -1348,6 +1512,7 @@ mod tests {
             None,
             None,
             Some(&accurate),
+            None,
         )
         .unwrap();
         assert!(args_acc.iter().any(|a| a == "--force-keyframes-at-cuts"));
@@ -1369,6 +1534,7 @@ mod tests {
             None,
             None,
             Some(&start_only),
+            None,
         )
         .unwrap();
         let pos = args_start.iter().position(|a| a == "--download-sections").unwrap();
@@ -1391,6 +1557,7 @@ mod tests {
             None,
             None,
             Some(&end_only),
+            None,
         )
         .unwrap();
         let pos = args_end.iter().position(|a| a == "--download-sections").unwrap();
@@ -1408,9 +1575,102 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(!args_none.iter().any(|a| a == "--download-sections"));
         assert!(!args_none.iter().any(|a| a == "--force-keyframes-at-cuts"));
+    }
+
+    #[test]
+    fn extract_ytdlp_subtitles_parses_manual_and_auto_and_skips_live_chat() {
+        let meta = json!({
+            "subtitles": {
+                "en": [{ "ext": "vtt", "name": "English" }],
+                "live_chat": [{ "ext": "json" }]
+            },
+            "automatic_captions": {
+                "en": [{ "ext": "vtt", "name": "English (auto)" }],
+                "id": [{ "ext": "vtt", "name": "Indonesian" }],
+                "live_chat": [{ "ext": "json" }]
+            }
+        });
+        let subs = extract_ytdlp_subtitles(&meta);
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0]["lang"], "en");
+        assert_eq!(subs[0]["source"], "manual");
+        assert_eq!(subs[0]["label"], "English");
+        assert_eq!(subs[1]["lang"], "id");
+        assert_eq!(subs[1]["source"], "auto");
+    }
+
+    #[test]
+    fn ytdlp_download_args_include_subtitle_flags_and_skip_audio_only() {
+        let out = PathBuf::from(r"C:\Downloads\video.mp4");
+        let ffmpeg = PathBuf::from(r"C:\Tools\ffmpeg.exe");
+        let srt = SubtitleOptions {
+            mode: SubtitleMode::SidecarSrt,
+            languages: vec!["en".into(), "id".into()],
+        };
+        let srt_args = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            Some(&ffmpeg),
+            0,
+            false,
+            None,
+            None,
+            None,
+            Some(&srt),
+        )
+        .unwrap();
+        assert!(srt_args.iter().any(|a| a == "--write-subs"));
+        assert!(srt_args.iter().any(|a| a == "--write-auto-subs"));
+        let langs_pos = srt_args.iter().position(|a| a == "--sub-langs").unwrap();
+        assert_eq!(srt_args[langs_pos + 1], "en,id");
+        let conv_pos = srt_args.iter().position(|a| a == "--convert-subs").unwrap();
+        assert_eq!(srt_args[conv_pos + 1], "srt");
+
+        let embed = SubtitleOptions {
+            mode: SubtitleMode::EmbedMp4,
+            languages: vec!["en".into()],
+        };
+        let embed_args = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            Some(&ffmpeg),
+            0,
+            false,
+            None,
+            None,
+            None,
+            Some(&embed),
+        )
+        .unwrap();
+        assert!(embed_args.iter().any(|a| a == "--embed-subs"));
+
+        let audio_args = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &PathBuf::from(r"C:\Downloads\audio.m4a"),
+            "bestaudio",
+            OutputFormat::M4a,
+            4,
+            Some(&ffmpeg),
+            0,
+            false,
+            None,
+            None,
+            None,
+            Some(&embed),
+        )
+        .unwrap();
+        assert!(!audio_args.iter().any(|a| a == "--write-subs"));
+        assert!(!audio_args.iter().any(|a| a == "--embed-subs"));
     }
 }

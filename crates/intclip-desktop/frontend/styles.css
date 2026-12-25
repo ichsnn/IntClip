@@ -1717,6 +1717,77 @@ dialog.tools-dialog { width: min(500px, 94vw); }
   .settings-content { padding: 16px; }
 }
 
+/* Subtitle selector inside Add dialog */
+.sub-langs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sub-langs-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dim);
+}
+.sub-langs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 128px;
+  overflow-y: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg);
+}
+.sub-lang-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--text);
+  cursor: pointer;
+  padding: 2px 0;
+}
+.sub-lang-item input {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex: none;
+}
+.sub-lang-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sub-lang-tag {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 10px;
+  color: var(--faint);
+  flex: none;
+}
+.sub-source-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--accent);
+  background: rgba(56, 189, 248, .12);
+  border: 1px solid rgba(56, 189, 248, .28);
+  border-radius: 99px;
+  padding: 1px 6px;
+  flex: none;
+}
+.sub-source-badge[data-source="auto"] {
+  color: var(--dim);
+  background: var(--panel-2);
+  border-color: var(--line);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .details,
   button,

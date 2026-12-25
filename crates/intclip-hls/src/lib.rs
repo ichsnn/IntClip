@@ -1,4 +1,7 @@
-use intclip_core::{ClipRange, CoreError, OperationContext, OutputFormat, SourceAdapter};
+use intclip_core::{
+    ClipRange, CoreError, OperationContext, OutputFormat, SourceAdapter, SubtitleMode,
+    to_iso639_2_language,
+};
 use reqwest::blocking::Client;
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -33,6 +36,8 @@ pub struct Quality {
     pub height: Option<u32>,
     pub codecs: Option<String>,
     pub audio_group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitles_group_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +47,47 @@ pub struct AudioRendition {
     pub uri: Option<String>,
     pub is_default: bool,
     pub autoselect: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleRendition {
+    pub group_id: Option<String>,
+    pub language: Option<String>,
+    pub name: Option<String>,
+    pub uri: Option<String>,
+    pub is_default: bool,
+    pub autoselect: bool,
+    pub forced: bool,
+}
+
+impl SubtitleRendition {
+    pub fn effective_lang(&self) -> String {
+        if let Some(lang) = self.language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return lang.to_owned();
+        }
+        if let Some(name) = self.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let clean: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(24)
+                .collect();
+            if !clean.is_empty() {
+                return clean.to_ascii_lowercase();
+            }
+        }
+        "und".to_owned()
+    }
+
+    pub fn display_label(&self) -> String {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.language.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or("Subtitle")
+            .to_owned()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -189,6 +235,8 @@ pub struct DownloadRequest {
     pub clip_start_seconds: Option<f64>,
     pub clip_end_seconds: Option<f64>,
     pub clip_accurate: bool,
+    pub subtitle_mode: SubtitleMode,
+    pub subtitle_languages: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -201,6 +249,10 @@ pub struct HlsCheckpoint {
     pub clip_start_seconds: Option<f64>,
     pub clip_end_seconds: Option<f64>,
     pub clip_accurate: bool,
+    #[serde(default)]
+    pub subtitle_mode: SubtitleMode,
+    #[serde(default)]
+    pub subtitle_languages: Vec<String>,
     pub total_segments: usize,
     pub completed_indices: Vec<usize>,
     pub segment_sizes: BTreeMap<usize, u64>,
@@ -213,6 +265,8 @@ pub struct DownloadResult {
     pub size_bytes: u64,
     pub downloaded_bytes: u64,
     pub selected_quality_label: Option<String>,
+    pub subtitle_files: Vec<PathBuf>,
+    pub subtitle_languages: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -237,6 +291,8 @@ pub enum Inspection {
     Master {
         qualities: Vec<Quality>,
         audio_renditions: Vec<AudioRendition>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        subtitle_renditions: Vec<SubtitleRendition>,
     },
     Media(MediaPlaylist),
 }
@@ -408,10 +464,11 @@ impl HlsAdapter {
         let output_format = OutputFormat::from_quality_id(request.selected_quality_id.as_deref());
         let is_audio_only = output_format.is_audio_only();
 
-        let (mut quality, mut video_playlist_url, mut audio_playlist_url) = match master {
+        let (mut quality, mut video_playlist_url, mut audio_playlist_url, mut subtitle_candidates) = match master {
             Inspection::Master {
                 qualities,
                 audio_renditions,
+                subtitle_renditions,
             } => {
                 let quality = if is_audio_only {
                     // Prefer a variant carrying a separate audio rendition so we can skip video segments.
@@ -442,7 +499,23 @@ impl HlsAdapter {
                 let audio = default_audio_for_quality(&quality, &audio_renditions)
                     .map(|uri| resolve_url(&master_url, &uri))
                     .transpose()?;
-                (Some(quality), video, audio)
+                let subs = if !is_audio_only && request.subtitle_mode.is_active() && !request.subtitle_languages.is_empty() {
+                    select_subtitle_renditions(
+                        &subtitle_renditions,
+                        quality.subtitles_group_id.as_deref(),
+                        &request.subtitle_languages,
+                    )
+                    .into_iter()
+                    .filter_map(|sub| {
+                        let raw_uri = sub.uri.as_deref()?;
+                        let resolved = resolve_url(&master_url, raw_uri).ok()?;
+                        Some((sub, resolved))
+                    })
+                    .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                (Some(quality), video, audio, subs)
             }
             Inspection::Media(_) => {
                 if !is_audio_only
@@ -453,7 +526,7 @@ impl HlsAdapter {
                 {
                     return Err(HlsError::NoSelectableQuality);
                 }
-                (None, request.playlist_url.clone(), None)
+                (None, request.playlist_url.clone(), None, Vec::new())
             }
         };
 
@@ -471,6 +544,7 @@ impl HlsAdapter {
             if let Inspection::Master {
                 qualities,
                 audio_renditions,
+                subtitle_renditions,
             } = parse_playlist(&video_text)?
             {
                 let nested_quality = if is_audio_only {
@@ -499,6 +573,24 @@ impl HlsAdapter {
                         default_audio_for_quality(&nested_quality, &audio_renditions)
                             .map(|uri| resolve_url(&video_url, &uri))
                             .transpose()?;
+                }
+                if subtitle_candidates.is_empty()
+                    && !is_audio_only
+                    && request.subtitle_mode.is_active()
+                    && !request.subtitle_languages.is_empty()
+                {
+                    subtitle_candidates = select_subtitle_renditions(
+                        &subtitle_renditions,
+                        nested_quality.subtitles_group_id.as_deref(),
+                        &request.subtitle_languages,
+                    )
+                    .into_iter()
+                    .filter_map(|sub| {
+                        let raw_uri = sub.uri.as_deref()?;
+                        let resolved = resolve_url(&video_url, raw_uri).ok()?;
+                        Some((sub, resolved))
+                    })
+                    .collect();
                 }
                 video_playlist_url = resolve_url(&video_url, &nested_quality.uri)?;
                 video_url = reqwest::Url::parse(&video_playlist_url)
@@ -558,11 +650,13 @@ impl HlsAdapter {
             quality_label,
             video,
             audio,
+            subtitle_candidates,
             output_format,
             clip_range,
             &work_dir,
             use_persistent_partial,
             browser_headers,
+            &client,
         );
         if !use_persistent_partial {
             let _ = fs::remove_dir_all(&work_dir);
@@ -593,20 +687,34 @@ impl HlsAdapter {
         quality_label: Option<String>,
         video: Option<(MediaPlaylist, reqwest::Url)>,
         audio: Option<(MediaPlaylist, reqwest::Url)>,
+        subtitle_candidates: Vec<(SubtitleRendition, String)>,
         output_format: OutputFormat,
         clip_range: Option<ClipRange>,
         work_dir: &Path,
         use_persistent_partial: bool,
         browser_headers: &HashMap<String, HeaderMap>,
+        sync_client: &Client,
     ) -> Result<DownloadResult, HlsError> {
         let clip_start = clip_range.and_then(|c| c.start_seconds);
         let clip_end = clip_range.and_then(|c| c.end_seconds);
         let clip_accurate = clip_range.is_some_and(|c| c.accurate);
+        let effective_sub_mode = if output_format.is_audio_only() {
+            SubtitleMode::None
+        } else {
+            request.subtitle_mode
+        };
+        let effective_sub_langs = if effective_sub_mode.is_active() {
+            request.subtitle_languages.as_slice()
+        } else {
+            &[]
+        };
 
         let checksum = compute_manifest_checksum(
             output_format.extension(),
             request.selected_quality_id.as_deref(),
             clip_range,
+            effective_sub_mode,
+            effective_sub_langs,
             video.as_ref(),
             audio.as_ref(),
         );
@@ -702,6 +810,8 @@ impl HlsAdapter {
             clip_start_seconds: clip_start,
             clip_end_seconds: clip_end,
             clip_accurate,
+            subtitle_mode: effective_sub_mode,
+            subtitle_languages: effective_sub_langs.to_vec(),
             total_segments: task_count,
             completed_indices: sorted_completed,
             segment_sizes,
@@ -971,6 +1081,58 @@ impl HlsAdapter {
             && (clip_accurate || output_format == OutputFormat::Mp3)
             && shared_segment_origin;
 
+        // Fetch & merge requested HLS WebVTT subtitle tracks (skipped for audio-only outputs).
+        let mut prepared_subs: Vec<(String, String, PathBuf)> = Vec::new();
+        if effective_sub_mode.is_active() && !subtitle_candidates.is_empty() {
+            let sub_shift_start = if effective_sub_mode == SubtitleMode::EmbedMp4 && use_output_seek {
+                common_first_start
+            } else {
+                effective_start
+            };
+            let sub_clip_end = if effective_sub_mode == SubtitleMode::EmbedMp4 && use_output_seek {
+                None
+            } else {
+                effective_end
+            };
+            for (sub_idx, (rendition, sub_playlist_url)) in subtitle_candidates.iter().enumerate() {
+                if let Some(err) = stop_error(cancelled, paused) {
+                    return Err(err);
+                }
+                let sub_text = fetch_text(sync_client, sub_playlist_url, browser_headers)?;
+                let sub_base = reqwest::Url::parse(sub_playlist_url)
+                    .map_err(|error| HlsError::Network(error.to_string()))?;
+                let Inspection::Media(sub_media) = parse_playlist(&sub_text)? else {
+                    continue;
+                };
+                if sub_media.segments.is_empty() {
+                    continue;
+                }
+                let sub_kept = prune_media_segments(&sub_media.segments, clip_start, clip_end)
+                    .map(|p| p.kept_indices)
+                    .unwrap_or_else(|_| (0..sub_media.segments.len()).collect());
+                let mut seg_texts = Vec::with_capacity(sub_kept.len());
+                for seg_idx in sub_kept {
+                    if let Some(err) = stop_error(cancelled, paused) {
+                        return Err(err);
+                    }
+                    let seg_url = resolve_url(&sub_base, &sub_media.segments[seg_idx].uri)?;
+                    let raw_bytes = fetch_bytes(sync_client, &seg_url)?;
+                    seg_texts.push(String::from_utf8_lossy(&raw_bytes).into_owned());
+                }
+                let seg_refs: Vec<&str> = seg_texts.iter().map(String::as_str).collect();
+                let merged = merge_webvtt_segments(&seg_refs, sub_shift_start, sub_clip_end);
+                let lang = rendition.effective_lang();
+                let safe_lang: String = lang
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                let safe_lang = if safe_lang.is_empty() { "und".to_owned() } else { safe_lang };
+                let vtt_path = work_dir.join(format!("sub-{sub_idx}-{safe_lang}.vtt"));
+                fs::write(&vtt_path, merged.as_bytes()).map_err(io_error)?;
+                prepared_subs.push((safe_lang, rendition.display_label(), vtt_path));
+            }
+        }
+
         for (_, path, track_format, first_kept_start, _) in &joined {
             if clip_range.is_some() && !use_output_seek {
                 let rel_start = (effective_start - *first_kept_start).max(0.0);
@@ -982,6 +1144,15 @@ impl HlsAdapter {
                 command.args(["-f", "mpegts"]);
             }
             command.arg("-i").arg(path);
+        }
+        let embed_subs = effective_sub_mode == SubtitleMode::EmbedMp4
+            && output_format == OutputFormat::Mp4
+            && !prepared_subs.is_empty();
+        let sub_input_base = joined.len();
+        if embed_subs {
+            for (_, _, vtt_path) in &prepared_subs {
+                command.arg("-i").arg(vtt_path);
+            }
         }
         let has_separate_audio =
             joined.iter().any(|(name, _, _, _, _)| *name == "video")
@@ -1004,6 +1175,11 @@ impl HlsAdapter {
                 } else {
                     command.args(["-map", "0:a:0?"]);
                 }
+                if embed_subs {
+                    for i in 0..prepared_subs.len() {
+                        command.args(["-map", &format!("{}:0", sub_input_base + i)]);
+                    }
+                }
                 if clip_range.is_some() && clip_accurate {
                     command.args([
                         "-c:v",
@@ -1025,6 +1201,14 @@ impl HlsAdapter {
                     command.args(["-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart"]);
                 } else {
                     command.args(["-c", "copy", "-movflags", "+faststart"]);
+                }
+                if embed_subs {
+                    command.args(["-c:s", "mov_text"]);
+                    for (k, (lang, label, _)) in prepared_subs.iter().enumerate() {
+                        let iso = to_iso639_2_language(lang);
+                        command.args([format!("-metadata:s:s:{k}"), format!("language={iso}")]);
+                        command.args([format!("-metadata:s:s:{k}"), format!("title={label}")]);
+                    }
                 }
             }
             OutputFormat::M4a => {
@@ -1142,6 +1326,74 @@ impl HlsAdapter {
             return Err(error);
         }
         let size_bytes = fs::metadata(&output_path).map_err(io_error)?.len();
+        let mut subtitle_files = Vec::new();
+        let mut subtitle_languages = Vec::new();
+        if !prepared_subs.is_empty() {
+            let output_stem = output_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file_name.clone());
+            match effective_sub_mode {
+                SubtitleMode::SidecarVtt => {
+                    for (lang, _label, vtt_path) in &prepared_subs {
+                        let target = request
+                            .output_dir
+                            .join(format!("{output_stem}.{lang}.vtt"));
+                        let tmp = request
+                            .output_dir
+                            .join(format!(".{output_stem}.{lang}.{nonce}.tmp.vtt"));
+                        fs::copy(vtt_path, &tmp).map_err(io_error)?;
+                        if let Err(err) = fs::rename(&tmp, &target) {
+                            let _ = fs::remove_file(&tmp);
+                            return Err(io_error(err));
+                        }
+                        subtitle_files.push(target);
+                        subtitle_languages.push(lang.clone());
+                    }
+                }
+                SubtitleMode::SidecarSrt => {
+                    for (lang, _label, vtt_path) in &prepared_subs {
+                        let target = request
+                            .output_dir
+                            .join(format!("{output_stem}.{lang}.srt"));
+                        let tmp = request
+                            .output_dir
+                            .join(format!(".{output_stem}.{lang}.{nonce}.tmp.srt"));
+                        let mut conv = Command::new(ffmpeg);
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            conv.creation_flags(0x08000000);
+                        }
+                        let conv_res = conv
+                            .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
+                            .arg(vtt_path)
+                            .args(["-f", "srt"])
+                            .arg(&tmp)
+                            .output()
+                            .map_err(|error| HlsError::Ffmpeg(ffmpeg_start_message(error)))?;
+                        if !conv_res.status.success() {
+                            let _ = fs::remove_file(&tmp);
+                            let stderr = String::from_utf8_lossy(&conv_res.stderr);
+                            return Err(HlsError::Ffmpeg(format!(
+                                "FFmpeg subtitle conversion failed: {}",
+                                tail_chars(stderr.trim(), 500)
+                            )));
+                        }
+                        if let Err(err) = fs::rename(&tmp, &target) {
+                            let _ = fs::remove_file(&tmp);
+                            return Err(io_error(err));
+                        }
+                        subtitle_files.push(target);
+                        subtitle_languages.push(lang.clone());
+                    }
+                }
+                SubtitleMode::EmbedMp4 => {
+                    subtitle_languages = prepared_subs.iter().map(|(lang, _, _)| lang.clone()).collect();
+                }
+                SubtitleMode::None => {}
+            }
+        }
         progress(
             task_count as u64,
             task_count as u64,
@@ -1152,6 +1404,8 @@ impl HlsAdapter {
             size_bytes,
             downloaded_bytes: downloaded_bytes.load(Ordering::Relaxed),
             selected_quality_label: quality_label,
+            subtitle_files,
+            subtitle_languages,
         })
     }
     pub fn preview_with_ffmpeg(
@@ -1807,6 +2061,8 @@ fn compute_manifest_checksum(
     output_format: &str,
     selected_quality_id: Option<&str>,
     clip_range: Option<ClipRange>,
+    subtitle_mode: SubtitleMode,
+    subtitle_languages: &[String],
     video: Option<&(MediaPlaylist, reqwest::Url)>,
     audio: Option<&(MediaPlaylist, reqwest::Url)>,
 ) -> String {
@@ -1828,6 +2084,12 @@ fn compute_manifest_checksum(
     } else {
         "|ca=0"
     });
+    material.push_str("|sm=");
+    material.push_str(subtitle_mode.as_str());
+    if !subtitle_languages.is_empty() {
+        material.push_str("|sl=");
+        material.push_str(&subtitle_languages.join(","));
+    }
     for (name, track) in [("video", video), ("audio", audio)] {
         if let Some((playlist, _base_url)) = track {
             material.push_str("|track=");
@@ -2132,6 +2394,7 @@ impl SourceAdapter for HlsAdapter {
             Inspection::Master {
                 qualities,
                 audio_renditions,
+                ..
             } => {
                 let selected_quality = if let Some(id) = selected_quality_id {
                     Some(
@@ -2195,6 +2458,7 @@ fn parse_playlist(playlist: &str) -> Result<Inspection, HlsError> {
 
     let mut qualities = Vec::new();
     let mut audio_renditions = Vec::new();
+    let mut subtitle_renditions = Vec::new();
     let mut pending_variant: Option<(String, String)> = None;
     let mut pending_duration = None;
     let mut init_segment = None;
@@ -2205,13 +2469,27 @@ fn parse_playlist(playlist: &str) -> Result<Inspection, HlsError> {
     for (line_index, line) in lines.iter().copied().enumerate().skip(1) {
         if line.starts_with("#EXT-X-MEDIA:") {
             let attrs = parse_attributes(line.trim_start_matches("#EXT-X-MEDIA:"));
-            if attrs.get("TYPE").is_some_and(|value| value == "AUDIO") {
-                audio_renditions.push(AudioRendition {
-                    group_id: attrs.get("GROUP-ID").cloned(),
-                    uri: attrs.get("URI").filter(|uri| !uri.is_empty()).cloned(),
-                    is_default: attrs.get("DEFAULT").is_some_and(|value| value == "YES"),
-                    autoselect: attrs.get("AUTOSELECT").is_some_and(|value| value == "YES"),
-                });
+            match attrs.get("TYPE").map(String::as_str) {
+                Some("AUDIO") => {
+                    audio_renditions.push(AudioRendition {
+                        group_id: attrs.get("GROUP-ID").cloned(),
+                        uri: attrs.get("URI").filter(|uri| !uri.is_empty()).cloned(),
+                        is_default: attrs.get("DEFAULT").is_some_and(|value| value == "YES"),
+                        autoselect: attrs.get("AUTOSELECT").is_some_and(|value| value == "YES"),
+                    });
+                }
+                Some("SUBTITLES") => {
+                    subtitle_renditions.push(SubtitleRendition {
+                        group_id: attrs.get("GROUP-ID").cloned(),
+                        language: attrs.get("LANGUAGE").filter(|v| !v.is_empty()).cloned(),
+                        name: attrs.get("NAME").filter(|v| !v.is_empty()).cloned(),
+                        uri: attrs.get("URI").filter(|uri| !uri.is_empty()).cloned(),
+                        is_default: attrs.get("DEFAULT").is_some_and(|value| value == "YES"),
+                        autoselect: attrs.get("AUTOSELECT").is_some_and(|value| value == "YES"),
+                        forced: attrs.get("FORCED").is_some_and(|value| value == "YES"),
+                    });
+                }
+                _ => {}
             }
         } else if line.starts_with("#EXT-X-STREAM-INF:") {
             if pending_variant.is_some() {
@@ -2259,6 +2537,7 @@ fn parse_playlist(playlist: &str) -> Result<Inspection, HlsError> {
                 height,
                 codecs: attrs.get("CODECS").cloned(),
                 audio_group_id: attrs.get("AUDIO").cloned(),
+                subtitles_group_id: attrs.get("SUBTITLES").cloned(),
             });
         } else if pending_variant.is_some() {
             // EXT-X-STREAM-INF applies to the next non-comment URI.
@@ -2308,6 +2587,7 @@ fn parse_playlist(playlist: &str) -> Result<Inspection, HlsError> {
         return Ok(Inspection::Master {
             qualities,
             audio_renditions,
+            subtitle_renditions,
         });
     }
     if segments.is_empty() {
@@ -2369,6 +2649,165 @@ fn parse_attributes(input: &str) -> std::collections::BTreeMap<String, String> {
     attrs
 }
 
+pub fn select_subtitle_renditions(
+    renditions: &[SubtitleRendition],
+    preferred_group: Option<&str>,
+    requested_langs: &[String],
+) -> Vec<SubtitleRendition> {
+    let mut selected = Vec::new();
+    let mut seen_langs = HashSet::new();
+    for raw_lang in requested_langs {
+        let want = raw_lang.trim().to_ascii_lowercase();
+        if want.is_empty() || !seen_langs.insert(want.clone()) {
+            continue;
+        }
+        let matching = |r: &&SubtitleRendition| {
+            r.uri.is_some() && r.effective_lang().to_ascii_lowercase() == want
+        };
+        let found = preferred_group
+            .and_then(|group| {
+                renditions
+                    .iter()
+                    .find(|r| matching(r) && r.group_id.as_deref() == Some(group))
+            })
+            .or_else(|| renditions.iter().find(matching));
+        if let Some(sub) = found {
+            selected.push(sub.clone());
+        }
+    }
+    selected
+}
+
+fn parse_vtt_timestamp(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    let (h, m, s) = match parts.as_slice() {
+        [mm, ss] => (0u64, mm.parse::<u64>().ok()?, ss.parse::<f64>().ok()?),
+        [hh, mm, ss] => (
+            hh.parse::<u64>().ok()?,
+            mm.parse::<u64>().ok()?,
+            ss.parse::<f64>().ok()?,
+        ),
+        _ => return None,
+    };
+    if !s.is_finite() || s < 0.0 || s >= 60.0 || m >= 60 {
+        return None;
+    }
+    Some((h * 3600 + m * 60) as f64 + s)
+}
+
+fn format_vtt_timestamp(secs: f64) -> String {
+    let total_ms = (secs.max(0.0) * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let s = total_s % 60;
+    let m = (total_s / 60) % 60;
+    let h = total_s / 3600;
+    format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+pub fn merge_webvtt_segments(
+    segments: &[&str],
+    shift_start_secs: f64,
+    clip_end_secs: Option<f64>,
+) -> String {
+    let shift = shift_start_secs.max(0.0);
+    let mut seen_cues: HashSet<(u64, u64, String)> = HashSet::new();
+    let mut out = String::from("WEBVTT\n\n");
+
+    for raw in segments {
+        let cleaned = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+        let blocks: Vec<&str> = cleaned.split("\n\n").collect();
+        for block in blocks {
+            let lines: Vec<&str> = block
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            if lines.is_empty() {
+                continue;
+            }
+            let first = lines[0].trim();
+            if first.starts_with("WEBVTT")
+                || first.starts_with("NOTE")
+                || first.starts_with("STYLE")
+                || first.starts_with("REGION")
+            {
+                continue;
+            }
+            // Strip any leading X-TIMESTAMP-MAP lines inside a block.
+            let mut idx = 0usize;
+            while idx < lines.len() && lines[idx].trim().starts_with("X-TIMESTAMP-MAP") {
+                idx += 1;
+            }
+            if idx >= lines.len() {
+                continue;
+            }
+            let ts_idx = if lines[idx].contains("-->") {
+                idx
+            } else if idx + 1 < lines.len() && lines[idx + 1].contains("-->") {
+                idx + 1
+            } else {
+                continue;
+            };
+            let ts_line = lines[ts_idx].trim();
+            let Some((left, right)) = ts_line.split_once("-->") else {
+                continue;
+            };
+            let mut right_parts = right.trim().split_whitespace();
+            let Some(end_token) = right_parts.next() else {
+                continue;
+            };
+            let settings: Vec<&str> = right_parts.collect();
+            let (Some(mut start), Some(mut end)) =
+                (parse_vtt_timestamp(left), parse_vtt_timestamp(end_token))
+            else {
+                continue;
+            };
+            if end <= start {
+                continue;
+            }
+            let payload_lines = &lines[ts_idx + 1..];
+            if payload_lines.is_empty() {
+                continue;
+            }
+            let payload = payload_lines.join("\n");
+            let start_ms = (start * 1000.0).round() as u64;
+            let end_ms = (end * 1000.0).round() as u64;
+            if !seen_cues.insert((start_ms, end_ms, payload.clone())) {
+                continue;
+            }
+            if shift > 0.0 || clip_end_secs.is_some() {
+                if end <= shift {
+                    continue;
+                }
+                if let Some(limit) = clip_end_secs {
+                    if start >= limit {
+                        continue;
+                    }
+                    end = end.min(limit);
+                }
+                start = (start - shift).max(0.0);
+                end = (end - shift).max(0.0);
+                if end <= start {
+                    continue;
+                }
+            }
+            out.push_str(&format_vtt_timestamp(start));
+            out.push_str(" --> ");
+            out.push_str(&format_vtt_timestamp(end));
+            if !settings.is_empty() {
+                out.push(' ');
+                out.push_str(&settings.join(" "));
+            }
+            out.push('\n');
+            out.push_str(&payload);
+            out.push_str("\n\n");
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2390,6 +2829,7 @@ mod tests {
         let Inspection::Master {
             qualities,
             audio_renditions,
+            ..
         } = HlsAdapter.inspect(input, &context()).unwrap()
         else {
             panic!("expected master playlist");
@@ -2629,6 +3069,8 @@ mod tests {
                 clip_start_seconds: None,
                 clip_end_seconds: None,
                 clip_accurate: false,
+                subtitle_mode: SubtitleMode::None,
+                subtitle_languages: Vec::new(),
             };
             assert_eq!(
                 HlsAdapter.download_to(
@@ -2789,11 +3231,13 @@ mod tests {
             },
             base_url,
         );
-        let c_none = compute_manifest_checksum("mp4", None, None, Some(&track), None);
+        let c_none = compute_manifest_checksum("mp4", None, None, SubtitleMode::None, &[], Some(&track), None);
         let c_fast = compute_manifest_checksum(
             "mp4",
             None,
             Some(ClipRange { start_seconds: Some(0.5), end_seconds: Some(1.5), accurate: false }),
+            SubtitleMode::None,
+            &[],
             Some(&track),
             None,
         );
@@ -2801,11 +3245,73 @@ mod tests {
             "mp4",
             None,
             Some(ClipRange { start_seconds: Some(0.5), end_seconds: Some(1.5), accurate: true }),
+            SubtitleMode::None,
+            &[],
+            Some(&track),
+            None,
+        );
+        let c_sub = compute_manifest_checksum(
+            "mp4",
+            None,
+            None,
+            SubtitleMode::EmbedMp4,
+            &["en".into()],
             Some(&track),
             None,
         );
         assert_ne!(c_none, c_fast);
         assert_ne!(c_fast, c_acc);
+        assert_ne!(c_none, c_sub);
+    }
+
+    #[test]
+    fn parses_master_subtitle_renditions_and_group_selection() {
+        let m3u8 = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE=\"en\",URI=\"sub-en.m3u8\"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Indonesian\",DEFAULT=NO,AUTOSELECT=YES,FORCED=YES,LANGUAGE=\"id\",URI=\"sub-id.m3u8\"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"other\",NAME=\"English Alt\",LANGUAGE=\"en\",URI=\"sub-en-alt.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,SUBTITLES=\"subs\"
+video.m3u8
+";
+        let Inspection::Master {
+            qualities,
+            subtitle_renditions,
+            ..
+        } = HlsAdapter.inspect(m3u8, &context()).unwrap()
+        else {
+            panic!("expected master playlist");
+        };
+        assert_eq!(qualities[0].subtitles_group_id.as_deref(), Some("subs"));
+        assert_eq!(subtitle_renditions.len(), 3);
+        assert!(subtitle_renditions[0].is_default);
+        assert!(subtitle_renditions[1].forced);
+
+        let chosen = select_subtitle_renditions(
+            &subtitle_renditions,
+            qualities[0].subtitles_group_id.as_deref(),
+            &["en".into(), "id".into(), "EN".into()],
+        );
+        assert_eq!(chosen.len(), 2);
+        assert_eq!(chosen[0].uri.as_deref(), Some("sub-en.m3u8"));
+        assert_eq!(chosen[1].uri.as_deref(), Some("sub-id.m3u8"));
+    }
+
+    #[test]
+    fn merge_webvtt_segments_deduplicates_headers_and_cues_and_shifts_clips() {
+        let seg1 = "\u{feff}WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\nNOTE ignore me\n\n00:00:00.000 --> 00:00:02.000\nHello world\n\n00:00:02.000 --> 00:00:04.000\nOverlap line\n";
+        let seg2 = "WEBVTT\n\n00:00:02.000 --> 00:00:04.000\nOverlap line\n\n00:04.000 --> 00:06.000 align:center\nSecond line\n";
+        let merged = merge_webvtt_segments(&[seg1, seg2], 0.0, None);
+        assert_eq!(merged.matches("WEBVTT").count(), 1);
+        assert!(!merged.contains("X-TIMESTAMP-MAP"));
+        assert!(!merged.contains("NOTE ignore me"));
+        assert_eq!(merged.matches("Overlap line").count(), 1);
+        assert!(merged.contains("00:00:04.000 --> 00:00:06.000 align:center\nSecond line"));
+
+        let clipped = merge_webvtt_segments(&[seg1, seg2], 1.5, Some(5.0));
+        assert!(clipped.contains("00:00:00.000 --> 00:00:00.500\nHello world"));
+        assert!(clipped.contains("00:00:00.500 --> 00:00:02.500\nOverlap line"));
+        assert!(clipped.contains("00:00:02.500 --> 00:00:03.500 align:center\nSecond line"));
     }
 
     fn make_ts_packets(count: usize) -> Vec<u8> {

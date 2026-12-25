@@ -536,6 +536,10 @@ function renderSelection() {
     ["Segments", job.sourceType === "web" && !job.totalSegments ? "—" : `${job.completedSegments || 0} / ${job.totalSegments || 0}`],
     ["Quality", job.qualityLabel || "—"],
     ...(job.clipLabel ? [["Clip", job.clipAccurate ? `${job.clipLabel} (exact)` : job.clipLabel]] : []),
+    ...(job.subtitleLabel || job.subtitleLanguages?.length ? [[
+      "Subtitles",
+      `${job.subtitleLabel || job.subtitleLanguages.join(", ")}${Array.isArray(job.subtitleFiles) && job.subtitleFiles.length ? ` (${job.subtitleFiles.length} file${job.subtitleFiles.length === 1 ? "" : "s"})` : ""}`
+    ]] : []),
     ["Connection", job.route || "—"],
     ["Location", job.output?.path || "—", "path-value"]
   ];
@@ -1668,6 +1672,16 @@ function resetAddDialog() {
   const clipSummary = byId("add-clip-summary");
   clipSummary.textContent = "Leave blank to download the full video. Accepts SS, MM:SS, or HH:MM:SS.";
   clipSummary.classList.remove("ok", "error");
+  byId("add-sub-details").hidden = true;
+  byId("add-sub-details").open = false;
+  byId("add-sub-mode").value = "none";
+  byId("add-sub-mode").disabled = false;
+  byId("add-sub-langs").replaceChildren();
+  byId("add-sub-badge").hidden = true;
+  byId("add-sub-badge").textContent = "";
+  byId("add-sub-audio-note").hidden = true;
+  byId("add-sub-ffmpeg-warn").hidden = true;
+  byId("add-sub-clear").disabled = false;
   updateAddRouteHint();
   updateBatchRouteHint();
 }
@@ -1933,12 +1947,15 @@ async function fetchStreamInfo() {
     const durationSecs = Number.isFinite(Number(data.durationSecs)) && Number(data.durationSecs) > 0
       ? Number(data.durationSecs)
       : null;
-    addStream = { url, resolvedUrl, sourceType, host: check.parsed.hostname, durationSecs };
+    const subtitles = Array.isArray(data.subtitles) ? data.subtitles.filter(s => s && typeof s.lang === "string" && s.lang.trim()) : [];
+    addStream = { url, resolvedUrl, sourceType, host: check.parsed.hostname, durationSecs, subtitles };
     byId("add-clip-end").placeholder = durationSecs ? formatDuration(durationSecs) : "End of video";
+    renderAddSubtitles(subtitles);
     byId("add-preview").hidden = false;
     byId("add-start").disabled = false;
     updateAddRouteHint();
     evaluateAddClipState();
+    evaluateAddSubtitleState();
   } catch (error) {
     if (seq !== addFetchSeq) return;
     byId("add-error").textContent = String(error);
@@ -2009,6 +2026,84 @@ async function submitBatchDownloads() {
   }
 }
 
+function renderAddSubtitles(subtitles) {
+  const details = byId("add-sub-details");
+  const list = byId("add-sub-langs");
+  const modeEl = byId("add-sub-mode");
+  list.replaceChildren();
+  modeEl.value = "none";
+  details.open = false;
+  if (!Array.isArray(subtitles) || !subtitles.length) {
+    details.hidden = true;
+    return;
+  }
+  details.hidden = false;
+  for (const sub of subtitles) {
+    const label = element("label", undefined, "sub-lang-item");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = sub.lang;
+    checkbox.dataset.default = String(sub.isDefault === true);
+    const name = element("span", sub.label || sub.lang, "sub-lang-name");
+    const tag = element("span", sub.lang, "sub-lang-tag");
+    const srcText = sub.source === "auto" ? "auto" : sub.source === "hls" ? "hls" : "manual";
+    const badge = element("span", srcText, "sub-source-badge");
+    badge.dataset.source = srcText;
+    label.append(checkbox, name, tag, badge);
+    list.append(label);
+  }
+}
+
+function getSelectedSubtitleLanguages() {
+  return [...document.querySelectorAll("#add-sub-langs input[type=checkbox]:checked")]
+    .map(cb => cb.value)
+    .filter(Boolean);
+}
+
+function evaluateAddSubtitleState() {
+  const details = byId("add-sub-details");
+  const modeEl = byId("add-sub-mode");
+  const badgeEl = byId("add-sub-badge");
+  const audioNote = byId("add-sub-audio-note");
+  const warnEl = byId("add-sub-ffmpeg-warn");
+  const clearBtn = byId("add-sub-clear");
+  if (!addStream || !Array.isArray(addStream.subtitles) || !addStream.subtitles.length || details.hidden) {
+    return { ok: true, active: false, mode: "none", languages: [] };
+  }
+  const qVal = byId("add-quality").value || "";
+  const isAudioOnly = qVal === "audio-m4a" || qVal === "audio-mp3";
+  audioNote.hidden = !isAudioOnly;
+  modeEl.disabled = isAudioOnly;
+  clearBtn.disabled = isAudioOnly;
+  document.querySelectorAll("#add-sub-langs input[type=checkbox]").forEach(cb => {
+    cb.disabled = isAudioOnly;
+  });
+  warnEl.hidden = true;
+  if (isAudioOnly) {
+    badgeEl.hidden = true;
+    return { ok: true, active: false, mode: "none", languages: [] };
+  }
+  const mode = modeEl.value || "none";
+  const languages = getSelectedSubtitleLanguages();
+  const active = mode !== "none" && languages.length > 0;
+  if (!active) {
+    badgeEl.hidden = true;
+    return { ok: true, active: false, mode: "none", languages: [] };
+  }
+  const shortMode = mode === "embed-mp4" ? "Embed" : mode === "sidecar-srt" ? "SRT" : "VTT";
+  badgeEl.textContent = languages.length === 1 ? `${shortMode} · ${languages[0]}` : `${shortMode} · ${languages.length} langs`;
+  badgeEl.hidden = false;
+  const needsFfmpeg = mode === "sidecar-srt" || mode === "embed-mp4";
+  if (needsFfmpeg && ffmpegAvailable === false) {
+    warnEl.hidden = false;
+    if (addMode === "single") byId("add-start").disabled = true;
+    return { ok: false, active: true, mode, languages, error: "FFmpeg is required for SRT conversion or embedding subtitles into MP4." };
+  }
+  const clipStateOk = !byId("add-clip-summary").classList.contains("error") && byId("add-clip-ffmpeg-warn").hidden;
+  if (addMode === "single" && clipStateOk && online) byId("add-start").disabled = false;
+  return { ok: true, active: true, mode, languages };
+}
+
 async function submitAddDownload() {
   if (addMode === "batch") {
     return submitBatchDownloads();
@@ -2026,6 +2121,12 @@ async function submitAddDownload() {
   const clipState = evaluateAddClipState();
   if (!clipState.ok) {
     byId("add-error").textContent = clipState.error || "FFmpeg is required for clip trimming.";
+    byId("add-error").hidden = false;
+    return;
+  }
+  const subState = evaluateAddSubtitleState();
+  if (!subState.ok) {
+    byId("add-error").textContent = subState.error || "FFmpeg is required for the selected subtitle mode.";
     byId("add-error").hidden = false;
     return;
   }
@@ -2048,6 +2149,10 @@ async function submitAddDownload() {
       if (clipState.endSeconds !== null) body.clipEndSeconds = clipState.endSeconds;
       body.clipAccurate = clipState.accurate === true;
       if (addStream.durationSecs) body.durationSecs = addStream.durationSecs;
+    }
+    if (subState.active) {
+      body.subtitleMode = subState.mode;
+      body.subtitleLanguages = subState.languages;
     }
     const result = await call("POST", "/download", body);
     byId("add-dialog").close();
@@ -2409,6 +2514,28 @@ byId("add-clip-reset").addEventListener("click", () => {
   byId("add-clip-accurate").checked = false;
   byId("add-error").hidden = true;
   evaluateAddClipState();
+  evaluateAddSubtitleState();
+});
+byId("add-quality").addEventListener("change", evaluateAddSubtitleState);
+byId("add-sub-mode").addEventListener("change", () => {
+  const mode = byId("add-sub-mode").value;
+  if (mode !== "none" && !getSelectedSubtitleLanguages().length) {
+    const boxes = [...document.querySelectorAll("#add-sub-langs input[type=checkbox]")];
+    const def = boxes.find(cb => cb.dataset.default === "true") || boxes[0];
+    if (def) def.checked = true;
+  }
+  byId("add-error").hidden = true;
+  evaluateAddSubtitleState();
+});
+byId("add-sub-langs").addEventListener("change", () => {
+  byId("add-error").hidden = true;
+  evaluateAddSubtitleState();
+});
+byId("add-sub-clear").addEventListener("click", () => {
+  document.querySelectorAll("#add-sub-langs input[type=checkbox]").forEach(cb => { cb.checked = false; });
+  byId("add-sub-mode").value = "none";
+  byId("add-error").hidden = true;
+  evaluateAddSubtitleState();
 });
 byId("add-start").addEventListener("click", submitAddDownload);
 byId("search").addEventListener("input", renderJobs);
@@ -2667,6 +2794,31 @@ function initWindowControls() {
   syncMaximized();
 }
 
+async function focusJobById(id) {
+  if (!id) return;
+  if (settingsOpen) closeSettingsView();
+  if (!jobs.some(item => item.id === id)) {
+    await refreshJobs();
+  }
+  const existingRow = rows.get(id);
+  if (!existingRow || existingRow.hidden) {
+    byId("search").value = "";
+    byId("status-filter").value = "all";
+    renderJobs();
+  }
+  if (jobs.some(item => item.id === id)) {
+    selectJob(id);
+    const row = rows.get(id);
+    if (row) {
+      row.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      row.classList.remove("toast-highlight");
+      void row.offsetWidth;
+      row.classList.add("toast-highlight");
+      setTimeout(() => row.classList.remove("toast-highlight"), 1700);
+    }
+  }
+}
+
 async function initialize() {
   initWindowControls();
   loadSavedFilters();
@@ -2698,29 +2850,7 @@ async function initialize() {
     }
   });
   await listen("intclip-focus-job", async event => {
-    const id = event.payload?.id;
-    if (!id) return;
-    if (settingsOpen) closeSettingsView();
-    if (!jobs.some(item => item.id === id)) {
-      await refreshJobs();
-    }
-    const existingRow = rows.get(id);
-    if (!existingRow || existingRow.hidden) {
-      byId("search").value = "";
-      byId("status-filter").value = "all";
-      renderJobs();
-    }
-    if (jobs.some(item => item.id === id)) {
-      selectJob(id);
-      const row = rows.get(id);
-      if (row) {
-        row.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        row.classList.remove("toast-highlight");
-        void row.offsetWidth;
-        row.classList.add("toast-highlight");
-        setTimeout(() => row.classList.remove("toast-highlight"), 1700);
-      }
-    }
+    await focusJobById(event.payload?.id);
   });
   await listen("intclip-close-requested", async () => {
     if (closing || byId("close-dialog").open) return;
@@ -2749,8 +2879,12 @@ async function initialize() {
     }
     syncSettingsUI();
     await refreshJobs();
+    const initState = await invoke("take_window_init_state").catch(() => null);
+    if (initState?.pendingFocusJobId) {
+      await focusJobById(initState.pendingFocusJobId);
+    }
     maybeShowToolsOnboarding();
-    if (settings.autoCheckUpdates) {
+    if (settings.autoCheckUpdates && initState?.shouldAutoCheckUpdate !== false) {
       checkAppUpdate(true);
     }
     setInterval(() => { if (!sseConnected) refreshJobs(); }, 5000);
