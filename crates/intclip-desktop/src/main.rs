@@ -55,6 +55,7 @@ const MAX_ACTIVE_TOASTS: usize = 32;
 const SINGLE_INSTANCE_MUTEX_NAME: &str = r"Local\IntClip.Desktop.SingleInstance.Mutex";
 const SINGLE_INSTANCE_ACTIVATE_EVENT_NAME: &str = r"Local\IntClip.Desktop.SingleInstance.Activate";
 const TRAY_ICON_ID: &str = "main-tray";
+const PROXY_CREDENTIAL_TARGET: &str = "IntClip/ProxyAuth";
 const APP_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 const DEFAULT_BTBN_FFMPEG_URL: &str =
     "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
@@ -986,6 +987,9 @@ fn main() {
             open_download_folder,
             get_desktop_prefs,
             set_desktop_prefs,
+            get_proxy_auth_status,
+            save_proxy_credentials,
+            clear_proxy_credentials,
             take_window_init_state,
             quit_app
         ])
@@ -2394,6 +2398,201 @@ fn app_data_dir() -> PathBuf {
     resolve_storage_paths().data_dir
 }
 
+#[cfg(windows)]
+mod proxy_credentials {
+    use windows::Win32::Foundation::ERROR_NOT_FOUND;
+    use windows::Win32::Security::Credentials::{
+        CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree,
+        CredReadW, CredWriteW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    fn to_wide_null(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn read_named(target: &str) -> Result<Option<(String, String)>, String> {
+        let target_w = to_wide_null(target);
+        let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
+        let res = unsafe { CredReadW(PCWSTR(target_w.as_ptr()), CRED_TYPE_GENERIC, None, &mut cred_ptr) };
+        if let Err(err) = res {
+            if err.code() == ERROR_NOT_FOUND.to_hresult() {
+                return Ok(None);
+            }
+            return Err(format!("Could not read proxy credentials: {err}"));
+        }
+        if cred_ptr.is_null() {
+            return Ok(None);
+        }
+        let result = unsafe {
+            let cred = &*cred_ptr;
+            let username = if cred.UserName.is_null() {
+                String::new()
+            } else {
+                cred.UserName
+                    .to_string()
+                    .map_err(|_| "Stored proxy username is invalid UTF-16.".to_owned())?
+            };
+            let password = if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
+                String::new()
+            } else {
+                let bytes = std::slice::from_raw_parts(
+                    cred.CredentialBlob,
+                    cred.CredentialBlobSize as usize,
+                );
+                String::from_utf8(bytes.to_vec())
+                    .map_err(|_| "Stored proxy password is invalid UTF-8.".to_owned())?
+            };
+            CredFree(cred_ptr.cast());
+            Ok(Some((username, password)))
+        };
+        result
+    }
+
+    pub fn write_named(target: &str, username: &str, password: &str) -> Result<(), String> {
+        let mut target_w = to_wide_null(target);
+        let mut user_w = to_wide_null(username);
+        let mut blob = password.as_bytes().to_vec();
+        let cred = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: PWSTR(target_w.as_mut_ptr()),
+            UserName: PWSTR(user_w.as_mut_ptr()),
+            CredentialBlobSize: blob.len() as u32,
+            CredentialBlob: if blob.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                blob.as_mut_ptr()
+            },
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            ..Default::default()
+        };
+        unsafe { CredWriteW(&cred, 0) }
+            .map_err(|err| format!("Could not save proxy credentials: {err}"))
+    }
+
+    pub fn delete_named(target: &str) -> Result<(), String> {
+        let target_w = to_wide_null(target);
+        let res = unsafe { CredDeleteW(PCWSTR(target_w.as_ptr()), CRED_TYPE_GENERIC, None) };
+        if let Err(err) = res {
+            if err.code() == ERROR_NOT_FOUND.to_hresult() {
+                return Ok(());
+            }
+            return Err(format!("Could not clear proxy credentials: {err}"));
+        }
+        Ok(())
+    }
+
+    pub fn read() -> Result<Option<(String, String)>, String> {
+        read_named(super::PROXY_CREDENTIAL_TARGET)
+    }
+
+    pub fn write(username: &str, password: &str) -> Result<(), String> {
+        write_named(super::PROXY_CREDENTIAL_TARGET, username, password)
+    }
+
+    pub fn delete() -> Result<(), String> {
+        delete_named(super::PROXY_CREDENTIAL_TARGET)
+    }
+}
+
+fn push_proxy_auth(base_url: &str, api_token: &str, creds: Option<(&str, &str)>) -> Result<(), String> {
+    let body = match creds {
+        Some((username, password)) => json!({ "username": username, "password": password }),
+        None => json!({ "clear": true }),
+    };
+    request("POST", &format!("{base_url}/proxy-auth"), api_token, Some(body)).map(|_| ())
+}
+
+fn sync_proxy_auth_to_engine(
+    state: &DesktopState,
+    creds: Option<(&str, &str)>,
+) -> Result<(), String> {
+    let Ok((base_url, api_token)) = engine_conn(state) else {
+        return Ok(());
+    };
+    push_proxy_auth(&base_url, &api_token, creds)
+}
+
+#[tauri::command]
+async fn get_proxy_auth_status() -> Result<Value, String> {
+    #[cfg(windows)]
+    {
+        return tauri::async_runtime::spawn_blocking(|| {
+            let creds = proxy_credentials::read()?;
+            Ok(match creds {
+                Some((username, _)) => json!({
+                    "hasCredentials": true,
+                    "username": username
+                }),
+                None => json!({
+                    "hasCredentials": false,
+                    "username": Value::Null
+                }),
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(json!({ "hasCredentials": false, "username": Value::Null }))
+    }
+}
+
+#[tauri::command]
+async fn save_proxy_credentials(
+    state: State<'_, DesktopState>,
+    username: String,
+    password: String,
+) -> Result<Value, String> {
+    let trimmed_user = username.trim().to_owned();
+    if trimmed_user.is_empty() || password.is_empty() {
+        return Err("Both proxy username and password are required.".into());
+    }
+    #[cfg(windows)]
+    {
+        let state = state.inner().clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            proxy_credentials::write(&trimmed_user, &password)?;
+            sync_proxy_auth_to_engine(&state, Some((&trimmed_user, &password)))?;
+            Ok(json!({
+                "hasCredentials": true,
+                "username": trimmed_user
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (state, trimmed_user, password);
+        Err("Windows Credential Manager is only available on Windows.".into())
+    }
+}
+
+#[tauri::command]
+async fn clear_proxy_credentials(state: State<'_, DesktopState>) -> Result<Value, String> {
+    #[cfg(windows)]
+    {
+        let state = state.inner().clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            proxy_credentials::delete()?;
+            sync_proxy_auth_to_engine(&state, None)?;
+            Ok(json!({
+                "hasCredentials": false,
+                "username": Value::Null
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        Err("Windows Credential Manager is only available on Windows.".into())
+    }
+}
+
 fn start_engine() -> Result<EngineProcess, String> {
     let storage = resolve_storage_paths();
     let data_dir = storage.data_dir;
@@ -2455,13 +2654,25 @@ fn start_engine() -> Result<EngineProcess, String> {
         if let Ok(bytes) = fs::read(&handshake) {
             if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
                 if value["runtime"] == "rust" {
+                    let base_url = format!(
+                        "http://{}:{}",
+                        value["host"].as_str().unwrap_or("127.0.0.1"),
+                        value["port"].as_u64().unwrap_or(8787)
+                    );
+                    let api_token = value["token"].as_str().unwrap_or_default().to_owned();
+                    #[cfg(windows)]
+                    if let Ok(Some((username, password))) = proxy_credentials::read() {
+                        if let Err(err) =
+                            push_proxy_auth(&base_url, &api_token, Some((&username, &password)))
+                        {
+                            eprintln!(
+                                "[intclip-desktop] failed syncing proxy credentials to engine: {err}"
+                            );
+                        }
+                    }
                     return Ok(EngineProcess {
-                        base_url: format!(
-                            "http://{}:{}",
-                            value["host"].as_str().unwrap_or("127.0.0.1"),
-                            value["port"].as_u64().unwrap_or(8787)
-                        ),
-                        api_token: value["token"].as_str().unwrap_or_default().to_owned(),
+                        base_url,
+                        api_token,
                         child,
                         parent_pipe,
                         sse_stop: Arc::new(AtomicBool::new(false)),
@@ -3466,5 +3677,22 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
         let checked = AutoUpdateChecked::default();
         assert!(consume_auto_update_check(&checked));
         assert!(!consume_auto_update_check(&checked));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn proxy_credentials_roundtrip_and_clear_in_windows_credential_manager() {
+        let target = format!("IntClip/ProxyAuth/Test-{}", std::process::id());
+        let _ = proxy_credentials::delete_named(&target);
+        assert_eq!(proxy_credentials::read_named(&target).unwrap(), None);
+
+        proxy_credentials::write_named(&target, "alice", "s3cr3t-pass!").unwrap();
+        assert_eq!(
+            proxy_credentials::read_named(&target).unwrap(),
+            Some(("alice".to_owned(), "s3cr3t-pass!".to_owned()))
+        );
+
+        proxy_credentials::delete_named(&target).unwrap();
+        assert_eq!(proxy_credentials::read_named(&target).unwrap(), None);
     }
 }

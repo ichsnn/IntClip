@@ -1622,6 +1622,31 @@ dialog.add-dialog.playlist-mode { width: min(560px, 94vw); }
 }
 .ip-check-row button { flex: none; padding: 6px 12px; font-size: 12px; }
 
+.proxy-auth-box {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+.proxy-auth-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.proxy-auth-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.proxy-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .settings-info { margin: 0; display: grid; }
 .settings-info-row {
   display: flex;

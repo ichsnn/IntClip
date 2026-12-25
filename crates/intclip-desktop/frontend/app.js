@@ -13,6 +13,11 @@ const DEFAULT_SETTINGS = {
 
 let online = false;
 let proxyConfigured = false;
+let proxyUrl = "";
+let proxySource = "unconfigured";
+let proxyEnvOverride = null;
+let proxyAuthHasCreds = false;
+let proxyAuthUsername = "";
 let ytdlpAvailable = null;
 let ffmpegAvailable = null;
 let ffmpegSource = "missing";
@@ -984,6 +989,47 @@ function applyEngineSettingsSnapshot(data) {
   if (typeof data.partialCacheCount === "number" && Number.isFinite(data.partialCacheCount)) {
     partialCacheCount = Math.max(0, Math.round(data.partialCacheCount));
   }
+  if ("proxyUrl" in data) {
+    proxyUrl = typeof data.proxyUrl === "string" ? data.proxyUrl : "";
+  }
+  if (typeof data.proxyConfigured === "boolean") {
+    proxyConfigured = data.proxyConfigured;
+  }
+  if (typeof data.proxySource === "string") {
+    proxySource = data.proxySource;
+  }
+  if ("proxyEnvOverride" in data) {
+    proxyEnvOverride = typeof data.proxyEnvOverride === "string" ? data.proxyEnvOverride : null;
+  }
+  if (typeof data.proxyAuthConfigured === "boolean") {
+    proxyAuthHasCreds = data.proxyAuthConfigured;
+  }
+}
+
+function setProxyFeedback(text, variant) {
+  const el = byId("setting-proxy-feedback");
+  if (!el) return;
+  if (!text) {
+    el.hidden = true;
+    el.textContent = "";
+    el.classList.remove("ok", "error");
+    return;
+  }
+  el.textContent = text;
+  el.classList.remove("ok", "error");
+  if (variant) el.classList.add(variant);
+  el.hidden = false;
+}
+
+async function refreshProxyAuthStatus() {
+  try {
+    const info = await invoke("get_proxy_auth_status");
+    proxyAuthHasCreds = info?.hasCredentials === true;
+    proxyAuthUsername = typeof info?.username === "string" ? info.username : "";
+  } catch {
+    proxyAuthHasCreds = false;
+    proxyAuthUsername = "";
+  }
 }
 
 function setPartialFeedback(text, variant) {
@@ -1143,11 +1189,53 @@ function syncSettingsUI() {
   }
 
   if (online) {
+    const isEnv = proxySource === "env";
+    const statusLabel = isEnv
+      ? "Env override"
+      : proxySource === "settings" && proxyConfigured
+        ? "Saved in settings"
+        : "Not configured";
     setDiagPill(
       byId("setting-proxy-status"),
-      proxyConfigured ? "Configured" : "Not configured",
+      statusLabel,
       proxyConfigured ? "ok" : "warn"
     );
+    byId("setting-proxy-source").textContent = proxySource || "unconfigured";
+    const envNote = byId("setting-proxy-env-note");
+    if (isEnv) {
+      envNote.textContent = proxyEnvOverride
+        ? `Managed by HLS_PROXY_URL environment variable (${proxyEnvOverride}). In-app proxy fields are read-only while this override is active.`
+        : "Managed by HLS_PROXY_URL environment variable. In-app proxy fields are read-only while this override is active.";
+      envNote.hidden = false;
+    } else {
+      envNote.hidden = true;
+      envNote.textContent = "";
+    }
+    const urlInput = byId("setting-proxy-url");
+    if (document.activeElement !== urlInput) {
+      urlInput.value = proxyUrl || "";
+    }
+    urlInput.disabled = isEnv;
+    byId("setting-proxy-save").disabled = isEnv;
+    byId("setting-proxy-clear").disabled = isEnv || !proxyUrl;
+
+    const userInput = byId("setting-proxy-user");
+    const passInput = byId("setting-proxy-pass");
+    if (document.activeElement !== userInput) {
+      userInput.value = proxyAuthUsername || "";
+    }
+    passInput.placeholder = proxyAuthHasCreds ? "•••••••• (saved)" : "Proxy password";
+    userInput.disabled = isEnv;
+    passInput.disabled = isEnv;
+    byId("setting-proxy-auth-save").disabled = isEnv;
+    byId("setting-proxy-auth-clear").disabled = isEnv || !proxyAuthHasCreds;
+    setDiagPill(
+      byId("setting-proxy-auth-status"),
+      proxyAuthHasCreds ? "Stored in Credential Manager" : "None",
+      proxyAuthHasCreds ? "ok" : null
+    );
+    byId("setting-test-proxy").disabled = false;
+
     setDiagPill(
       byId("setting-ffmpeg-status"),
       ffmpegStatusLabel(),
@@ -1160,6 +1248,17 @@ function syncSettingsUI() {
     );
   } else {
     setDiagPill(byId("setting-proxy-status"), "Unknown", null);
+    byId("setting-proxy-source").textContent = "—";
+    byId("setting-proxy-env-note").hidden = true;
+    byId("setting-proxy-url").disabled = true;
+    byId("setting-proxy-save").disabled = true;
+    byId("setting-proxy-clear").disabled = true;
+    byId("setting-proxy-user").disabled = true;
+    byId("setting-proxy-pass").disabled = true;
+    byId("setting-proxy-auth-save").disabled = true;
+    byId("setting-proxy-auth-clear").disabled = true;
+    setDiagPill(byId("setting-proxy-auth-status"), "Unknown", null);
+    byId("setting-test-proxy").disabled = true;
     setDiagPill(byId("setting-ffmpeg-status"), "Unknown", null);
     setDiagPill(byId("setting-ytdlp-status"), "Unknown", null);
   }
@@ -1472,19 +1571,22 @@ async function openSettingsView() {
   setTemplateFeedback("");
   setPartialFeedback("");
   setDesktopPrefsFeedback("");
+  setProxyFeedback("");
   renderSelection();
   const prefsPromise = refreshDesktopPrefs();
+  const proxyAuthPromise = refreshProxyAuthStatus();
   if (online) {
     try {
       const [health, engineSettings] = await Promise.all([
         refreshHealth(),
         refreshEngineSettings().catch(() => null),
-        prefsPromise
+        prefsPromise,
+        proxyAuthPromise
       ]);
       downloadDir = engineSettings?.outputDir || health?.outputDir || downloadDir;
     } catch { /* keep previous state */ }
   } else {
-    await prefsPromise;
+    await Promise.all([prefsPromise, proxyAuthPromise]);
   }
   syncSettingsUI();
   if (!installingFfmpeg) byId("setting-ffmpeg-feedback").hidden = true;
@@ -2781,7 +2883,101 @@ async function installAppUpdate() {
   }
 }
 
+async function saveProxyUrlSetting(clear = false) {
+  if (!online) return;
+  const raw = clear ? null : byId("setting-proxy-url").value.trim();
+  const saveBtn = byId("setting-proxy-save");
+  const clearBtn = byId("setting-proxy-clear");
+  saveBtn.disabled = true;
+  clearBtn.disabled = true;
+  try {
+    const res = await call("POST", "/settings", { proxyUrl: raw || null });
+    applyEngineSettingsSnapshot(res);
+    await refreshHealth().catch(() => null);
+    syncSettingsUI();
+    updateAddRouteHint();
+    updateBatchRouteHint();
+    updatePlaylistRouteHint();
+    setProxyFeedback(clear ? "Proxy endpoint cleared." : "Proxy endpoint saved.", "ok");
+  } catch (error) {
+    syncSettingsUI();
+    setProxyFeedback(String(error), "error");
+  }
+}
+
+async function saveProxyAuthCredentials() {
+  const username = byId("setting-proxy-user").value.trim();
+  const password = byId("setting-proxy-pass").value;
+  if (!username || !password) {
+    setProxyFeedback("Enter both proxy username and password.", "error");
+    return;
+  }
+  const btn = byId("setting-proxy-auth-save");
+  btn.disabled = true;
+  try {
+    const res = await invoke("save_proxy_credentials", { username, password });
+    proxyAuthHasCreds = res?.hasCredentials === true;
+    proxyAuthUsername = typeof res?.username === "string" ? res.username : username;
+    byId("setting-proxy-pass").value = "";
+    syncSettingsUI();
+    setProxyFeedback("Proxy credentials saved in Windows Credential Manager.", "ok");
+  } catch (error) {
+    syncSettingsUI();
+    setProxyFeedback(String(error), "error");
+  }
+}
+
+async function clearProxyAuthCredentials() {
+  const btn = byId("setting-proxy-auth-clear");
+  btn.disabled = true;
+  try {
+    await invoke("clear_proxy_credentials");
+    proxyAuthHasCreds = false;
+    proxyAuthUsername = "";
+    byId("setting-proxy-user").value = "";
+    byId("setting-proxy-pass").value = "";
+    syncSettingsUI();
+    setProxyFeedback("Proxy credentials cleared from Windows Credential Manager.", "ok");
+  } catch (error) {
+    syncSettingsUI();
+    setProxyFeedback(String(error), "error");
+  }
+}
+
+async function testProxyConnection() {
+  const resultEl = byId("setting-proxy-test-result");
+  const btn = byId("setting-test-proxy");
+  if (!online) {
+    resultEl.textContent = "Engine offline";
+    return;
+  }
+  btn.disabled = true;
+  resultEl.textContent = "Testing proxy…";
+  setProxyFeedback("");
+  try {
+    const data = await call("GET", "/ip-check?proxy=1");
+    resultEl.textContent = `Egress IP: ${data.egressIp} (${data.route})`;
+    setProxyFeedback("Proxy connection succeeded.", "ok");
+  } catch (error) {
+    resultEl.textContent = "Proxy check failed";
+    setProxyFeedback(String(error), "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 byId("setting-check-ip").addEventListener("click", checkEngineIp);
+byId("setting-proxy-save").addEventListener("click", () => saveProxyUrlSetting(false));
+byId("setting-proxy-clear").addEventListener("click", () => saveProxyUrlSetting(true));
+byId("setting-proxy-url").addEventListener("keydown", event => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    saveProxyUrlSetting(false);
+  }
+});
+byId("setting-proxy-auth-save").addEventListener("click", saveProxyAuthCredentials);
+byId("setting-proxy-auth-clear").addEventListener("click", clearProxyAuthCredentials);
+byId("setting-test-proxy").addEventListener("click", testProxyConnection);
 byId("setting-check-update").addEventListener("click", () => checkAppUpdate(false));
 byId("setting-install-update").addEventListener("click", installAppUpdate);
 byId("setting-release-notes").addEventListener("click", () => {

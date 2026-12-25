@@ -64,6 +64,8 @@ struct StoredEngineConfig {
     speed_limit_kbps: u64,
     #[serde(default = "default_filename_template")]
     filename_template: String,
+    #[serde(default)]
+    proxy_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +75,119 @@ struct EngineSettings {
     max_concurrent_jobs: usize,
     speed_limit_kbps: u64,
     filename_template: String,
+    proxy_url: Option<String>,
+}
+
+#[derive(Clone)]
+struct ProxyAuth {
+    username: String,
+    password: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProxyStatus {
+    configured: bool,
+    source: &'static str,
+    env_override: Option<String>,
+}
+
+fn validate_saved_proxy_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Proxy URL cannot be empty.".to_owned());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "Proxy URL is invalid. Use http://, https://, socks5://, or socks5h:// with host:port.".to_owned())?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
+        return Err(
+            "Unsupported proxy scheme. Use http://, https://, socks5://, or socks5h://.".to_owned(),
+        );
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "Proxy URL in settings cannot contain embedded credentials. Store credentials in Windows Credential Manager instead."
+                .to_owned(),
+        );
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err("Proxy URL must include a hostname or IP address.".to_owned());
+    };
+    let Some(port) = parsed.port_or_known_default().filter(|p| *p > 0) else {
+        return Err("Proxy URL must include a valid port (1-65535).".to_owned());
+    };
+    if (!parsed.path().is_empty() && parsed.path() != "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("Proxy URL must not include a path, query string, or fragment.".to_owned());
+    }
+    Ok(format!("{scheme}://{host}:{port}"))
+}
+
+fn redact_proxy_url(raw: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
+        return None;
+    }
+    let host = parsed.host_str().filter(|h| !h.is_empty())?;
+    let port = parsed.port_or_known_default().filter(|p| *p > 0)?;
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+fn resolve_proxy_with(
+    env_var: Option<&str>,
+    saved_url: Option<&str>,
+    auth: Option<&ProxyAuth>,
+) -> Result<(Option<String>, ProxyStatus), String> {
+    if let Some(env_raw) = env_var.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = reqwest::Url::parse(env_raw)
+            .map_err(|_| "Invalid proxy URL in HLS_PROXY_URL environment variable.".to_owned())?;
+        if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h")
+            || parsed.host_str().is_none_or(str::is_empty)
+            || parsed.port_or_known_default().is_none_or(|p| p == 0)
+        {
+            return Err("Invalid proxy URL in HLS_PROXY_URL environment variable.".to_owned());
+        }
+        return Ok((
+            Some(env_raw.to_owned()),
+            ProxyStatus {
+                configured: true,
+                source: "env",
+                env_override: redact_proxy_url(env_raw),
+            },
+        ));
+    }
+
+    if let Some(saved_raw) = saved_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = validate_saved_proxy_url(saved_raw)?;
+        let mut parsed = reqwest::Url::parse(&normalized)
+            .map_err(|_| "Saved proxy URL is invalid.".to_owned())?;
+        if let Some(creds) = auth {
+            if !creds.username.is_empty() {
+                let _ = parsed.set_username(&creds.username);
+                let _ = parsed.set_password(Some(&creds.password));
+            }
+        }
+        return Ok((
+            Some(parsed.to_string()),
+            ProxyStatus {
+                configured: true,
+                source: "settings",
+                env_override: None,
+            },
+        ));
+    }
+
+    Ok((
+        None,
+        ProxyStatus {
+            configured: false,
+            source: "unconfigured",
+            env_override: None,
+        },
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +276,7 @@ struct App {
     job_dir: PathBuf,
     default_output_dir: PathBuf,
     settings: RwLock<EngineSettings>,
+    proxy_auth: RwLock<Option<ProxyAuth>>,
     events: EventHub,
     api_token: String,
     require_token: bool,
@@ -349,6 +465,13 @@ fn authorize_request<'a>(
     if method == "GET" && path == "/health" {
         return Ok(cors_origin);
     }
+    if path == "/proxy-auth" {
+        return if has_valid_token {
+            Ok(cors_origin)
+        } else {
+            Err((401, "Authentication required."))
+        };
+    }
     let authorized = if require_token {
         has_valid_token
     } else {
@@ -368,8 +491,43 @@ impl App {
         self.settings.read().unwrap().output_dir.clone()
     }
 
+    fn proxy_status(&self) -> ProxyStatus {
+        let env_var = std::env::var("HLS_PROXY_URL").ok();
+        let saved = self.settings.read().unwrap().proxy_url.clone();
+        match resolve_proxy_with(env_var.as_deref(), saved.as_deref(), None) {
+            Ok((_, status)) => status,
+            Err(_) => {
+                let source = if env_var.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    "env"
+                } else if saved.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    "settings"
+                } else {
+                    "unconfigured"
+                };
+                ProxyStatus {
+                    configured: false,
+                    source,
+                    env_override: env_var.as_deref().and_then(redact_proxy_url),
+                }
+            }
+        }
+    }
+
+    fn effective_proxy_url(&self) -> Result<Option<String>, String> {
+        let env_var = std::env::var("HLS_PROXY_URL").ok();
+        let saved = self.settings.read().unwrap().proxy_url.clone();
+        let auth = self.proxy_auth.read().unwrap().clone();
+        let (url, _) = resolve_proxy_with(env_var.as_deref(), saved.as_deref(), auth.as_ref())?;
+        Ok(url)
+    }
+
+    fn has_proxy_auth(&self) -> bool {
+        self.proxy_auth.read().unwrap().is_some()
+    }
+
     fn settings_snapshot(&self) -> Value {
-        let s = self.settings.read().unwrap();
+        let s = self.settings.read().unwrap().clone();
+        let status = self.proxy_status();
         let (partial_bytes, partial_count, _) = partial_cache_stats(self);
         json!({
             "outputDir": s.output_dir.to_string_lossy(),
@@ -378,7 +536,12 @@ impl App {
             "speedLimitKBps": s.speed_limit_kbps,
             "filenameTemplate": s.filename_template,
             "partialCacheBytes": partial_bytes,
-            "partialCacheCount": partial_count
+            "partialCacheCount": partial_count,
+            "proxyUrl": s.proxy_url,
+            "proxyConfigured": status.configured,
+            "proxySource": status.source,
+            "proxyEnvOverride": status.env_override,
+            "proxyAuthConfigured": self.has_proxy_auth()
         })
     }
 
@@ -697,6 +860,7 @@ fn load_app(
         job_dir,
         default_output_dir,
         settings: RwLock::new(settings),
+        proxy_auth: RwLock::new(None),
         events: EventHub::new(),
         api_token: generate_session_token(),
         require_token: std::env::var("INTCLIP_REQUIRE_TOKEN").is_ok_and(|v| v == "1"),
@@ -735,6 +899,10 @@ fn load_engine_config(data_dir: &Path, default_output_dir: &Path) -> EngineSetti
                 } else {
                     DEFAULT_FILENAME_TEMPLATE.to_owned()
                 },
+                proxy_url: cfg
+                    .proxy_url
+                    .as_deref()
+                    .and_then(|raw| validate_saved_proxy_url(raw).ok()),
             }
         }
         None => EngineSettings {
@@ -743,6 +911,7 @@ fn load_engine_config(data_dir: &Path, default_output_dir: &Path) -> EngineSetti
             max_concurrent_jobs: DEFAULT_MAX_CONCURRENT_JOBS,
             speed_limit_kbps: DEFAULT_SPEED_LIMIT_KBPS,
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
+            proxy_url: None,
         },
     }
 }
@@ -763,6 +932,10 @@ fn save_engine_config(data_dir: &Path, settings: &EngineSettings) -> std::io::Re
         } else {
             DEFAULT_FILENAME_TEMPLATE.to_owned()
         },
+        proxy_url: settings
+            .proxy_url
+            .as_deref()
+            .and_then(|raw| validate_saved_proxy_url(raw).ok()),
     };
     let payload = serde_json::to_string(&stored)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
@@ -975,6 +1148,7 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
     }
     if method == "GET" && path == "/health" {
         let ffmpeg = web::resolve_ffmpeg();
+        let proxy_status = app.proxy_status();
         return response(
             &mut stream,
             200,
@@ -984,7 +1158,8 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
                 "runtime": "rust",
                 "engine": ENGINE_NAME,
                 "version": ENGINE_VERSION,
-                "proxyConfigured": std::env::var("HLS_PROXY_URL").is_ok(),
+                "proxyConfigured": proxy_status.configured,
+                "proxySource": proxy_status.source,
                 "ytdlpAvailable": web::find_ytdlp().is_some(),
                 "ffmpegAvailable": ffmpeg.is_some(),
                 "ffmpegSource": ffmpeg.as_ref().map_or(web::ToolSource::Missing, |t| t.source).as_str(),
@@ -1001,6 +1176,9 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
     }
     if method == "POST" && path == "/settings" {
         return update_settings(&mut stream, &payload, &app);
+    }
+    if method == "POST" && path == "/proxy-auth" {
+        return update_proxy_auth(&mut stream, &payload, &app);
     }
     if method == "POST" && path == "/partial-cache/clear" {
         let result = clear_partial_cache(&app);
@@ -1019,16 +1197,16 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
             .unwrap_or("")
             .split('&')
             .any(|part| part == "proxy=1");
-        return ip_check(&mut stream, use_proxy);
+        return ip_check(&mut stream, use_proxy, &app);
     }
     if method == "POST" && path == "/qualities" {
-        return qualities(&mut stream, &payload);
+        return qualities(&mut stream, &payload, &app);
     }
     if method == "POST" && path == "/playlist" {
-        return playlist(&mut stream, &payload);
+        return playlist(&mut stream, &payload, &app);
     }
     if method == "POST" && path == "/thumbnail" {
-        return thumbnail(&mut stream, &payload);
+        return thumbnail(&mut stream, &payload, &app);
     }
     if method == "POST" && path == "/download" {
         return start_download(&mut stream, &payload, &app);
@@ -1103,9 +1281,9 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
     response(&mut stream, 404, json!({"error":"Not found"}))
 }
 
-fn context(use_proxy: bool, concurrency: usize) -> Result<OperationContext, String> {
+fn context(app: &App, use_proxy: bool, concurrency: usize) -> Result<OperationContext, String> {
     let proxy_url = if use_proxy {
-        Some(std::env::var("HLS_PROXY_URL").unwrap_or_default())
+        Some(app.effective_proxy_url()?.unwrap_or_default())
     } else {
         None
     };
@@ -1167,14 +1345,15 @@ fn browser_headers(p: &Value) -> HashMap<String, HeaderMap> {
     }
     result
 }
-fn request_client(use_proxy: bool, timeout: u64) -> Result<Client, String> {
+fn request_client(app: &App, use_proxy: bool, timeout: u64) -> Result<Client, String> {
     let mut b = Client::builder()
         .timeout(Duration::from_secs(timeout))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::limited(10));
     if use_proxy {
-        let p = std::env::var("HLS_PROXY_URL")
-            .map_err(|_| "Proxy mode dipilih, tetapi HLS_PROXY_URL belum dikonfigurasi.")?;
+        let p = app
+            .effective_proxy_url()?
+            .ok_or("Proxy mode dipilih, tetapi HLS_PROXY_URL belum dikonfigurasi.")?;
         b = b.proxy(reqwest::Proxy::all(p).map_err(|_| "Proxy URL tidak valid.")?);
     }
     b.build()
@@ -1184,9 +1363,10 @@ fn fetch_playlist(
     url: &str,
     use_proxy: bool,
     browser_headers: &HashMap<String, HeaderMap>,
+    app: &App,
 ) -> Result<(String, String), String> {
     validate_url(url)?;
-    let client = request_client(use_proxy, 30)?;
+    let client = request_client(app, use_proxy, 30)?;
     let res = client
         .get(url)
         .headers(
@@ -1235,8 +1415,9 @@ fn inspect_hls_text(
     base_url: &str,
     use_proxy: bool,
     headers: &HashMap<String, HeaderMap>,
+    app: &App,
 ) -> Result<(Vec<Value>, String, Option<f64>, Vec<Value>), String> {
-    let ctx = context(use_proxy, 8)?;
+    let ctx = context(app, use_proxy, 8)?;
     let parsed = HlsAdapter.inspect(text, &ctx).map_err(|e| e.message())?;
     let mut duration_secs: Option<f64> = None;
     let mut subtitles: Vec<Value> = Vec::new();
@@ -1250,7 +1431,7 @@ fn inspect_hls_text(
                 if let Ok(base) = reqwest::Url::parse(base_url) {
                     if let Ok(variant_url) = base.join(&first.uri) {
                         if let Ok((variant_text, _)) =
-                            fetch_playlist(variant_url.as_str(), use_proxy, headers)
+                            fetch_playlist(variant_url.as_str(), use_proxy, headers, app)
                         {
                             if let Ok(intclip_hls::Inspection::Media(media)) =
                                 HlsAdapter.inspect(&variant_text, &ctx)
@@ -1326,7 +1507,7 @@ fn inspect_hls_text(
     Ok((qualities, selected, duration_secs, subtitles))
 }
 
-fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
+fn qualities(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()> {
     let Some(url) = p["url"].as_str() else {
         return response(
             stream,
@@ -1339,13 +1520,20 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
     }
     let use_proxy = p["useProxy"].as_bool().unwrap_or(false);
     let headers = browser_headers(p);
-    let proxy_url = std::env::var("HLS_PROXY_URL").ok();
+    let proxy_url = if use_proxy {
+        match app.effective_proxy_url() {
+            Ok(val) => val,
+            Err(e) => return response(stream, 400, json!({"error": e})),
+        }
+    } else {
+        None
+    };
 
     let result: Result<Value, String> = (|| {
         if web::is_m3u8_url(url) {
-            let (text, final_url) = fetch_playlist(url, use_proxy, &headers)?;
+            let (text, final_url) = fetch_playlist(url, use_proxy, &headers, app)?;
             let (q, selected, duration_secs, subtitles) =
-                inspect_hls_text(&text, &final_url, use_proxy, &headers)?;
+                inspect_hls_text(&text, &final_url, use_proxy, &headers, app)?;
             return Ok(json!({
                 "sourceType": "hls",
                 "resolvedUrl": final_url,
@@ -1357,13 +1545,13 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
         }
 
         let try_html_or_hls = |fallback_err: Option<String>| -> Result<Value, String> {
-            let (text, final_url) = match fetch_playlist(url, use_proxy, &headers) {
+            let (text, final_url) = match fetch_playlist(url, use_proxy, &headers, app) {
                 Ok(v) => v,
                 Err(e) => return Err(fallback_err.unwrap_or(e)),
             };
             if web::is_hls_body(&text) {
                 let (q, selected, duration_secs, subtitles) =
-                    inspect_hls_text(&text, &final_url, use_proxy, &headers)?;
+                    inspect_hls_text(&text, &final_url, use_proxy, &headers, app)?;
                 return Ok(json!({
                     "sourceType": "hls",
                     "resolvedUrl": final_url,
@@ -1374,11 +1562,11 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
                 }));
             }
             if let Some(found) = web::extract_hls_from_html(&text, &final_url) {
-                let (hls_text, resolved) = fetch_playlist(&found.m3u8_url, use_proxy, &headers)?;
+                let (hls_text, resolved) = fetch_playlist(&found.m3u8_url, use_proxy, &headers, app)?;
                 let (q, selected, duration_secs, subtitles) =
-                    inspect_hls_text(&hls_text, &resolved, use_proxy, &headers)?;
+                    inspect_hls_text(&hls_text, &resolved, use_proxy, &headers, app)?;
                 let thumbnail = found.poster_url.as_deref().and_then(|poster| {
-                    let client = request_client(use_proxy, 10).ok()?;
+                    let client = request_client(app, use_proxy, 10).ok()?;
                     web::fetch_thumbnail_data_url(&client, poster)
                 });
                 return Ok(json!({
@@ -1398,7 +1586,7 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
         };
 
         if web::find_ytdlp().is_some() {
-            let client = request_client(use_proxy, 15)?;
+            let client = request_client(app, use_proxy, 15)?;
             match web::inspect_ytdlp(url, use_proxy, proxy_url.as_deref(), &client) {
                 Ok(info) => {
                     return Ok(json!({
@@ -1425,20 +1613,24 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
         Err(e) => response(stream, 400, json!({"error":e})),
     }
 }
-fn resolve_playlist_request(p: &Value) -> Result<Value, String> {
+fn resolve_playlist_request(p: &Value, app: &App) -> Result<Value, String> {
     let url = p["url"]
         .as_str()
         .ok_or("URL sumber harus HTTP/HTTPS tanpa kredensial tertanam.")?;
     validate_url(url)?;
     let use_proxy = p["useProxy"].as_bool().unwrap_or(false);
-    let _ = context(use_proxy, 1)?;
+    let _ = context(app, use_proxy, 1)?;
     let offset = p["offset"].as_u64().unwrap_or(0) as usize;
     let limit = p["limit"]
         .as_u64()
         .map(|v| v as usize)
         .unwrap_or(web::DEFAULT_PLAYLIST_LIMIT)
         .clamp(1, web::MAX_PLAYLIST_LIMIT);
-    let proxy_url = std::env::var("HLS_PROXY_URL").ok();
+    let proxy_url = if use_proxy {
+        app.effective_proxy_url()?
+    } else {
+        None
+    };
     let inspected =
         web::inspect_ytdlp_playlist(url, offset, limit, use_proxy, proxy_url.as_deref())?;
     let entries: Vec<Value> = inspected
@@ -1467,21 +1659,21 @@ fn resolve_playlist_request(p: &Value) -> Result<Value, String> {
     }))
 }
 
-fn playlist(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
-    match resolve_playlist_request(p) {
+fn playlist(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()> {
+    match resolve_playlist_request(p, app) {
         Ok(payload) => response(stream, 200, payload),
         Err(e) => response(stream, 400, json!({ "error": e })),
     }
 }
 
-fn thumbnail(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
+fn thumbnail(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()> {
     let proxy = p["useProxy"].as_bool().unwrap_or(false);
     if let Some(image_url) = p["imageUrl"].as_str() {
         if let Err(e) = validate_url(image_url) {
             return response(stream, 400, json!({"error": e}));
         }
-        let result = context(proxy, 1)
-            .and_then(|_| request_client(proxy, 8))
+        let result = context(app, proxy, 1)
+            .and_then(|_| request_client(app, proxy, 8))
             .map(|client| web::fetch_thumbnail_data_url(&client, image_url));
         return match result {
             Ok(t) => response(stream, 200, json!({"thumbnail": t})),
@@ -1495,7 +1687,7 @@ fn thumbnail(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
             json!({"error":"URL sumber harus HTTP/HTTPS tanpa kredensial tertanam."}),
         );
     };
-    let result = context(proxy, 8)
+    let result = context(app, proxy, 8)
         .map_err(|e| e)
         .and_then(|ctx| {
             HlsAdapter
@@ -2319,8 +2511,8 @@ fn run_download(task: PendingTask, app: Arc<App>) {
     let browser_headers = params.browser_headers;
     let partial_dir = job_partial_dir(&app.data_dir, &id);
     let outcome: RunOutcome = match (|| -> Result<intclip_hls::DownloadResult, RunOutcome> {
-        let ctx = context(proxy, params.concurrency).map_err(RunOutcome::Failed)?;
-        let client = request_client(proxy, 15).map_err(RunOutcome::Failed)?;
+        let ctx = context(&app, proxy, params.concurrency).map_err(RunOutcome::Failed)?;
+        let client = request_client(&app, proxy, 15).map_err(RunOutcome::Failed)?;
         let ip = client
             .get("https://api.ipify.org")
             .send()
@@ -2371,7 +2563,11 @@ fn run_download(task: PendingTask, app: Arc<App>) {
         let _ = fs::create_dir_all(&target_output_dir);
         let out = target_output_dir.join(&params.file_name);
         if params.source_type == "web" {
-            let proxy_url = std::env::var("HLS_PROXY_URL").ok();
+            let proxy_url = if proxy {
+                app.effective_proxy_url().map_err(RunOutcome::Failed)?
+            } else {
+                None
+            };
             let last_persist = Arc::new(Mutex::new(std::time::Instant::now()));
             let last_emit = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(1)));
             let out_res = web::download_ytdlp(
@@ -2900,6 +3096,27 @@ fn apply_settings_update(a: &Arc<App>, p: &Value) -> Result<Value, (u16, String)
         next.filename_template = parsed;
     }
 
+    if let Some(raw_proxy) = obj.get("proxyUrl") {
+        let parsed = match raw_proxy {
+            Value::Null => None,
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    match validate_saved_proxy_url(trimmed) {
+                        Ok(normalized) => Some(normalized),
+                        Err(msg) => return Err((400, msg)),
+                    }
+                }
+            }
+            _ => {
+                return Err((400, "proxyUrl must be a string or null.".into()));
+            }
+        };
+        next.proxy_url = parsed;
+    }
+
     save_engine_config(&a.data_dir, &next)
         .map_err(|err| (500, format!("Failed saving engine settings: {err}")))?;
     let next_max = next.max_concurrent_jobs;
@@ -2920,6 +3137,32 @@ fn update_settings(s: &mut TcpStream, p: &Value, a: &Arc<App>) -> std::io::Resul
         Ok(snapshot) => response(s, 200, snapshot),
         Err((status, msg)) => response(s, status, json!({"error": msg})),
     }
+}
+
+fn update_proxy_auth(s: &mut TcpStream, p: &Value, a: &Arc<App>) -> std::io::Result<()> {
+    let clear = p["clear"].as_bool().unwrap_or(false);
+    if clear {
+        *a.proxy_auth.write().unwrap() = None;
+        return response(s, 200, json!({ "ok": true, "proxyAuthConfigured": false }));
+    }
+    let username = p["username"].as_str().unwrap_or("").trim();
+    let password = p["password"].as_str().unwrap_or("");
+    if username.is_empty() && password.is_empty() {
+        *a.proxy_auth.write().unwrap() = None;
+        return response(s, 200, json!({ "ok": true, "proxyAuthConfigured": false }));
+    }
+    if username.is_empty() || password.is_empty() {
+        return response(
+            s,
+            400,
+            json!({ "error": "Both proxy username and password are required." }),
+        );
+    }
+    *a.proxy_auth.write().unwrap() = Some(ProxyAuth {
+        username: username.to_owned(),
+        password: password.to_owned(),
+    });
+    response(s, 200, json!({ "ok": true, "proxyAuthConfigured": true }))
 }
 fn delete_job(s: &mut TcpStream, id: &str, a: &App, delete_file: bool) -> std::io::Result<()> {
     let mut jobs = a.jobs.lock().unwrap();
@@ -3154,8 +3397,8 @@ fn serve_file(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     )?;
     std::io::copy(&mut f, s).map(|_| ())
 }
-fn ip_check(s: &mut TcpStream, proxy: bool) -> std::io::Result<()> {
-    match request_client(proxy, 15).and_then(|c| {
+fn ip_check(s: &mut TcpStream, proxy: bool, app: &App) -> std::io::Result<()> {
+    match request_client(app, proxy, 15).and_then(|c| {
         c.get("https://api.ipify.org")
             .send()
             .map_err(|e| network_error(&e))
@@ -3554,6 +3797,7 @@ mod tests {
             max_concurrent_jobs,
             speed_limit_kbps: 0,
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
+            proxy_url: None,
         };
         Arc::new(load_app(data_dir, job_dir, default_output_dir, settings, &root.join("legacy")).unwrap())
     }
@@ -4078,6 +4322,7 @@ mod tests {
             max_concurrent_jobs: 2,
             speed_limit_kbps: 0,
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
+            proxy_url: None,
         };
         let app = Arc::new(
             load_app(portable_data.clone(), job_dir, downloads, settings, &root.join("legacy"))
@@ -4309,6 +4554,7 @@ mod tests {
                 max_concurrent_jobs: 2,
                 speed_limit_kbps: 0,
                 filename_template: DEFAULT_FILENAME_TEMPLATE.into(),
+                proxy_url: None,
             },
             &root,
         )
@@ -4337,15 +4583,17 @@ mod tests {
 
     #[test]
     fn playlist_endpoint_rejects_invalid_url_and_fails_closed_without_proxy() {
-        let missing = resolve_playlist_request(&json!({})).unwrap_err();
+        let root = temp_engine_dir("playlist-validation");
+        let app = test_app(&root, 2);
+        let missing = resolve_playlist_request(&json!({}), &app).unwrap_err();
         assert!(missing.contains("HTTP/HTTPS"));
 
         let bad_scheme =
-            resolve_playlist_request(&json!({ "url": "file:///C:/secret.txt" })).unwrap_err();
+            resolve_playlist_request(&json!({ "url": "file:///C:/secret.txt" }), &app).unwrap_err();
         assert!(bad_scheme.contains("HTTP/HTTPS"));
 
         let creds =
-            resolve_playlist_request(&json!({ "url": "https://user:pass@example.test/list" }))
+            resolve_playlist_request(&json!({ "url": "https://user:pass@example.test/list" }), &app)
                 .unwrap_err();
         assert!(creds.contains("kredensial"));
 
@@ -4354,12 +4602,108 @@ mod tests {
         let proxy_err = resolve_playlist_request(&json!({
             "url": "https://www.youtube.com/playlist?list=PL123",
             "useProxy": true
-        }))
+        }), &app)
         .unwrap_err();
         if let Some(val) = prev {
             unsafe { std::env::set_var("HLS_PROXY_URL", val) };
         }
         assert!(proxy_err.contains("HLS_PROXY_URL"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proxy_settings_reject_embedded_credentials_and_never_leak_secrets() {
+        let root = temp_engine_dir("proxy-secrets");
+        let app = test_app(&root, 2);
+
+        let err = apply_settings_update(
+            &app,
+            &json!({ "proxyUrl": "http://alice:supersecret@127.0.0.1:8080" }),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 400);
+        assert!(err.1.contains("embedded credentials"));
+
+        let snapshot =
+            apply_settings_update(&app, &json!({ "proxyUrl": "socks5h://127.0.0.1:9050" }))
+                .unwrap();
+        assert_eq!(snapshot["proxyUrl"], "socks5h://127.0.0.1:9050");
+
+        *app.proxy_auth.write().unwrap() = Some(ProxyAuth {
+            username: "alice".into(),
+            password: "supersecret".into(),
+        });
+        let snap_with_auth = app.settings_snapshot();
+        assert_eq!(snap_with_auth["proxyAuthConfigured"], true);
+        let serialized_snap = snap_with_auth.to_string();
+        assert!(!serialized_snap.contains("alice"));
+        assert!(!serialized_snap.contains("supersecret"));
+
+        let disk_cfg = fs::read_to_string(config_path(&app.data_dir)).unwrap();
+        assert!(disk_cfg.contains("socks5h://127.0.0.1:9050"));
+        assert!(!disk_cfg.contains("alice"));
+        assert!(!disk_cfg.contains("supersecret"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proxy_precedence_prefers_env_over_settings_and_fails_closed_on_invalid() {
+        let auth = ProxyAuth {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+
+        let (none_url, none_status) = resolve_proxy_with(None, None, Some(&auth)).unwrap();
+        assert_eq!(none_url, None);
+        assert_eq!(none_status.source, "unconfigured");
+        assert!(!none_status.configured);
+
+        let (settings_url, settings_status) =
+            resolve_proxy_with(None, Some("http://127.0.0.1:8080"), Some(&auth)).unwrap();
+        assert_eq!(
+            settings_url.as_deref(),
+            Some("http://alice:secret@127.0.0.1:8080/")
+        );
+        assert_eq!(settings_status.source, "settings");
+        assert!(settings_status.configured);
+
+        let (env_url, env_status) = resolve_proxy_with(
+            Some("http://envuser:envpass@proxy.example:3128"),
+            Some("http://127.0.0.1:8080"),
+            Some(&auth),
+        )
+        .unwrap();
+        assert_eq!(
+            env_url.as_deref(),
+            Some("http://envuser:envpass@proxy.example:3128")
+        );
+        assert_eq!(env_status.source, "env");
+        assert_eq!(
+            env_status.env_override.as_deref(),
+            Some("http://proxy.example:3128")
+        );
+
+        assert!(validate_saved_proxy_url("ftp://127.0.0.1:8080").is_err());
+        assert!(validate_saved_proxy_url("socks4://127.0.0.1:1080").is_err());
+        assert!(validate_saved_proxy_url("socks5://127.0.0.1").is_err());
+        assert!(resolve_proxy_with(Some("ftp://bad:21"), None, None).is_err());
+    }
+
+    #[test]
+    fn proxy_auth_endpoint_requires_token_and_rejects_extension_origin() {
+        let token = "tok-secret";
+        let empty = vec![];
+        let req_ext = "POST /proxy-auth HTTP/1.1\r\nOrigin: chrome-extension://abcdef\r\n\r\n";
+        assert_eq!(
+            authorize_request(req_ext, "POST", "/proxy-auth", token, false, &empty),
+            Err((401, "Authentication required."))
+        );
+        let req_tok = "POST /proxy-auth HTTP/1.1\r\nX-IntClip-Token: tok-secret\r\n\r\n";
+        assert_eq!(
+            authorize_request(req_tok, "POST", "/proxy-auth", token, false, &empty),
+            Ok(None)
+        );
     }
 
     #[test]
