@@ -1546,7 +1546,7 @@ fn valid_id(id: &str) -> bool {
 fn allowed_route(method: &str, path: &str) -> bool {
     match (method, path) {
         ("GET", "/jobs" | "/health" | "/settings" | "/ip-check?proxy=0" | "/ip-check?proxy=1")
-        | ("POST", "/qualities" | "/thumbnail" | "/download" | "/settings" | "/partial-cache/clear") => true,
+        | ("POST", "/qualities" | "/playlist" | "/thumbnail" | "/download" | "/settings" | "/partial-cache/clear") => true,
         ("POST", path) => path
             .strip_prefix("/jobs/")
             .and_then(|rest| {
@@ -3057,6 +3057,7 @@ mod tests {
         assert!(allowed_route("POST", "/jobs/12345-abc/pause"));
         assert!(allowed_route("POST", "/jobs/12345-abc/resume"));
         assert!(allowed_route("POST", "/partial-cache/clear"));
+        assert!(allowed_route("POST", "/playlist"));
         assert!(!allowed_route("POST", "/jobs/../evil/retry"));
         assert!(!allowed_route("POST", "/jobs/../evil/pause"));
         assert!(!allowed_route("POST", "/jobs/bad!id/resume"));

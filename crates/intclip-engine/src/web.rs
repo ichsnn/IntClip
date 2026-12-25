@@ -11,6 +11,30 @@ use std::thread;
 use std::time::Duration;
 
 const MAX_THUMBNAIL_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_PLAYLIST_LIMIT: usize = 100;
+pub const MAX_PLAYLIST_LIMIT: usize = 500;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaylistEntry {
+    pub index: u64,
+    pub title: String,
+    pub url: String,
+    pub duration_secs: Option<f64>,
+    pub thumbnail_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaylistInspect {
+    pub title: Option<String>,
+    pub extractor: Option<String>,
+    pub total_count: Option<u64>,
+    pub offset: usize,
+    pub limit: usize,
+    pub next_offset: usize,
+    pub has_more: bool,
+    pub skipped_count: usize,
+    pub entries: Vec<PlaylistEntry>,
+}
 
 pub struct WebInspect {
     pub title: Option<String>,
@@ -257,6 +281,257 @@ pub fn inspect_ytdlp(
         selected_id,
         subtitles,
     })
+}
+
+pub fn build_ytdlp_playlist_args(
+    url: &str,
+    offset: usize,
+    limit: usize,
+    use_proxy: bool,
+    proxy_url: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let clamped = limit.clamp(1, MAX_PLAYLIST_LIMIT);
+    let start = offset.saturating_add(1);
+    let end = offset.saturating_add(clamped).saturating_add(1);
+    let mut args = vec![
+        "--flat-playlist".to_owned(),
+        "--dump-single-json".to_owned(),
+        "--skip-download".to_owned(),
+        "--no-warnings".to_owned(),
+        "--no-color".to_owned(),
+        "--playlist-start".to_owned(),
+        start.to_string(),
+        "--playlist-end".to_owned(),
+        end.to_string(),
+    ];
+    if use_proxy {
+        let proxy = proxy_url
+            .filter(|s| !s.is_empty())
+            .ok_or("Proxy mode dipilih, tetapi HLS_PROXY_URL belum dikonfigurasi.")?;
+        args.push("--proxy".to_owned());
+        args.push(proxy.to_owned());
+    } else {
+        args.push("--proxy".to_owned());
+        args.push(String::new());
+    }
+    args.push("--".to_owned());
+    args.push(url.to_owned());
+    Ok(args)
+}
+
+fn is_unavailable_playlist_title(title: &str) -> bool {
+    matches!(
+        title.trim().to_ascii_lowercase().as_str(),
+        "[deleted video]" | "[private video]" | "[unavailable video]"
+    )
+}
+
+fn validate_http_no_credentials(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn resolve_entry_url(entry: &Value, root_extractor: Option<&str>) -> Option<String> {
+    if let Some(webpage) = entry["webpage_url"].as_str() {
+        if let Some(valid) = validate_http_no_credentials(webpage) {
+            return Some(valid);
+        }
+    }
+    if let Some(raw_url) = entry["url"].as_str() {
+        if let Some(valid) = validate_http_no_credentials(raw_url) {
+            return Some(valid);
+        }
+    }
+    let extractor = entry["ie_key"]
+        .as_str()
+        .or_else(|| entry["extractor"].as_str())
+        .or(root_extractor)
+        .unwrap_or("");
+    if extractor.to_ascii_lowercase().starts_with("youtube") {
+        let candidate_id = entry["url"]
+            .as_str()
+            .filter(|s| !s.contains("://") && !s.trim().is_empty())
+            .or_else(|| entry["id"].as_str().filter(|s| !s.trim().is_empty()));
+        if let Some(id) = candidate_id {
+            let clean_id = id.trim();
+            if clean_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Some(format!("https://www.youtube.com/watch?v={clean_id}"));
+            }
+        }
+    }
+    None
+}
+
+fn pick_entry_thumbnail(entry: &Value) -> Option<String> {
+    if let Some(thumb) = entry["thumbnail"].as_str() {
+        if let Some(valid) = validate_http_no_credentials(thumb) {
+            return Some(valid);
+        }
+    }
+    let thumbs = entry["thumbnails"].as_array()?;
+    let mut fallback: Option<String> = None;
+    for t in thumbs {
+        let Some(raw) = t["url"].as_str() else {
+            continue;
+        };
+        let Some(valid) = validate_http_no_credentials(raw) else {
+            continue;
+        };
+        let width = t["width"].as_u64();
+        if width.is_some_and(|w| (160..=480).contains(&w)) {
+            return Some(valid);
+        }
+        fallback = Some(valid);
+    }
+    fallback
+}
+
+pub fn parse_ytdlp_playlist_json(
+    meta: &Value,
+    offset: usize,
+    limit: usize,
+) -> Result<PlaylistInspect, String> {
+    let clamped = limit.clamp(1, MAX_PLAYLIST_LIMIT);
+    let title = meta["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let extractor = meta["extractor_key"]
+        .as_str()
+        .or_else(|| meta["extractor"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let total_count = meta["playlist_count"].as_u64();
+
+    if let Some(arr) = meta["entries"].as_array() {
+        let raw_len = arr.len();
+        let has_more = raw_len > clamped
+            || total_count.is_some_and(|t| ((offset + raw_len.min(clamped)) as u64) < t);
+        let page = &arr[..raw_len.min(clamped)];
+        let mut skipped_count = 0usize;
+        let mut entries = Vec::new();
+        for (i, entry) in page.iter().enumerate() {
+            if entry.is_null() {
+                skipped_count += 1;
+                continue;
+            }
+            let entry_title = entry["title"].as_str().unwrap_or("").trim();
+            if !entry_title.is_empty() && is_unavailable_playlist_title(entry_title) {
+                skipped_count += 1;
+                continue;
+            }
+            let Some(entry_url) = resolve_entry_url(entry, extractor.as_deref()) else {
+                skipped_count += 1;
+                continue;
+            };
+            let index = entry["playlist_index"]
+                .as_u64()
+                .unwrap_or((offset + i + 1) as u64);
+            let final_title = if entry_title.is_empty() {
+                format!("Video {index}")
+            } else {
+                entry_title.to_owned()
+            };
+            let duration_secs = entry["duration"]
+                .as_f64()
+                .filter(|d| d.is_finite() && *d > 0.0);
+            let thumbnail_url = pick_entry_thumbnail(entry);
+            entries.push(PlaylistEntry {
+                index,
+                title: final_title,
+                url: entry_url,
+                duration_secs,
+                thumbnail_url,
+            });
+        }
+        return Ok(PlaylistInspect {
+            title,
+            extractor,
+            total_count,
+            offset,
+            limit: clamped,
+            next_offset: offset + page.len(),
+            has_more,
+            skipped_count,
+            entries,
+        });
+    }
+
+    let root_title = title.clone().unwrap_or_default();
+    if !root_title.is_empty() && is_unavailable_playlist_title(&root_title) {
+        return Err("No playable playlist entries found at this URL.".to_owned());
+    }
+    let Some(single_url) = resolve_entry_url(meta, extractor.as_deref()) else {
+        return Err("No playable playlist entries found at this URL.".to_owned());
+    };
+    let duration_secs = meta["duration"]
+        .as_f64()
+        .filter(|d| d.is_finite() && *d > 0.0);
+    let thumbnail_url = pick_entry_thumbnail(meta);
+    let entry_title = if root_title.is_empty() {
+        "Video 1".to_owned()
+    } else {
+        root_title
+    };
+    Ok(PlaylistInspect {
+        title,
+        extractor,
+        total_count: Some(1),
+        offset,
+        limit: clamped,
+        next_offset: offset + 1,
+        has_more: false,
+        skipped_count: 0,
+        entries: vec![PlaylistEntry {
+            index: 1,
+            title: entry_title,
+            url: single_url,
+            duration_secs,
+            thumbnail_url,
+        }],
+    })
+}
+
+pub fn inspect_ytdlp_playlist(
+    url: &str,
+    offset: usize,
+    limit: usize,
+    use_proxy: bool,
+    proxy_url: Option<&str>,
+) -> Result<PlaylistInspect, String> {
+    let bin = find_ytdlp().ok_or_else(|| {
+        "yt-dlp is not installed. Open Settings -> Engine & Tools to install yt-dlp for playlist inspection.".to_owned()
+    })?;
+    let args = build_ytdlp_playlist_args(url, offset, limit, use_proxy, proxy_url)?;
+    let mut cmd = Command::new(&bin);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_window(&mut cmd);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Could not run yt-dlp: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(clean_ytdlp_error(&stderr));
+    }
+    let meta: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "yt-dlp returned unreadable playlist metadata.".to_owned())?;
+    parse_ytdlp_playlist_json(&meta, offset, limit)
 }
 
 pub fn extract_ytdlp_subtitles(meta: &Value) -> Vec<Value> {
@@ -1672,5 +1947,147 @@ mod tests {
         .unwrap();
         assert!(!audio_args.iter().any(|a| a == "--write-subs"));
         assert!(!audio_args.iter().any(|a| a == "--embed-subs"));
+    }
+
+    #[test]
+    fn ytdlp_playlist_args_enforce_cap_pagination_and_fail_closed_proxy() {
+        let direct = build_ytdlp_playlist_args(
+            "https://www.youtube.com/playlist?list=PL123",
+            0,
+            DEFAULT_PLAYLIST_LIMIT,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(direct.contains(&"--flat-playlist".to_owned()));
+        assert!(direct.contains(&"--dump-single-json".to_owned()));
+        let start_pos = direct.iter().position(|a| a == "--playlist-start").unwrap();
+        assert_eq!(direct[start_pos + 1], "1");
+        let end_pos = direct.iter().position(|a| a == "--playlist-end").unwrap();
+        assert_eq!(direct[end_pos + 1], "101");
+        let proxy_pos = direct.iter().position(|a| a == "--proxy").unwrap();
+        assert_eq!(direct[proxy_pos + 1], "");
+        assert_eq!(
+            direct.last().map(String::as_str),
+            Some("https://www.youtube.com/playlist?list=PL123")
+        );
+
+        let paged = build_ytdlp_playlist_args(
+            "https://www.youtube.com/playlist?list=PL123",
+            100,
+            9999,
+            true,
+            Some("http://127.0.0.1:8080"),
+        )
+        .unwrap();
+        let start_pos = paged.iter().position(|a| a == "--playlist-start").unwrap();
+        assert_eq!(paged[start_pos + 1], "101");
+        let end_pos = paged.iter().position(|a| a == "--playlist-end").unwrap();
+        assert_eq!(paged[end_pos + 1], "601");
+        let proxy_pos = paged.iter().position(|a| a == "--proxy").unwrap();
+        assert_eq!(paged[proxy_pos + 1], "http://127.0.0.1:8080");
+
+        let err = build_ytdlp_playlist_args(
+            "https://www.youtube.com/playlist?list=PL123",
+            0,
+            100,
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("HLS_PROXY_URL"));
+    }
+
+    #[test]
+    fn parses_flat_playlist_json_with_missing_fields_unavailable_entries_and_pagination() {
+        let meta = json!({
+            "title": "Sample Playlist",
+            "extractor_key": "YoutubeTab",
+            "entries": [
+                {
+                    "id": "abc123",
+                    "url": "abc123",
+                    "title": "First Video",
+                    "duration": 125.0,
+                    "ie_key": "Youtube",
+                    "thumbnails": [
+                        { "url": "https://img.test/small.jpg", "width": 120 },
+                        { "url": "https://img.test/med.jpg", "width": 320 },
+                        { "url": "https://img.test/big.jpg", "width": 1280 }
+                    ]
+                },
+                null,
+                {
+                    "id": "del1",
+                    "url": "https://www.youtube.com/watch?v=del1",
+                    "title": "[Deleted video]"
+                },
+                {
+                    "id": "priv1",
+                    "url": "https://www.youtube.com/watch?v=priv1",
+                    "title": " [Private video] "
+                },
+                {
+                    "id": "no_thumb",
+                    "url": "https://example.test/video-2",
+                    "title": "Second Playable"
+                },
+                {
+                    "id": "extra_item",
+                    "url": "https://example.test/video-3",
+                    "title": "Third Page Trigger"
+                }
+            ]
+        });
+
+        let parsed = parse_ytdlp_playlist_json(&meta, 0, 5).unwrap();
+        assert_eq!(parsed.title.as_deref(), Some("Sample Playlist"));
+        assert_eq!(parsed.extractor.as_deref(), Some("YoutubeTab"));
+        assert_eq!(parsed.offset, 0);
+        assert_eq!(parsed.limit, 5);
+        assert_eq!(parsed.next_offset, 5);
+        assert!(parsed.has_more);
+        assert_eq!(parsed.skipped_count, 3);
+        assert_eq!(parsed.entries.len(), 2);
+
+        assert_eq!(parsed.entries[0].index, 1);
+        assert_eq!(parsed.entries[0].title, "First Video");
+        assert_eq!(
+            parsed.entries[0].url,
+            "https://www.youtube.com/watch?v=abc123"
+        );
+        assert_eq!(parsed.entries[0].duration_secs, Some(125.0));
+        assert_eq!(
+            parsed.entries[0].thumbnail_url.as_deref(),
+            Some("https://img.test/med.jpg")
+        );
+
+        assert_eq!(parsed.entries[1].index, 5);
+        assert_eq!(parsed.entries[1].url, "https://example.test/video-2");
+        assert_eq!(parsed.entries[1].duration_secs, None);
+        assert_eq!(parsed.entries[1].thumbnail_url, None);
+    }
+
+    #[test]
+    fn parses_single_video_fallback_in_playlist_json() {
+        let meta = json!({
+            "id": "single1",
+            "title": "Single Clip",
+            "webpage_url": "https://example.test/single1",
+            "duration": 42.5,
+            "thumbnail": "https://img.test/single.jpg"
+        });
+        let parsed = parse_ytdlp_playlist_json(&meta, 0, 100).unwrap();
+        assert_eq!(parsed.total_count, Some(1));
+        assert!(!parsed.has_more);
+        assert_eq!(parsed.next_offset, 1);
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].title, "Single Clip");
+        assert_eq!(parsed.entries[0].url, "https://example.test/single1");
+        assert_eq!(parsed.entries[0].duration_secs, Some(42.5));
+        assert_eq!(
+            parsed.entries[0].thumbnail_url.as_deref(),
+            Some("https://img.test/single.jpg")
+        );
     }
 }

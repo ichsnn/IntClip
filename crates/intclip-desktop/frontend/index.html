@@ -580,6 +580,7 @@
     <div class="mode-toggle" role="tablist" aria-label="Download input mode">
       <button id="add-mode-single" class="mode-toggle-btn active" type="button" role="tab" aria-selected="true" aria-controls="add-single-pane">Single URL</button>
       <button id="add-mode-batch" class="mode-toggle-btn" type="button" role="tab" aria-selected="false" aria-controls="add-batch-pane">Batch URLs</button>
+      <button id="add-mode-playlist" class="mode-toggle-btn" type="button" role="tab" aria-selected="false" aria-controls="add-playlist-pane">Playlist</button>
     </div>
 
     <p id="add-ffmpeg-hint" class="info-banner" hidden>
@@ -782,6 +783,112 @@
         </div>
       </div>
       <p id="add-batch-route-hint" class="field-hint" hidden></p>
+    </div>
+
+    <div id="add-playlist-pane" class="add-pane" hidden>
+      <form id="add-playlist-fetch-form" class="add-url-row" novalidate>
+        <label class="sr-only" for="add-playlist-url">Playlist URL</label>
+        <input id="add-playlist-url" class="text-input" type="url" placeholder="Paste playlist URL (YouTube, etc.)…" autocomplete="off" spellcheck="false" required>
+        <button id="add-playlist-fetch" type="submit">Load</button>
+      </form>
+
+      <div id="add-playlist-loading" class="add-loading" role="status" hidden>
+        <span class="loading-spinner" aria-hidden="true"></span>
+        <span>Inspecting playlist entries…</span>
+      </div>
+
+      <div id="add-playlist-results" class="playlist-results" hidden>
+        <div class="playlist-header">
+          <strong id="add-playlist-title" class="playlist-title">Playlist</strong>
+          <span id="add-playlist-meta" class="playlist-meta"></span>
+        </div>
+
+        <div class="playlist-toolbar">
+          <input id="add-playlist-filter" class="text-input playlist-filter-input" type="search" placeholder="Filter by title…" autocomplete="off" spellcheck="false">
+          <button id="add-playlist-select-all" class="subtle-btn compact-btn" type="button">Select all</button>
+          <button id="add-playlist-select-none" class="subtle-btn compact-btn" type="button">None</button>
+        </div>
+
+        <div id="add-playlist-list" class="playlist-list" role="list" aria-label="Playlist entries"></div>
+
+        <div id="add-playlist-more-row" class="playlist-more-row" hidden>
+          <button id="add-playlist-load-more" class="subtle-btn compact-btn" type="button">Load more</button>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-field">
+            <label for="add-playlist-preset">Shared preset</label>
+            <div class="select-wrap full-width">
+              <select id="add-playlist-preset">
+                <option value="best">Best quality (MP4)</option>
+                <option value="web-h1080">1080p max (MP4)</option>
+                <option value="web-h720">720p max (MP4)</option>
+                <option value="audio-m4a">Audio only (M4A)</option>
+                <option value="audio-mp3">Audio only (MP3)</option>
+              </select>
+              <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6"/>
+              </svg>
+            </div>
+          </div>
+          <div class="form-field">
+            <label for="add-playlist-sub-mode">Subtitles</label>
+            <div class="select-wrap full-width">
+              <select id="add-playlist-sub-mode">
+                <option value="none">None</option>
+                <option value="embed-mp4">Embed MP4 (mov_text)</option>
+                <option value="sidecar-srt">Sidecar .srt</option>
+                <option value="sidecar-vtt">Sidecar .vtt</option>
+              </select>
+              <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6"/>
+              </svg>
+            </div>
+          </div>
+        </div>
+
+        <div id="add-playlist-sub-langs-wrap" class="form-field" hidden>
+          <label for="add-playlist-sub-langs">Subtitle languages</label>
+          <input id="add-playlist-sub-langs" class="text-input mono-input" type="text" placeholder="en, id" value="en" autocomplete="off" spellcheck="false">
+        </div>
+        <p id="add-playlist-sub-audio-note" class="field-hint" hidden>Subtitles are skipped for audio-only exports.</p>
+        <p id="add-playlist-sub-ffmpeg-warn" class="info-banner" hidden>
+          FFmpeg is required for SRT conversion or embedding subtitles into MP4. Open <strong>Settings → Engine &amp; Tools</strong> to install FFmpeg.
+        </p>
+
+        <div class="form-grid">
+          <div class="form-field">
+            <label for="add-playlist-route">Network</label>
+            <div class="select-wrap full-width">
+              <select id="add-playlist-route">
+                <option value="direct">Direct</option>
+                <option value="proxy">Proxy</option>
+              </select>
+              <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6"/>
+              </svg>
+            </div>
+          </div>
+          <div class="form-field">
+            <label for="add-playlist-workers">Workers</label>
+            <div class="select-wrap full-width">
+              <select id="add-playlist-workers">
+                <option value="2">2</option>
+                <option value="4">4</option>
+                <option value="8" selected>8</option>
+                <option value="12">12</option>
+                <option value="16">16</option>
+                <option value="24">24</option>
+                <option value="32">32</option>
+              </select>
+              <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6"/>
+              </svg>
+            </div>
+          </div>
+        </div>
+        <p id="add-playlist-route-hint" class="field-hint" hidden></p>
+      </div>
     </div>
 
     <p id="add-error" class="error-banner" role="alert" hidden></p>

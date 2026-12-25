@@ -48,6 +48,15 @@ let lastCheckedId = null;
 let addFetchSeq = 0;
 let addStream = null;
 let addNameEdited = false;
+let playlistFetchSeq = 0;
+let playlistState = null;
+let playlistEntries = [];
+const playlistSelected = new Set();
+const playlistThumbCache = new Map();
+const playlistThumbPending = new Set();
+const playlistThumbQueue = [];
+let playlistThumbWorkers = 0;
+let playlistThumbObserver = null;
 const checkedIds = new Set();
 const rows = new Map();
 const thumbnails = new Map();
@@ -1608,19 +1617,30 @@ function updateBatchSummary() {
 }
 
 function setAddMode(mode) {
-  addMode = mode === "batch" ? "batch" : "single";
+  addMode = mode === "batch" ? "batch" : mode === "playlist" ? "playlist" : "single";
+  const isSingle = addMode === "single";
   const isBatch = addMode === "batch";
-  byId("add-mode-single").classList.toggle("active", !isBatch);
-  byId("add-mode-single").setAttribute("aria-selected", String(!isBatch));
+  const isPlaylist = addMode === "playlist";
+  byId("add-dialog").classList.toggle("playlist-mode", isPlaylist);
+  byId("add-mode-single").classList.toggle("active", isSingle);
+  byId("add-mode-single").setAttribute("aria-selected", String(isSingle));
   byId("add-mode-batch").classList.toggle("active", isBatch);
   byId("add-mode-batch").setAttribute("aria-selected", String(isBatch));
-  byId("add-single-pane").hidden = isBatch;
+  byId("add-mode-playlist").classList.toggle("active", isPlaylist);
+  byId("add-mode-playlist").setAttribute("aria-selected", String(isPlaylist));
+  byId("add-single-pane").hidden = !isSingle;
   byId("add-batch-pane").hidden = !isBatch;
+  byId("add-playlist-pane").hidden = !isPlaylist;
   byId("add-error").hidden = true;
   if (isBatch) {
     updateBatchRouteHint();
     updateBatchSummary();
     byId("add-batch-urls").focus();
+  } else if (isPlaylist) {
+    updatePlaylistRouteHint();
+    updatePlaylistSubtitleUI();
+    updatePlaylistSummary();
+    byId("add-playlist-url").focus();
   } else {
     byId("add-start").disabled = !addStream;
     byId("add-start-label").textContent = "Download";
@@ -1628,17 +1648,55 @@ function setAddMode(mode) {
   }
 }
 
+function resetPlaylistState() {
+  playlistFetchSeq++;
+  playlistState = null;
+  playlistEntries = [];
+  playlistSelected.clear();
+  playlistThumbQueue.length = 0;
+  if (playlistThumbObserver) {
+    playlistThumbObserver.disconnect();
+    playlistThumbObserver = null;
+  }
+  byId("add-playlist-url").value = "";
+  byId("add-playlist-fetch").disabled = false;
+  byId("add-playlist-fetch").textContent = "Load";
+  byId("add-playlist-loading").hidden = true;
+  byId("add-playlist-results").hidden = true;
+  byId("add-playlist-title").textContent = "Playlist";
+  byId("add-playlist-meta").textContent = "";
+  byId("add-playlist-filter").value = "";
+  byId("add-playlist-list").replaceChildren();
+  byId("add-playlist-more-row").hidden = true;
+  byId("add-playlist-load-more").disabled = false;
+  byId("add-playlist-load-more").textContent = "Load more";
+  byId("add-playlist-preset").value = "best";
+  byId("add-playlist-sub-mode").value = "none";
+  byId("add-playlist-sub-langs").value = "en";
+  byId("add-playlist-sub-langs-wrap").hidden = true;
+  byId("add-playlist-sub-audio-note").hidden = true;
+  byId("add-playlist-sub-ffmpeg-warn").hidden = true;
+  byId("add-playlist-route").value = settings.defaultRoute;
+  byId("add-playlist-workers").value = String(settings.workerCount);
+  updatePlaylistRouteHint();
+}
+
 function resetAddDialog() {
   addFetchSeq++;
   addStream = null;
   addNameEdited = false;
   addMode = "single";
+  byId("add-dialog").classList.remove("playlist-mode");
   byId("add-mode-single").classList.add("active");
   byId("add-mode-single").setAttribute("aria-selected", "true");
   byId("add-mode-batch").classList.remove("active");
   byId("add-mode-batch").setAttribute("aria-selected", "false");
+  byId("add-mode-playlist").classList.remove("active");
+  byId("add-mode-playlist").setAttribute("aria-selected", "false");
   byId("add-single-pane").hidden = false;
   byId("add-batch-pane").hidden = true;
+  byId("add-playlist-pane").hidden = true;
+  resetPlaylistState();
   byId("add-url").value = "";
   byId("add-batch-urls").value = "";
   byId("add-batch-preset").value = "best";
@@ -2104,9 +2162,328 @@ function evaluateAddSubtitleState() {
   return { ok: true, active: true, mode, languages };
 }
 
+function updatePlaylistRouteHint() {
+  const hint = byId("add-playlist-route-hint");
+  if (!hint) return;
+  const useProxy = byId("add-playlist-route").value === "proxy";
+  const show = useProxy && !proxyConfigured;
+  hint.hidden = !show;
+  hint.textContent = show ? "Proxy is not configured on the engine. Switch to Direct if playlist loading fails." : "";
+}
+
+function parsePlaylistSubtitleLangs() {
+  return String(byId("add-playlist-sub-langs").value || "")
+    .split(/[\s,]+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+function updatePlaylistSubtitleUI() {
+  const preset = byId("add-playlist-preset").value;
+  const isAudioOnly = preset === "audio-m4a" || preset === "audio-mp3";
+  const modeEl = byId("add-playlist-sub-mode");
+  const langsWrap = byId("add-playlist-sub-langs-wrap");
+  const audioNote = byId("add-playlist-sub-audio-note");
+  const warnEl = byId("add-playlist-sub-ffmpeg-warn");
+  modeEl.disabled = isAudioOnly;
+  audioNote.hidden = !isAudioOnly;
+  const mode = isAudioOnly ? "none" : (modeEl.value || "none");
+  langsWrap.hidden = isAudioOnly || mode === "none";
+  const needsFfmpeg = mode === "sidecar-srt" || mode === "embed-mp4";
+  const missingFfmpeg = needsFfmpeg && ffmpegAvailable === false;
+  warnEl.hidden = !missingFfmpeg;
+  return { ok: !missingFfmpeg, mode, languages: parsePlaylistSubtitleLangs(), isAudioOnly };
+}
+
+function getFilteredPlaylistEntries() {
+  const query = byId("add-playlist-filter").value.trim().toLowerCase();
+  if (!query) return playlistEntries;
+  return playlistEntries.filter(entry =>
+    String(entry.title || "").toLowerCase().includes(query)
+  );
+}
+
+function updatePlaylistSummary() {
+  if (addMode !== "playlist") return;
+  const sub = updatePlaylistSubtitleUI();
+  const count = playlistSelected.size;
+  byId("add-start").disabled = !online || count === 0 || !sub.ok;
+  byId("add-start-label").textContent = count > 0 ? `Queue selected (${count})` : "Queue selected";
+}
+
+function enqueuePlaylistThumb(thumbBox, imageUrl, useProxy) {
+  if (!imageUrl || !thumbBox) return;
+  if (playlistThumbCache.has(imageUrl)) {
+    const cached = playlistThumbCache.get(imageUrl);
+    if (cached) {
+      const img = document.createElement("img");
+      img.src = cached;
+      img.alt = "";
+      thumbBox.replaceChildren(img);
+    }
+    return;
+  }
+  const key = `${useProxy ? "1" : "0"}|${imageUrl}`;
+  if (playlistThumbPending.has(key)) return;
+  playlistThumbPending.add(key);
+  playlistThumbQueue.push({ thumbBox, imageUrl, useProxy, key });
+  pumpPlaylistThumbQueue();
+}
+
+function pumpPlaylistThumbQueue() {
+  while (playlistThumbWorkers < 3 && playlistThumbQueue.length > 0) {
+    const job = playlistThumbQueue.shift();
+    playlistThumbWorkers++;
+    call("POST", "/thumbnail", { imageUrl: job.imageUrl, useProxy: job.useProxy })
+      .then(res => {
+        const dataUrl = typeof res?.thumbnail === "string" && res.thumbnail.startsWith("data:image/")
+          ? res.thumbnail
+          : null;
+        playlistThumbCache.set(job.imageUrl, dataUrl);
+        if (dataUrl && job.thumbBox.isConnected) {
+          const img = document.createElement("img");
+          img.src = dataUrl;
+          img.alt = "";
+          job.thumbBox.replaceChildren(img);
+        }
+      })
+      .catch(() => {
+        playlistThumbCache.set(job.imageUrl, null);
+      })
+      .finally(() => {
+        playlistThumbPending.delete(job.key);
+        playlistThumbWorkers--;
+        pumpPlaylistThumbQueue();
+      });
+  }
+}
+
+function renderPlaylistEntries() {
+  const list = byId("add-playlist-list");
+  list.replaceChildren();
+  if (playlistThumbObserver) {
+    playlistThumbObserver.disconnect();
+    playlistThumbObserver = null;
+  }
+  const visible = getFilteredPlaylistEntries();
+  if (!visible.length) {
+    list.append(element("div", playlistEntries.length ? "No entries match your filter." : "No playable entries found.", "playlist-empty"));
+    updatePlaylistSummary();
+    return;
+  }
+
+  const useProxy = byId("add-playlist-route").value === "proxy";
+  if (typeof IntersectionObserver === "function") {
+    playlistThumbObserver = new IntersectionObserver(entries => {
+      for (const item of entries) {
+        if (!item.isIntersecting) continue;
+        const box = item.target;
+        playlistThumbObserver?.unobserve(box);
+        const imageUrl = box.dataset.thumbUrl;
+        if (imageUrl) enqueuePlaylistThumb(box, imageUrl, useProxy);
+      }
+    }, { root: list, rootMargin: "80px" });
+  }
+
+  for (const entry of visible) {
+    const row = document.createElement("label");
+    row.className = "playlist-item";
+    row.setAttribute("role", "listitem");
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = playlistSelected.has(entry.url);
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) playlistSelected.add(entry.url);
+      else playlistSelected.delete(entry.url);
+      updatePlaylistSummary();
+    });
+
+    const thumbBox = element("div", undefined, "playlist-thumb");
+    thumbBox.append(createThumbPlaceholder(false, 12));
+    if (entry.thumbnailUrl) {
+      thumbBox.dataset.thumbUrl = entry.thumbnailUrl;
+      if (playlistThumbCache.has(entry.thumbnailUrl)) {
+        enqueuePlaylistThumb(thumbBox, entry.thumbnailUrl, useProxy);
+      } else if (playlistThumbObserver) {
+        playlistThumbObserver.observe(thumbBox);
+      } else {
+        enqueuePlaylistThumb(thumbBox, entry.thumbnailUrl, useProxy);
+      }
+    }
+
+    const body = element("div", undefined, "playlist-item-body");
+    const title = element("span", entry.title || `Video ${entry.index}`, "playlist-item-title");
+    title.title = entry.title || "";
+    const metaParts = [`#${entry.index}`];
+    if (Number.isFinite(entry.durationSeconds) && entry.durationSeconds > 0) {
+      metaParts.push(formatClipTime(entry.durationSeconds));
+    }
+    const meta = element("span", metaParts.join(" · "), "playlist-item-meta");
+    body.append(title, meta);
+
+    row.append(checkbox, thumbBox, body);
+    list.append(row);
+  }
+  updatePlaylistSummary();
+}
+
+async function fetchPlaylistEntries(append = false) {
+  const inputUrl = byId("add-playlist-url").value.trim();
+  const check = validateStreamUrl(inputUrl);
+  if (!check.ok) {
+    byId("add-error").textContent = check.error;
+    byId("add-error").hidden = false;
+    return;
+  }
+  const useProxy = byId("add-playlist-route").value === "proxy";
+  const offset = append && playlistState ? Number(playlistState.nextOffset) || playlistEntries.length : 0;
+  const seq = ++playlistFetchSeq;
+  byId("add-error").hidden = true;
+  if (append) {
+    byId("add-playlist-load-more").disabled = true;
+    byId("add-playlist-load-more").textContent = "Loading…";
+  } else {
+    byId("add-playlist-loading").hidden = false;
+    byId("add-playlist-results").hidden = true;
+    byId("add-playlist-fetch").disabled = true;
+    byId("add-playlist-fetch").textContent = "Loading…";
+    playlistState = null;
+    playlistEntries = [];
+    playlistSelected.clear();
+  }
+  try {
+    const res = await call("POST", "/playlist", {
+      url: inputUrl,
+      useProxy,
+      offset,
+      limit: 100
+    });
+    if (seq !== playlistFetchSeq) return;
+    const incoming = Array.isArray(res?.entries) ? res.entries : [];
+    const totalSkipped = (append && playlistState ? Number(playlistState.skippedCount) || 0 : 0)
+      + (Number(res?.skippedCount) || 0);
+    if (!append) {
+      playlistEntries = incoming;
+      playlistSelected.clear();
+      for (const item of incoming) {
+        if (item?.url) playlistSelected.add(item.url);
+      }
+    } else {
+      const seen = new Set(playlistEntries.map(e => e.url));
+      for (const item of incoming) {
+        if (item?.url && !seen.has(item.url)) {
+          seen.add(item.url);
+          playlistEntries.push(item);
+          playlistSelected.add(item.url);
+        }
+      }
+    }
+    playlistState = {
+      title: res?.title || check.parsed.hostname,
+      totalCount: res?.totalCount ?? null,
+      nextOffset: Number(res?.nextOffset) || playlistEntries.length,
+      hasMore: res?.hasMore === true,
+      skippedCount: totalSkipped
+    };
+    byId("add-playlist-title").textContent = playlistState.title;
+    const metaParts = [`${playlistEntries.length} loaded`];
+    if (playlistState.totalCount) metaParts.push(`${playlistState.totalCount} total`);
+    if (playlistState.skippedCount > 0) metaParts.push(`${playlistState.skippedCount} skipped`);
+    byId("add-playlist-meta").textContent = metaParts.join(" · ");
+    byId("add-playlist-more-row").hidden = !playlistState.hasMore;
+    byId("add-playlist-results").hidden = false;
+    renderPlaylistEntries();
+  } catch (error) {
+    if (seq !== playlistFetchSeq) return;
+    byId("add-error").textContent = String(error);
+    byId("add-error").hidden = false;
+  } finally {
+    if (seq === playlistFetchSeq) {
+      byId("add-playlist-loading").hidden = true;
+      byId("add-playlist-fetch").disabled = false;
+      byId("add-playlist-fetch").textContent = "Load";
+      byId("add-playlist-load-more").disabled = false;
+      byId("add-playlist-load-more").textContent = "Load more";
+      updatePlaylistSummary();
+    }
+  }
+}
+
+async function submitPlaylistDownloads() {
+  const selected = playlistEntries.filter(entry => playlistSelected.has(entry.url));
+  if (!selected.length) return;
+  const sub = updatePlaylistSubtitleUI();
+  if (!sub.ok) {
+    byId("add-error").textContent = "FFmpeg is required for SRT conversion or embedding subtitles into MP4.";
+    byId("add-error").hidden = false;
+    return;
+  }
+  const startBtn = byId("add-start");
+  const preset = byId("add-playlist-preset").value;
+  const useProxy = byId("add-playlist-route").value === "proxy";
+  const concurrency = Number(byId("add-playlist-workers").value) || 8;
+  const qualityId = preset === "best" ? undefined : preset;
+  const presetLabels = {
+    "web-h1080": "1080p",
+    "web-h720": "720p",
+    "audio-m4a": "M4A",
+    "audio-mp3": "MP3"
+  };
+  const qualityLabel = presetLabels[preset] || undefined;
+  const useSubs = !sub.isAudioOnly && sub.mode !== "none" && sub.languages.length > 0;
+
+  startBtn.disabled = true;
+  byId("add-start-label").textContent = "Queuing…";
+  byId("add-error").hidden = true;
+  let queued = 0;
+  let lastId = null;
+  const errors = [];
+  for (const entry of selected) {
+    const isM3u8 = /\.m3u8(?:$|[?#])/i.test(entry.url);
+    const sourceType = isM3u8 ? "hls" : "web";
+    const payload = {
+      url: entry.url,
+      sourceType,
+      concurrency,
+      outputName: entry.title || suggestFileName(entry.url),
+      qualityId,
+      qualityLabel,
+      useProxy
+    };
+    if (useSubs) {
+      payload.subtitleMode = sub.mode;
+      payload.subtitleLanguages = sub.languages;
+    }
+    try {
+      const result = await call("POST", "/download", payload);
+      queued++;
+      if (result?.id) lastId = result.id;
+    } catch (error) {
+      errors.push(`${entry.title || entry.index}: ${error}`);
+    }
+  }
+  await refreshJobs();
+  if (errors.length) {
+    byId("add-error").textContent = queued > 0
+      ? `Queued ${queued} of ${selected.length}. First error: ${errors[0]}`
+      : errors[0];
+    byId("add-error").hidden = false;
+    startBtn.disabled = false;
+    updatePlaylistSummary();
+  } else {
+    byId("add-dialog").close();
+    message(`Queued ${queued} playlist download${queued === 1 ? "" : "s"}.`);
+    if (lastId && settings.autoSelectNew) selectJob(lastId);
+  }
+}
+
 async function submitAddDownload() {
   if (addMode === "batch") {
     return submitBatchDownloads();
+  }
+  if (addMode === "playlist") {
+    return submitPlaylistDownloads();
   }
   if (!addStream) return;
   const startBtn = byId("add-start");
@@ -2471,6 +2848,25 @@ byId("settings-reset").addEventListener("click", async () => {
 byId("add-open").addEventListener("click", openAddDialog);
 byId("add-mode-single").addEventListener("click", () => setAddMode("single"));
 byId("add-mode-batch").addEventListener("click", () => setAddMode("batch"));
+byId("add-mode-playlist").addEventListener("click", () => setAddMode("playlist"));
+byId("add-playlist-fetch-form").addEventListener("submit", event => {
+  event.preventDefault();
+  fetchPlaylistEntries(false);
+});
+byId("add-playlist-filter").addEventListener("input", renderPlaylistEntries);
+byId("add-playlist-select-all").addEventListener("click", () => {
+  for (const entry of getFilteredPlaylistEntries()) playlistSelected.add(entry.url);
+  renderPlaylistEntries();
+});
+byId("add-playlist-select-none").addEventListener("click", () => {
+  for (const entry of getFilteredPlaylistEntries()) playlistSelected.delete(entry.url);
+  renderPlaylistEntries();
+});
+byId("add-playlist-load-more").addEventListener("click", () => fetchPlaylistEntries(true));
+byId("add-playlist-preset").addEventListener("change", updatePlaylistSummary);
+byId("add-playlist-sub-mode").addEventListener("change", updatePlaylistSummary);
+byId("add-playlist-sub-langs").addEventListener("input", updatePlaylistSummary);
+byId("add-playlist-route").addEventListener("change", updatePlaylistRouteHint);
 byId("add-batch-urls").addEventListener("input", () => {
   byId("add-error").hidden = true;
   updateBatchSummary();

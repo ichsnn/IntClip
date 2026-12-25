@@ -1024,6 +1024,9 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
     if method == "POST" && path == "/qualities" {
         return qualities(&mut stream, &payload);
     }
+    if method == "POST" && path == "/playlist" {
+        return playlist(&mut stream, &payload);
+    }
     if method == "POST" && path == "/thumbnail" {
         return thumbnail(&mut stream, &payload);
     }
@@ -1422,7 +1425,69 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
         Err(e) => response(stream, 400, json!({"error":e})),
     }
 }
+fn resolve_playlist_request(p: &Value) -> Result<Value, String> {
+    let url = p["url"]
+        .as_str()
+        .ok_or("URL sumber harus HTTP/HTTPS tanpa kredensial tertanam.")?;
+    validate_url(url)?;
+    let use_proxy = p["useProxy"].as_bool().unwrap_or(false);
+    let _ = context(use_proxy, 1)?;
+    let offset = p["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = p["limit"]
+        .as_u64()
+        .map(|v| v as usize)
+        .unwrap_or(web::DEFAULT_PLAYLIST_LIMIT)
+        .clamp(1, web::MAX_PLAYLIST_LIMIT);
+    let proxy_url = std::env::var("HLS_PROXY_URL").ok();
+    let inspected =
+        web::inspect_ytdlp_playlist(url, offset, limit, use_proxy, proxy_url.as_deref())?;
+    let entries: Vec<Value> = inspected
+        .entries
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "index": entry.index,
+                "title": entry.title,
+                "url": entry.url,
+                "durationSeconds": entry.duration_secs,
+                "thumbnailUrl": entry.thumbnail_url
+            })
+        })
+        .collect();
+    Ok(json!({
+        "title": inspected.title,
+        "extractor": inspected.extractor,
+        "totalCount": inspected.total_count,
+        "offset": inspected.offset,
+        "limit": inspected.limit,
+        "nextOffset": inspected.next_offset,
+        "hasMore": inspected.has_more,
+        "skippedCount": inspected.skipped_count,
+        "entries": entries
+    }))
+}
+
+fn playlist(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
+    match resolve_playlist_request(p) {
+        Ok(payload) => response(stream, 200, payload),
+        Err(e) => response(stream, 400, json!({ "error": e })),
+    }
+}
+
 fn thumbnail(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
+    let proxy = p["useProxy"].as_bool().unwrap_or(false);
+    if let Some(image_url) = p["imageUrl"].as_str() {
+        if let Err(e) = validate_url(image_url) {
+            return response(stream, 400, json!({"error": e}));
+        }
+        let result = context(proxy, 1)
+            .and_then(|_| request_client(proxy, 8))
+            .map(|client| web::fetch_thumbnail_data_url(&client, image_url));
+        return match result {
+            Ok(t) => response(stream, 200, json!({"thumbnail": t})),
+            Err(e) => response(stream, 400, json!({"error": e})),
+        };
+    }
     let Some(url) = p["url"].as_str() else {
         return response(
             stream,
@@ -1430,7 +1495,6 @@ fn thumbnail(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
             json!({"error":"URL sumber harus HTTP/HTTPS tanpa kredensial tertanam."}),
         );
     };
-    let proxy = p["useProxy"].as_bool().unwrap_or(false);
     let result = context(proxy, 8)
         .map_err(|e| e)
         .and_then(|ctx| {
@@ -4269,5 +4333,71 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn playlist_endpoint_rejects_invalid_url_and_fails_closed_without_proxy() {
+        let missing = resolve_playlist_request(&json!({})).unwrap_err();
+        assert!(missing.contains("HTTP/HTTPS"));
+
+        let bad_scheme =
+            resolve_playlist_request(&json!({ "url": "file:///C:/secret.txt" })).unwrap_err();
+        assert!(bad_scheme.contains("HTTP/HTTPS"));
+
+        let creds =
+            resolve_playlist_request(&json!({ "url": "https://user:pass@example.test/list" }))
+                .unwrap_err();
+        assert!(creds.contains("kredensial"));
+
+        let prev = std::env::var_os("HLS_PROXY_URL");
+        unsafe { std::env::remove_var("HLS_PROXY_URL") };
+        let proxy_err = resolve_playlist_request(&json!({
+            "url": "https://www.youtube.com/playlist?list=PL123",
+            "useProxy": true
+        }))
+        .unwrap_err();
+        if let Some(val) = prev {
+            unsafe { std::env::set_var("HLS_PROXY_URL", val) };
+        }
+        assert!(proxy_err.contains("HLS_PROXY_URL"));
+    }
+
+    #[test]
+    fn playlist_queue_respects_max_concurrent_and_collision_safe_filenames() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("intclip-playlist-dedup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut reserved = std::collections::HashSet::new();
+        let first = unique_output_path(&dir, "Episode 1", "mp4", &reserved);
+        reserved.insert(first.file_name().unwrap().to_string_lossy().to_ascii_lowercase());
+        fs::write(&first, b"x").unwrap();
+        let second = unique_output_path(&dir, "Episode 1", "mp4", &reserved);
+        reserved.insert(second.file_name().unwrap().to_string_lossy().to_ascii_lowercase());
+        fs::write(&second, b"y").unwrap();
+        let third = unique_output_path(&dir, "Episode 1", "mp4", &reserved);
+
+        assert_eq!(first.file_name().unwrap().to_string_lossy(), "Episode 1.mp4");
+        assert_eq!(
+            second.file_name().unwrap().to_string_lossy(),
+            "Episode 1 (1).mp4"
+        );
+        assert_eq!(
+            third.file_name().unwrap().to_string_lossy(),
+            "Episode 1 (2).mp4"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut queue = FifoQueue::new(2);
+        for i in 1..=4u64 {
+            queue.enqueue(format!("pl-job-{i}"), i);
+        }
+        let started1 = queue.next_dispatchable();
+        let started2 = queue.next_dispatchable();
+        let started3 = queue.next_dispatchable();
+        assert_eq!(started1.as_ref().map(|(id, _)| id.as_str()), Some("pl-job-1"));
+        assert_eq!(started2.as_ref().map(|(id, _)| id.as_str()), Some("pl-job-2"));
+        assert!(started3.is_none(), "scheduler must cap active jobs at max_concurrent_jobs=2");
     }
 }
