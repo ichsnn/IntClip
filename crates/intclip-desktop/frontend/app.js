@@ -8,7 +8,8 @@ const DEFAULT_SETTINGS = {
   defaultRoute: "direct",
   rememberFilters: true,
   autoSelectNew: true,
-  autoCheckUpdates: true
+  autoCheckUpdates: true,
+  watchClipboard: false
 };
 
 let online = false;
@@ -62,6 +63,10 @@ const playlistThumbPending = new Set();
 const playlistThumbQueue = [];
 let playlistThumbWorkers = 0;
 let playlistThumbObserver = null;
+let dragDepth = 0;
+let clipboardCandidateUrl = null;
+let lastSeenClipboardUrl = null;
+let clipboardChecking = false;
 const checkedIds = new Set();
 const rows = new Map();
 const thumbnails = new Map();
@@ -844,7 +849,8 @@ function loadSettings() {
     const rememberFilters = raw.rememberFilters !== false;
     const autoSelectNew = raw.autoSelectNew !== false;
     const autoCheckUpdates = raw.autoCheckUpdates !== false;
-    return { workerCount, defaultRoute, rememberFilters, autoSelectNew, autoCheckUpdates };
+    const watchClipboard = raw.watchClipboard === true;
+    return { workerCount, defaultRoute, rememberFilters, autoSelectNew, autoCheckUpdates, watchClipboard };
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
@@ -1132,6 +1138,7 @@ function syncSettingsUI() {
   byId("setting-route").value = settings.defaultRoute;
   byId("setting-remember-filters").checked = settings.rememberFilters;
   byId("setting-auto-select").checked = settings.autoSelectNew;
+  byId("setting-watch-clipboard").checked = settings.watchClipboard === true;
   byId("setting-auto-check-updates").checked = settings.autoCheckUpdates;
   byId("setting-minimize-to-tray").checked = desktopPrefs.minimizeToTray;
   byId("setting-start-with-windows").checked = desktopPrefs.startWithWindows;
@@ -2743,6 +2750,16 @@ byId("setting-auto-select").addEventListener("change", event => {
   settings.autoSelectNew = event.target.checked;
   saveSettings();
 });
+byId("setting-watch-clipboard").addEventListener("change", event => {
+  settings.watchClipboard = event.target.checked === true;
+  saveSettings();
+  if (!settings.watchClipboard) {
+    hideClipboardBanner(false);
+    lastSeenClipboardUrl = null;
+  } else {
+    checkClipboardForUrl();
+  }
+});
 byId("setting-minimize-to-tray").addEventListener("change", event => {
   const checked = event.target.checked;
   updateDesktopPrefs(
@@ -3306,16 +3323,286 @@ byId("cancel-job").addEventListener("click", async () => {
   finally { byId("cancel-job").disabled = false; }
 });
 
-document.addEventListener("keydown", event => {
-  if (event.key !== "Escape") return;
-  if (
+function hasOpenDialog() {
+  return (
     byId("delete-dialog").open
     || byId("close-dialog").open
     || byId("add-dialog").open
     || byId("tools-onboarding-dialog").open
-  ) return;
+  );
+}
+
+function isEditableTarget(target) {
+  if (!target) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return Boolean(target.isContentEditable);
+}
+
+function extractDroppedUrls(dataTransfer) {
+  if (!dataTransfer) return [];
+  const rawChunks = [];
+  const uriList = dataTransfer.getData("text/uri-list");
+  if (uriList) rawChunks.push(uriList);
+  const plain = dataTransfer.getData("text/plain");
+  if (plain) rawChunks.push(plain);
+  const seen = new Set();
+  const valid = [];
+  for (const chunk of rawChunks) {
+    for (const rawLine of String(chunk).split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const check = validateStreamUrl(line);
+      if (check.ok && !seen.has(line)) {
+        seen.add(line);
+        valid.push(line);
+      }
+    }
+  }
+  return valid;
+}
+
+function isLikelyPlaylistUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return /youtube\.com$/i.test(parsed.hostname)
+      && parsed.pathname === "/playlist"
+      && Boolean(parsed.searchParams.get("list"));
+  } catch {
+    return false;
+  }
+}
+
+function openAddWithUrls(urls) {
+  if (!Array.isArray(urls) || !urls.length) {
+    message("No valid HTTP/HTTPS URLs found in dropped text.");
+    return;
+  }
   if (settingsOpen) closeSettingsView();
-  else if (selectedId) selectJob(null);
+  openAddDialog();
+  if (urls.length === 1) {
+    const url = urls[0];
+    if (isLikelyPlaylistUrl(url)) {
+      setAddMode("playlist");
+      byId("add-playlist-url").value = url;
+      fetchPlaylistEntries(false);
+    } else {
+      setAddMode("single");
+      byId("add-url").value = url;
+      fetchStreamInfo();
+    }
+  } else {
+    setAddMode("batch");
+    byId("add-batch-urls").value = urls.join("\n");
+    updateBatchSummary();
+  }
+}
+
+const CLIPBOARD_MEDIA_HOSTS = [
+  "youtube.com",
+  "youtu.be",
+  "vimeo.com",
+  "twitch.tv",
+  "dailymotion.com",
+  "bilibili.com",
+  "tiktok.com",
+  "x.com",
+  "twitter.com",
+  "instagram.com",
+  "facebook.com",
+  "fb.watch",
+  "reddit.com",
+  "v.redd.it",
+  "soundcloud.com",
+  "rumble.com",
+  "odysee.com",
+  "kick.com",
+  "loom.com",
+  "streamable.com"
+];
+
+function detectClipboardMediaUrl(rawText) {
+  const trimmed = String(rawText || "").trim();
+  if (!trimmed || trimmed.length > 2048 || /[\r\n\s]/.test(trimmed)) return null;
+  const check = validateStreamUrl(trimmed);
+  if (!check.ok) return null;
+  const host = check.parsed.hostname.toLowerCase();
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {
+    return null;
+  }
+  const path = check.parsed.pathname.toLowerCase();
+  if (/\.(m3u8|mpd|mp4)(?:$|[?#])/i.test(trimmed)) return trimmed;
+  if (CLIPBOARD_MEDIA_HOSTS.some(domain => host === domain || host.endsWith(`.${domain}`))) {
+    return trimmed;
+  }
+  if (/^\/(?:watch|playlist|videos?|embed)\b/i.test(path)) return trimmed;
+  return null;
+}
+
+function showClipboardBanner(url) {
+  clipboardCandidateUrl = url;
+  const urlEl = byId("clipboard-banner-url");
+  urlEl.textContent = url;
+  urlEl.title = url;
+  byId("clipboard-banner").hidden = false;
+}
+
+function hideClipboardBanner(markSeen = false) {
+  if (markSeen && clipboardCandidateUrl) {
+    lastSeenClipboardUrl = clipboardCandidateUrl;
+  }
+  clipboardCandidateUrl = null;
+  byId("clipboard-banner").hidden = true;
+}
+
+async function checkClipboardForUrl() {
+  if (
+    !settings.watchClipboard
+    || !online
+    || hasOpenDialog()
+    || clipboardChecking
+    || document.visibilityState !== "visible"
+  ) {
+    return;
+  }
+  clipboardChecking = true;
+  try {
+    let rawText = null;
+    try {
+      rawText = await invoke("read_clipboard_text");
+    } catch {
+      if (navigator.clipboard?.readText) {
+        rawText = await navigator.clipboard.readText().catch(() => null);
+      }
+    }
+    const detected = detectClipboardMediaUrl(rawText);
+    if (detected && detected !== lastSeenClipboardUrl && detected !== clipboardCandidateUrl) {
+      showClipboardBanner(detected);
+    }
+  } finally {
+    clipboardChecking = false;
+  }
+}
+
+byId("clipboard-banner-dismiss").addEventListener("click", () => {
+  hideClipboardBanner(true);
+});
+byId("clipboard-banner-add").addEventListener("click", () => {
+  const url = clipboardCandidateUrl;
+  hideClipboardBanner(true);
+  if (url) openAddWithUrls([url]);
+});
+
+function hasDropTextType(dataTransfer) {
+  const types = Array.from(dataTransfer?.types || []);
+  return types.includes("text/plain") || types.includes("text/uri-list");
+}
+
+window.addEventListener("dragenter", event => {
+  if (hasOpenDialog() || !hasDropTextType(event.dataTransfer)) return;
+  event.preventDefault();
+  dragDepth++;
+  byId("drop-overlay").hidden = false;
+});
+window.addEventListener("dragover", event => {
+  if (hasOpenDialog() || !hasDropTextType(event.dataTransfer)) return;
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+  byId("drop-overlay").hidden = false;
+});
+window.addEventListener("dragleave", () => {
+  if (dragDepth > 0) dragDepth--;
+  if (dragDepth === 0) byId("drop-overlay").hidden = true;
+});
+window.addEventListener("drop", event => {
+  if (!hasDropTextType(event.dataTransfer)) return;
+  event.preventDefault();
+  dragDepth = 0;
+  byId("drop-overlay").hidden = true;
+  if (hasOpenDialog()) return;
+  const urls = extractDroppedUrls(event.dataTransfer);
+  openAddWithUrls(urls);
+});
+window.addEventListener("blur", () => {
+  dragDepth = 0;
+  byId("drop-overlay").hidden = true;
+});
+window.addEventListener("focus", () => {
+  checkClipboardForUrl();
+});
+
+document.addEventListener("keydown", event => {
+  const mod = event.ctrlKey || event.metaKey;
+  const key = event.key.toLowerCase();
+
+  if (mod && !event.altKey && !event.shiftKey) {
+    if (key === "n" && !hasOpenDialog()) {
+      event.preventDefault();
+      openAddDialog();
+      return;
+    }
+    if (key === "f" && !hasOpenDialog()) {
+      event.preventDefault();
+      if (settingsOpen) closeSettingsView();
+      const search = byId("search");
+      search.focus();
+      search.select();
+      return;
+    }
+    if (event.key === "," && !hasOpenDialog()) {
+      event.preventDefault();
+      if (settingsOpen) closeSettingsView();
+      else openSettingsView();
+      return;
+    }
+  }
+
+  if (event.key === "Escape") {
+    if (hasOpenDialog()) return;
+    if (!byId("clipboard-banner").hidden) {
+      hideClipboardBanner(true);
+    } else if (settingsOpen) {
+      closeSettingsView();
+    } else if (selectedId) {
+      selectJob(null);
+    }
+    return;
+  }
+
+  if (hasOpenDialog() || settingsOpen || isEditableTarget(event.target)) return;
+
+  if ((event.key === " " || event.key === "Enter") && !mod && !event.altKey) {
+    if (event.target?.closest?.("button, a, summary, [role='button']")) return;
+    const job = jobs.find(item => item.id === selectedId);
+    if (!job) return;
+    if (job.status === "completed" && job.fileAvailable) {
+      event.preventDefault();
+      invoke("play_job", { id: job.id }).catch(message);
+    } else if (canPause(job)) {
+      event.preventDefault();
+      pauseJob(job.id);
+    } else if (canResume(job)) {
+      event.preventDefault();
+      resumeJob(job.id);
+    }
+    return;
+  }
+
+  if (event.key === "Delete" && !mod && !event.altKey) {
+    const targets = checkedIds.size > 0
+      ? [...checkedIds].filter(id => {
+          const j = jobs.find(item => item.id === id);
+          return j && !active(j);
+        })
+      : (selectedId && (() => {
+          const j = jobs.find(item => item.id === selectedId);
+          return j && !active(j) ? [selectedId] : [];
+        })()) || [];
+    if (targets.length) {
+      event.preventDefault();
+      openDelete(targets);
+    }
+  }
 });
 
 byId("stay").addEventListener("click", () => byId("close-dialog").close());
@@ -3480,6 +3767,14 @@ async function initialize() {
       checkAppUpdate(true);
     }
     setInterval(() => { if (!sseConnected) refreshJobs(); }, 5000);
+    setInterval(() => {
+      if (settings.watchClipboard && document.hasFocus() && !hasOpenDialog()) {
+        checkClipboardForUrl();
+      }
+    }, 2500);
+    if (settings.watchClipboard) {
+      checkClipboardForUrl();
+    }
   } catch (error) {
     byId("engine-status").textContent = "Engine offline";
     message(error);

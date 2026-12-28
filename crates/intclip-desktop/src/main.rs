@@ -990,6 +990,7 @@ fn main() {
             get_proxy_auth_status,
             save_proxy_credentials,
             clear_proxy_credentials,
+            read_clipboard_text,
             take_window_init_state,
             quit_app
         ])
@@ -2590,6 +2591,55 @@ async fn clear_proxy_credentials(state: State<'_, DesktopState>) -> Result<Value
     {
         let _ = state;
         Err("Windows Credential Manager is only available on Windows.".into())
+    }
+}
+
+#[cfg(windows)]
+fn read_windows_clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX_CLIPBOARD_UTF16_LEN: usize = 8192;
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < MAX_CLIPBOARD_UTF16_LEN && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let _ = GlobalUnlock(hglobal);
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+#[tauri::command]
+fn read_clipboard_text() -> Option<String> {
+    #[cfg(windows)]
+    {
+        read_windows_clipboard_text()
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 

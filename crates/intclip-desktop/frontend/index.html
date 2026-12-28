@@ -34,7 +34,7 @@
     <div id="app" class="app">
     <div class="main-shell">
       <header id="toolbar" class="toolbar">
-        <button id="add-open" class="primary add-button" type="button" title="Add download from URL" aria-label="Add download">
+        <button id="add-open" class="primary add-button" type="button" title="Add download from URL (Ctrl+N)" aria-label="Add download">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true">
             <path d="M12 5v14M5 12h14"/>
           </svg>
@@ -47,7 +47,7 @@
               <circle cx="10.5" cy="10.5" r="6.5"/>
               <path d="m16 16 5 5"/>
             </svg>
-            <input id="search" type="search" placeholder="Search file names…" aria-label="Search file names">
+            <input id="search" type="search" placeholder="Search file names… (Ctrl+F)" aria-label="Search file names">
           </label>
           <div class="select-wrap" title="Filter by status">
             <svg class="select-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -94,7 +94,7 @@
           </button>
         </div>
         <div class="toolbar-actions">
-          <button id="settings-open" class="icon-button" type="button" title="Settings" aria-label="Settings">
+          <button id="settings-open" class="icon-button" type="button" title="Settings (Ctrl+,)" aria-label="Settings">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="3"/>
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
@@ -305,6 +305,10 @@
                 <label class="checkbox-label">
                   <input id="setting-auto-select" type="checkbox">
                   <span>Open Details panel when starting a new download</span>
+                </label>
+                <label class="checkbox-label">
+                  <input id="setting-watch-clipboard" type="checkbox">
+                  <span>Watch clipboard for video/HLS URLs (shows a banner, never auto-queues)</span>
                 </label>
               </div>
 
@@ -614,6 +618,29 @@
     </aside>
   </div>
   </div>
+
+  <div id="drop-overlay" class="drop-overlay" hidden aria-hidden="true">
+    <div class="drop-overlay-card">
+      <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 3v12"/>
+        <path d="m7 10 5 5 5-5"/>
+        <path d="M4 19h16"/>
+      </svg>
+      <strong>Drop URL(s) to add download</strong>
+      <span>Single video URL, .m3u8 stream, playlist, or multi-line batch</span>
+    </div>
+  </div>
+
+  <aside id="clipboard-banner" class="clipboard-banner" role="region" aria-label="Clipboard URL detected" hidden>
+    <div class="clipboard-banner-head">
+      <span class="clipboard-banner-title">Media URL detected in clipboard</span>
+      <span id="clipboard-banner-url" class="clipboard-banner-url"></span>
+    </div>
+    <div class="clipboard-banner-actions">
+      <button id="clipboard-banner-dismiss" class="subtle-btn compact-btn" type="button">Dismiss</button>
+      <button id="clipboard-banner-add" class="primary compact-btn" type="button">Add</button>
+    </div>
+  </aside>
 
   <dialog id="add-dialog" class="add-dialog" aria-labelledby="add-title">
     <div class="dialog-header">
