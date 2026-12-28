@@ -40,7 +40,7 @@ Get-FileHash IntClip-portable-windows-x64.zip -Algorithm SHA256
 
 ## Desktop app (`intclip-desktop`)
 
-The standalone Tauri desktop app lives under `crates/intclip-desktop/` and uses Microsoft Edge WebView2 on Windows. It supports single and **Batch URLs** entry (HLS `.m3u8` and web URLs via `yt-dlp`), video or audio-only (**M4A** / **MP3**) export, quality inspection, FIFO download queue with per-download speed limiting and 1-click retry, smart filename templates with collision-safe deduplication, filtering/sorting, bulk actions, real-time SSE updates, system tray with opt-in minimize-to-tray and Start with Windows, native Windows toast notifications, a full-page sidebar Settings view, in-app **FFmpeg** and `yt-dlp` installers, and update checks.
+The standalone Tauri desktop app lives under `crates/intclip-desktop/` and uses Microsoft Edge WebView2 on Windows. It supports **Single URL**, **Batch URLs**, and **Playlist** multi-video picker modes (HLS `.m3u8` and web URLs via `yt-dlp`), **Pause & Resume** with cross-restart `.partial/` checkpoints, **Video Clip Trimming** (`Start` / `End` range with optional exact re-encode), **Subtitle** sidecar (`.srt` / `.vtt`) or MP4 embed (`mov_text`), video or audio-only (**M4A** / **MP3**) export, FIFO download queue with per-download speed limiting and 1-click retry, smart filename templates (`{title}`, `{quality}`, `{date}`, `{clip}`) with collision-safe deduplication, Drag & Drop URL capture, opt-in clipboard watcher, keyboard shortcuts, system tray (destroying WebView2 while idling in tray) with Start with Windows, native Windows toast notifications, in-app proxy & Windows Credential Manager configuration, in-app **FFmpeg** and `yt-dlp` installers, and update checks.
 
 Build the engine and desktop app:
 
@@ -65,12 +65,16 @@ All endpoints run on loopback `http://127.0.0.1:8787`:
 
 - `GET /health` — Engine runtime, version, proxy, `yt-dlp`, FFmpeg, storage mode, and API auth mode
 - `GET /events` — Server-Sent Events (SSE) stream pushing live job updates
-- `GET /settings` / `POST /settings` — Read or update default download folder, `maxConcurrentJobs`, `speedLimitKBps`, and `filenameTemplate`
+- `GET /settings` / `POST /settings` — Read or update default download folder, `maxConcurrentJobs`, `speedLimitKBps`, `filenameTemplate`, and non-secret `proxyUrl`
+- `POST /proxy-auth` — Token-only endpoint storing optional proxy credentials in engine memory (synced from Windows Credential Manager)
+- `POST /partial-cache/clear` — Clear inactive/paused `.partial/` checkpoints
 - `GET /ip-check?proxy=0|1` — Egress IP check through the selected route
 - `GET /jobs` / `GET /jobs/:id` — Job list and single snapshot
-- `POST /qualities` — Inspect HLS variants or web video formats
-- `POST /thumbnail` — Extract a preview frame from a short HLS segment
-- `POST /download` — Queue a download job (MP4, audio-only M4A, or MP3)
+- `POST /qualities` — Inspect HLS variants, subtitles, or web video formats
+- `POST /playlist` — Flat playlist inspection via `yt-dlp` with pagination (`offset` / `limit`)
+- `POST /thumbnail` — Extract a preview frame from a short HLS segment or proxy-aware `imageUrl`
+- `POST /download` — Queue a download job (MP4, audio-only M4A/MP3, optional clip range & subtitles)
+- `POST /jobs/:id/pause` / `POST /jobs/:id/resume` — Pause an active/queued job or resume from checkpoint
 - `POST /jobs/:id/retry` — Re-queue a failed or cancelled job
 - `POST /jobs/:id/cancel` — Cancel an active or queued job
 - `POST /jobs/:id/play` / `POST /jobs/:id/open-folder` — Play a completed file or reveal it in the file manager
@@ -103,7 +107,9 @@ Load the extension:
 
 ## Proxy configuration
 
-Set `HLS_PROXY_URL` in the engine's environment before starting it:
+Configure a non-secret proxy endpoint (`http://`, `https://`, `socks5://`, `socks5h://`) directly in **Settings → Network & Privacy**, with optional credentials stored strictly in **Windows Credential Manager** (`IntClip/ProxyAuth`).
+
+Alternatively, set `HLS_PROXY_URL` in the engine's environment before starting it (takes read-only precedence over saved settings):
 
 Windows PowerShell:
 ```powershell
@@ -116,7 +122,7 @@ Linux/macOS:
 HLS_PROXY_URL='socks5h://127.0.0.1:9050' cargo run -p intclip-engine --offline
 ```
 
-Supported URL schemes: `http://`, `https://`, `socks5://`, `socks5h://`. Proxy credentials stay strictly in the engine environment. Proxy mode fails closed if `HLS_PROXY_URL` is missing or the egress IP check via `https://api.ipify.org` fails.
+Proxy credentials never enter `settings.json`, job JSON, extension storage, API responses, or logs. Proxy mode fails closed if no valid proxy is configured or the egress IP check via `https://api.ipify.org` fails.
 
 ## VPN
 
