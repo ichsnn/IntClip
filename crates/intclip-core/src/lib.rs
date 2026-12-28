@@ -16,6 +16,8 @@ pub const ALLOWED_FILENAME_TEMPLATES: &[&str] = &[
     "{title} [{quality}]",
     "{title} - {quality}",
     "{title} ({date})",
+    "{title} [{clip}]",
+    "{title} [{quality}] [{clip}]",
 ];
 
 fn default_max_concurrent_jobs() -> usize {
@@ -33,6 +35,144 @@ pub enum OutputFormat {
     Mp4,
     M4a,
     Mp3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubtitleMode {
+    #[default]
+    None,
+    SidecarSrt,
+    SidecarVtt,
+    EmbedMp4,
+}
+
+impl SubtitleMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SidecarSrt => "sidecar-srt",
+            Self::SidecarVtt => "sidecar-vtt",
+            Self::EmbedMp4 => "embed-mp4",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "none" => Ok(Self::None),
+            "sidecar-srt" => Ok(Self::SidecarSrt),
+            "sidecar-vtt" => Ok(Self::SidecarVtt),
+            "embed-mp4" => Ok(Self::EmbedMp4),
+            other => Err(format!("Unsupported subtitle mode: {other}.")),
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub const fn requires_ffmpeg(self) -> bool {
+        matches!(self, Self::SidecarSrt | Self::EmbedMp4)
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::SidecarSrt => "Sidecar SRT",
+            Self::SidecarVtt => "Sidecar VTT",
+            Self::EmbedMp4 => "Embed MP4",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleOptions {
+    pub mode: SubtitleMode,
+    #[serde(default)]
+    pub languages: Vec<String>,
+}
+
+impl SubtitleOptions {
+    pub fn is_active(&self) -> bool {
+        self.mode.is_active() && !self.languages.is_empty()
+    }
+
+    pub fn effective_for(&self, output_format: OutputFormat) -> Option<Self> {
+        if output_format.is_audio_only() || !self.is_active() {
+            None
+        } else {
+            Some(self.clone())
+        }
+    }
+
+    pub fn display_label(&self) -> Option<String> {
+        if !self.is_active() {
+            return None;
+        }
+        Some(format!("{} · {}", self.mode.display_name(), self.languages.join(", ")))
+    }
+}
+
+pub fn normalize_subtitle_languages(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 24
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!("Invalid subtitle language code: {trimmed}."));
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_owned());
+            if out.len() > 16 {
+                return Err("Too many subtitle languages selected (max 16).".to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn to_iso639_2_language(lang: &str) -> String {
+    let primary = lang
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mapped = match primary.as_str() {
+        "en" => "eng",
+        "id" => "ind",
+        "ja" => "jpn",
+        "ko" => "kor",
+        "zh" => "zho",
+        "es" => "spa",
+        "fr" => "fra",
+        "de" => "deu",
+        "pt" => "por",
+        "ru" => "rus",
+        "ar" => "ara",
+        "it" => "ita",
+        "th" => "tha",
+        "vi" => "vie",
+        "hi" => "hin",
+        "nl" => "nld",
+        "pl" => "pol",
+        "tr" => "tur",
+        "sv" => "swe",
+        "ms" => "msa",
+        "fil" | "tl" => "tgl",
+        other if other.len() == 3 && other.bytes().all(|b| b.is_ascii_lowercase()) => other,
+        _ => "und",
+    };
+    mapped.to_owned()
 }
 
 impl OutputFormat {
@@ -148,11 +288,232 @@ pub fn sanitize_filename_stem(raw: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipRange {
+    pub start_seconds: Option<f64>,
+    pub end_seconds: Option<f64>,
+    #[serde(default)]
+    pub accurate: bool,
+}
+
+impl ClipRange {
+    pub fn is_active(&self) -> bool {
+        self.end_seconds.is_some() || self.start_seconds.is_some_and(|s| s > 0.0)
+    }
+
+    pub fn validate(&self, known_duration_seconds: Option<f64>) -> Result<Option<Self>, String> {
+        let mut start = match self.start_seconds {
+            Some(s) => {
+                if !s.is_finite() || s < 0.0 {
+                    return Err("Clip start time must be a non-negative number.".into());
+                }
+                Some(s)
+            }
+            None => None,
+        };
+        let mut end = match self.end_seconds {
+            Some(e) => {
+                if !e.is_finite() || e <= 0.0 {
+                    return Err("Clip end time must be greater than 0.".into());
+                }
+                Some(e)
+            }
+            None => None,
+        };
+        if let (Some(s), Some(e)) = (start, end) {
+            if s >= e {
+                return Err("Clip start time must be less than end time.".into());
+            }
+        }
+        if let Some(dur) = known_duration_seconds.filter(|d| d.is_finite() && *d > 0.0) {
+            if start.is_some_and(|s| s >= dur) {
+                return Err("Clip start time exceeds media duration.".into());
+            }
+            if let Some(e) = end {
+                if e > dur {
+                    end = Some(dur);
+                }
+            }
+            if let (Some(s), Some(e)) = (start, end) {
+                if s >= e {
+                    return Err("Clip start time must be less than end time.".into());
+                }
+            }
+        }
+        if start == Some(0.0) && end.is_none() {
+            start = None;
+        }
+        let normalized = Self {
+            start_seconds: start,
+            end_seconds: end,
+            accurate: self.accurate,
+        };
+        if !normalized.is_active() {
+            return Ok(None);
+        }
+        Ok(Some(normalized))
+    }
+
+    pub fn display_label(&self) -> Option<String> {
+        if !self.is_active() {
+            return None;
+        }
+        let start_label = format_timestamp_hms(self.start_seconds.unwrap_or(0.0));
+        let end_label = self
+            .end_seconds
+            .map(format_timestamp_hms)
+            .unwrap_or_else(|| "end".to_owned());
+        Some(format!("{start_label} – {end_label}"))
+    }
+
+    pub fn filename_token(&self) -> Option<String> {
+        format_clip_filename_token(self.start_seconds, self.end_seconds)
+    }
+
+    pub fn ytdlp_section(&self) -> Option<String> {
+        if !self.is_active() {
+            return None;
+        }
+        let start_s = format_ytdlp_timestamp(self.start_seconds.unwrap_or(0.0));
+        let end_s = self
+            .end_seconds
+            .map(format_ytdlp_timestamp)
+            .unwrap_or_else(|| "inf".to_owned());
+        Some(format!("*{start_s}-{end_s}"))
+    }
+}
+
+pub fn parse_timestamp_seconds(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Timestamp cannot be empty.".into());
+    }
+    if trimmed.starts_with('-') {
+        return Err("Timestamp must be non-negative.".into());
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return Err("Invalid timestamp format. Use SS, MM:SS, or HH:MM:SS.".into());
+    }
+    let parse_sec = |s: &str| -> Result<f64, String> {
+        let v = s
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| "Invalid timestamp number.".to_owned())?;
+        if !v.is_finite() || v < 0.0 {
+            return Err("Timestamp must be a non-negative number.".into());
+        }
+        Ok(v)
+    };
+    let parse_int = |s: &str| -> Result<u64, String> {
+        let t = s.trim();
+        if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit()) {
+            return Err("Invalid timestamp component.".into());
+        }
+        t.parse::<u64>()
+            .map_err(|_| "Invalid timestamp component.".to_owned())
+    };
+    match parts.len() {
+        1 => parse_sec(parts[0]),
+        2 => {
+            let mins = parse_int(parts[0])?;
+            let secs = parse_sec(parts[1])?;
+            if secs >= 60.0 {
+                return Err("Seconds must be less than 60 in MM:SS format.".into());
+            }
+            Ok((mins as f64) * 60.0 + secs)
+        }
+        3 => {
+            let hours = parse_int(parts[0])?;
+            let mins = parse_int(parts[1])?;
+            let secs = parse_sec(parts[2])?;
+            if mins >= 60 || secs >= 60.0 {
+                return Err("Minutes and seconds must be less than 60 in HH:MM:SS format.".into());
+            }
+            Ok((hours as f64) * 3600.0 + (mins as f64) * 60.0 + secs)
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn split_hms_millis(seconds: f64) -> (u64, u64, u64, u64) {
+    let clamped = if seconds.is_finite() && seconds > 0.0 {
+        seconds
+    } else {
+        0.0
+    };
+    let total_ms = (clamped * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_sec = total_ms / 1000;
+    let s = total_sec % 60;
+    let total_min = total_sec / 60;
+    let m = total_min % 60;
+    let h = total_min / 60;
+    (h, m, s, ms)
+}
+
+fn format_ms_suffix(ms: u64) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    let s = format!("{ms:03}");
+    let trimmed = s.trim_end_matches('0');
+    format!(".{trimmed}")
+}
+
+pub fn format_timestamp_hms(seconds: f64) -> String {
+    let (h, m, s, ms) = split_hms_millis(seconds);
+    let frac = format_ms_suffix(ms);
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}{frac}")
+    } else {
+        format!("{m:02}:{s:02}{frac}")
+    }
+}
+
+pub fn format_ytdlp_timestamp(seconds: f64) -> String {
+    let (h, m, s, ms) = split_hms_millis(seconds);
+    let frac = format_ms_suffix(ms);
+    format!("{h:02}:{m:02}:{s:02}{frac}")
+}
+
+fn format_clip_part_token(seconds: f64) -> String {
+    let (h, m, s, _ms) = split_hms_millis(seconds);
+    if h > 0 {
+        format!("{h:02}h{m:02}m{s:02}s")
+    } else {
+        format!("{m:02}m{s:02}s")
+    }
+}
+
+pub fn format_clip_filename_token(start: Option<f64>, end: Option<f64>) -> Option<String> {
+    let active = end.is_some() || start.is_some_and(|s| s > 0.0);
+    if !active {
+        return None;
+    }
+    let start_tok = format_clip_part_token(start.unwrap_or(0.0));
+    let end_tok = end
+        .map(format_clip_part_token)
+        .unwrap_or_else(|| "end".to_owned());
+    Some(format!("{start_tok}-{end_tok}"))
+}
+
 pub fn render_filename_template(
     template: &str,
     title: &str,
     quality: Option<&str>,
     date: Option<&str>,
+) -> String {
+    render_filename_template_with_clip(template, title, quality, date, None)
+}
+
+pub fn render_filename_template_with_clip(
+    template: &str,
+    title: &str,
+    quality: Option<&str>,
+    date: Option<&str>,
+    clip: Option<&str>,
 ) -> String {
     let safe_tpl = if is_valid_filename_template(template) {
         template.trim()
@@ -168,11 +529,16 @@ pub fn render_filename_template(
         .map(|d| d.trim())
         .filter(|d| !d.is_empty())
         .unwrap_or("");
+    let clean_clip = clip
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .unwrap_or("");
 
     let mut rendered = safe_tpl
         .replace("{title}", &clean_title)
         .replace("{quality}", clean_quality)
-        .replace("{date}", clean_date);
+        .replace("{date}", clean_date)
+        .replace("{clip}", clean_clip);
 
     // Clean up empty token wrappers when optional metadata is unavailable.
     rendered = rendered
@@ -222,6 +588,7 @@ pub enum JobStatus {
     DownloadingSegments,
     Merging,
     Remuxing,
+    Paused,
     Completed,
     Error,
     Cancelled,
@@ -232,6 +599,17 @@ impl JobStatus {
         matches!(self, Self::Completed | Self::Error | Self::Cancelled)
     }
 
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Queued
+                | Self::DownloadingPlaylist
+                | Self::DownloadingSegments
+                | Self::Merging
+                | Self::Remuxing
+        )
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
@@ -239,6 +617,7 @@ impl JobStatus {
             Self::DownloadingSegments => "downloading_segments",
             Self::Merging => "merging",
             Self::Remuxing => "remuxing",
+            Self::Paused => "paused",
             Self::Completed => "completed",
             Self::Error => "error",
             Self::Cancelled => "cancelled",
@@ -488,28 +867,47 @@ impl Job {
     }
 
     pub fn transition(&mut self, next: JobStatus) -> Result<(), CoreError> {
+        let prev = self.status;
         let allowed = matches!(
-            (self.status, next),
+            (prev, next),
             (
                 JobStatus::Queued,
-                JobStatus::DownloadingPlaylist | JobStatus::Cancelled | JobStatus::Error
+                JobStatus::DownloadingPlaylist
+                    | JobStatus::Paused
+                    | JobStatus::Cancelled
+                    | JobStatus::Error
             ) | (
                 JobStatus::DownloadingPlaylist,
-                JobStatus::DownloadingSegments | JobStatus::Cancelled | JobStatus::Error
+                JobStatus::DownloadingSegments
+                    | JobStatus::Paused
+                    | JobStatus::Cancelled
+                    | JobStatus::Error
             ) | (
                 JobStatus::DownloadingSegments,
-                JobStatus::Merging | JobStatus::Cancelled | JobStatus::Error
+                JobStatus::Merging
+                    | JobStatus::Paused
+                    | JobStatus::Cancelled
+                    | JobStatus::Error
             ) | (
                 JobStatus::Merging,
-                JobStatus::Remuxing | JobStatus::Cancelled | JobStatus::Error
+                JobStatus::Remuxing
+                    | JobStatus::Paused
+                    | JobStatus::Cancelled
+                    | JobStatus::Error
             ) | (
                 JobStatus::Remuxing,
-                JobStatus::Completed | JobStatus::Cancelled | JobStatus::Error
+                JobStatus::Completed
+                    | JobStatus::Paused
+                    | JobStatus::Cancelled
+                    | JobStatus::Error
+            ) | (
+                JobStatus::Paused,
+                JobStatus::Queued | JobStatus::Cancelled | JobStatus::Error
             )
         );
         if !allowed {
             return Err(CoreError::InvalidTransition {
-                from: self.status,
+                from: prev,
                 to: next,
             });
         }
@@ -517,8 +915,14 @@ impl Job {
         self.phase = next.as_str().to_owned();
         let now = now_ms();
         self.updated_at_ms = now;
-        if self.started_at_ms.is_none() && next != JobStatus::Cancelled {
+        if self.started_at_ms.is_none()
+            && !matches!(next, JobStatus::Cancelled | JobStatus::Paused | JobStatus::Queued)
+        {
             self.started_at_ms = Some(now);
+        }
+        if next == JobStatus::Paused || (prev == JobStatus::Paused && next == JobStatus::Queued) {
+            self.speed_bytes_per_sec = None;
+            self.error = None;
         }
         if next.is_terminal() {
             self.finished_at_ms = Some(now);
@@ -834,5 +1238,257 @@ mod tests {
         assert_eq!(OutputFormat::from_file_name("Clip.M4A"), OutputFormat::M4a);
         assert_eq!(OutputFormat::from_file_name("Song.mp3"), OutputFormat::Mp3);
         assert_eq!(OutputFormat::from_file_name("Movie.mp4"), OutputFormat::Mp4);
+    }
+
+    #[test]
+    fn job_pause_and_resume_transitions_preserve_progress() {
+        let mut q = Job::new("j-queued", "hls", "clip.mp4");
+        assert!(q.status.is_active());
+        assert!(!q.status.is_terminal());
+        q.transition(JobStatus::Paused).unwrap();
+        assert_eq!(q.status, JobStatus::Paused);
+        assert_eq!(q.phase, "paused");
+        assert!(!q.status.is_active());
+        assert!(!q.status.is_terminal());
+        assert!(q.started_at_ms.is_none());
+        assert!(q.finished_at_ms.is_none());
+
+        let mut pl = Job::new("j-pl", "hls", "clip.mp4");
+        pl.transition(JobStatus::DownloadingPlaylist).unwrap();
+        pl.transition(JobStatus::Paused).unwrap();
+        assert_eq!(pl.status, JobStatus::Paused);
+        assert!(pl.finished_at_ms.is_none());
+
+        let mut seg = Job::new("j-seg", "hls", "clip.mp4");
+        seg.transition(JobStatus::DownloadingPlaylist).unwrap();
+        seg.transition(JobStatus::DownloadingSegments).unwrap();
+        seg.progress = 50;
+        seg.downloaded_bytes = 2048;
+        seg.completed_segments = Some(2);
+        seg.total_segments = Some(4);
+        seg.speed_bytes_per_sec = Some(1024);
+        seg.error = Some("transient".into());
+        seg.transition(JobStatus::Paused).unwrap();
+        assert_eq!(seg.status, JobStatus::Paused);
+        assert_eq!(seg.progress, 50);
+        assert_eq!(seg.downloaded_bytes, 2048);
+        assert_eq!(seg.completed_segments, Some(2));
+        assert_eq!(seg.total_segments, Some(4));
+        assert!(seg.speed_bytes_per_sec.is_none());
+        assert!(seg.error.is_none());
+        assert!(seg.finished_at_ms.is_none());
+
+        // Resume back to queued preserves progress and clears speed/error.
+        seg.speed_bytes_per_sec = Some(512);
+        seg.error = Some("stale".into());
+        seg.transition(JobStatus::Queued).unwrap();
+        assert_eq!(seg.status, JobStatus::Queued);
+        assert_eq!(seg.progress, 50);
+        assert_eq!(seg.downloaded_bytes, 2048);
+        assert_eq!(seg.completed_segments, Some(2));
+        assert_eq!(seg.total_segments, Some(4));
+        assert!(seg.speed_bytes_per_sec.is_none());
+        assert!(seg.error.is_none());
+
+        // Paused -> Cancelled is valid and terminal.
+        let mut cancel_paused = Job::new("j-cp", "hls", "clip.mp4");
+        cancel_paused.transition(JobStatus::Paused).unwrap();
+        cancel_paused.transition(JobStatus::Cancelled).unwrap();
+        assert_eq!(cancel_paused.status, JobStatus::Cancelled);
+        assert!(cancel_paused.finished_at_ms.is_some());
+
+        // Reject invalid pause/resume transitions.
+        let mut done = Job::new("j-done", "hls", "clip.mp4");
+        done.transition(JobStatus::DownloadingPlaylist).unwrap();
+        done.transition(JobStatus::DownloadingSegments).unwrap();
+        done.transition(JobStatus::Merging).unwrap();
+        done.transition(JobStatus::Remuxing).unwrap();
+        done.transition(JobStatus::Completed).unwrap();
+        assert!(matches!(
+            done.transition(JobStatus::Paused),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+
+        let mut err = Job::new("j-err", "hls", "clip.mp4");
+        err.transition(JobStatus::Error).unwrap();
+        assert!(matches!(
+            err.transition(JobStatus::Paused),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+
+        assert!(matches!(
+            cancel_paused.transition(JobStatus::Paused),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+
+        let mut paused = Job::new("j-p", "hls", "clip.mp4");
+        paused.transition(JobStatus::Paused).unwrap();
+        assert!(matches!(
+            paused.transition(JobStatus::Completed),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+        assert!(matches!(
+            paused.transition(JobStatus::DownloadingSegments),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+    }
+
+    #[test]
+    fn fifo_queue_releases_slot_on_pause_and_requeues_on_resume() {
+        let mut q = FifoQueue::new(1);
+        q.enqueue("j1", 1);
+        q.enqueue("j2", 2);
+        q.enqueue("j3", 3);
+
+        assert_eq!(q.next_dispatchable(), Some(("j1".into(), 1)));
+        assert_eq!(q.next_dispatchable(), None);
+
+        // Pausing active j1 releases its slot so j2 dispatches next.
+        assert_eq!(q.finish(1), Some("j1".into()));
+        assert_eq!(q.next_dispatchable(), Some(("j2".into(), 2)));
+
+        // Pausing queued j3 removes it without blocking others.
+        assert_eq!(q.cancel_queued("j3"), vec![3]);
+        assert_eq!(q.queued_count(), 0);
+
+        // Re-enqueue j1 on resume; cannot overlap j2 while max_concurrent == 1.
+        q.enqueue("j1", 4);
+        assert_eq!(q.next_dispatchable(), None);
+
+        // Prevent overlapping runs for the same job ID even when capacity > 1.
+        q.set_max_concurrent(2);
+        q.enqueue("j2", 5);
+        assert_eq!(q.next_dispatchable(), Some(("j1".into(), 4)));
+        assert_eq!(q.next_dispatchable(), None);
+
+        // Once j2's earlier run finishes, its newer run may dispatch.
+        assert_eq!(q.finish(2), Some("j2".into()));
+        assert_eq!(q.next_dispatchable(), Some(("j2".into(), 5)));
+    }
+
+    #[test]
+    fn parse_and_format_clip_timestamps() {
+        assert_eq!(parse_timestamp_seconds("90"), Ok(90.0));
+        assert_eq!(parse_timestamp_seconds("12.5"), Ok(12.5));
+        assert_eq!(parse_timestamp_seconds("01:10"), Ok(70.0));
+        assert_eq!(parse_timestamp_seconds("1:05.5"), Ok(65.5));
+        assert_eq!(parse_timestamp_seconds("01:02:03.25"), Ok(3723.25));
+
+        for bad in ["", "-5", "01:75", "1:60:00", "1:2:3:4", "abc", "NaN"] {
+            assert!(parse_timestamp_seconds(bad).is_err(), "expected error for {bad:?}");
+        }
+
+        assert_eq!(format_timestamp_hms(70.0), "01:10");
+        assert_eq!(format_timestamp_hms(3723.25), "01:02:03.25");
+        assert_eq!(format_ytdlp_timestamp(70.0), "00:01:10");
+        assert_eq!(format_ytdlp_timestamp(12.5), "00:00:12.5");
+        assert_eq!(format_clip_filename_token(Some(70.0), Some(165.0)).as_deref(), Some("01m10s-02m45s"));
+        assert_eq!(format_clip_filename_token(Some(3723.0), Some(3900.0)).as_deref(), Some("01h02m03s-01h05m00s"));
+        assert_eq!(format_clip_filename_token(Some(70.0), None).as_deref(), Some("01m10s-end"));
+        assert_eq!(format_clip_filename_token(None, Some(165.0)).as_deref(), Some("00m00s-02m45s"));
+        assert_eq!(format_clip_filename_token(Some(0.0), None), None);
+        assert_eq!(format_clip_filename_token(None, None), None);
+    }
+
+    #[test]
+    fn clip_range_validation_and_ytdlp_section() {
+        let none_range = ClipRange { start_seconds: Some(0.0), end_seconds: None, accurate: false };
+        assert_eq!(none_range.validate(Some(120.0)), Ok(None));
+
+        let valid = ClipRange { start_seconds: Some(70.0), end_seconds: Some(165.0), accurate: true };
+        let validated = valid.validate(Some(300.0)).unwrap().unwrap();
+        assert_eq!(validated.display_label().as_deref(), Some("01:10 – 02:45"));
+        assert_eq!(validated.filename_token().as_deref(), Some("01m10s-02m45s"));
+        assert_eq!(validated.ytdlp_section().as_deref(), Some("*00:01:10-00:02:45"));
+
+        // Clamp end beyond known duration.
+        let clamped = ClipRange { start_seconds: Some(10.0), end_seconds: Some(500.0), accurate: false }
+            .validate(Some(120.0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(clamped.end_seconds, Some(120.0));
+
+        // Reject start >= end, negative start, and start >= duration.
+        assert!(ClipRange { start_seconds: Some(50.0), end_seconds: Some(50.0), accurate: false }.validate(None).is_err());
+        assert!(ClipRange { start_seconds: Some(-1.0), end_seconds: Some(10.0), accurate: false }.validate(None).is_err());
+        assert!(ClipRange { start_seconds: Some(120.0), end_seconds: None, accurate: false }.validate(Some(120.0)).is_err());
+        assert!(ClipRange { start_seconds: Some(150.0), end_seconds: Some(200.0), accurate: false }.validate(Some(120.0)).is_err());
+
+        // Start-only and end-only ytdlp sections.
+        assert_eq!(
+            ClipRange { start_seconds: Some(70.0), end_seconds: None, accurate: false }.ytdlp_section().as_deref(),
+            Some("*00:01:10-inf")
+        );
+        assert_eq!(
+            ClipRange { start_seconds: None, end_seconds: Some(165.0), accurate: false }.ytdlp_section().as_deref(),
+            Some("*00:00:00-00:02:45")
+        );
+    }
+
+    #[test]
+    fn render_filename_template_with_clip_formats_and_cleans_missing_token() {
+        assert_eq!(
+            render_filename_template_with_clip("{title} [{clip}]", "Demo", Some("1080p"), None, Some("01m10s-02m45s")),
+            "Demo [01m10s-02m45s]"
+        );
+        assert_eq!(
+            render_filename_template_with_clip("{title} [{clip}]", "Demo", Some("1080p"), None, None),
+            "Demo"
+        );
+        assert_eq!(
+            render_filename_template_with_clip("{title} [{quality}] [{clip}]", "Demo", Some("720p"), None, Some("00m10s-00m30s")),
+            "Demo [720p] [00m10s-00m30s]"
+        );
+        assert_eq!(
+            render_filename_template_with_clip("{title} [{quality}] [{clip}]", "Demo", None, None, None),
+            "Demo"
+        );
+    }
+
+    #[test]
+    fn subtitle_mode_and_options_validation_and_audio_skip() {
+        assert_eq!(SubtitleMode::parse("none"), Ok(SubtitleMode::None));
+        assert_eq!(SubtitleMode::parse("sidecar-srt"), Ok(SubtitleMode::SidecarSrt));
+        assert_eq!(SubtitleMode::parse("sidecar-vtt"), Ok(SubtitleMode::SidecarVtt));
+        assert_eq!(SubtitleMode::parse("embed-mp4"), Ok(SubtitleMode::EmbedMp4));
+        assert!(SubtitleMode::parse("burn-in").is_err());
+
+        assert!(!SubtitleMode::None.requires_ffmpeg());
+        assert!(!SubtitleMode::SidecarVtt.requires_ffmpeg());
+        assert!(SubtitleMode::SidecarSrt.requires_ffmpeg());
+        assert!(SubtitleMode::EmbedMp4.requires_ffmpeg());
+
+        let langs = normalize_subtitle_languages(&[
+            " en ".into(),
+            "EN".into(),
+            "id-ID".into(),
+            "".into(),
+        ])
+        .unwrap();
+        assert_eq!(langs, vec!["en", "id-ID"]);
+        assert!(normalize_subtitle_languages(&["bad/lang".into()]).is_err());
+
+        let opts = SubtitleOptions {
+            mode: SubtitleMode::EmbedMp4,
+            languages: langs,
+        };
+        assert!(opts.is_active());
+        assert_eq!(opts.display_label().as_deref(), Some("Embed MP4 · en, id-ID"));
+        assert!(opts.effective_for(OutputFormat::Mp4).is_some());
+        assert!(opts.effective_for(OutputFormat::M4a).is_none());
+        assert!(opts.effective_for(OutputFormat::Mp3).is_none());
+    }
+
+    #[test]
+    fn to_iso639_2_maps_common_bcp47_and_fallbacks() {
+        assert_eq!(to_iso639_2_language("en"), "eng");
+        assert_eq!(to_iso639_2_language("en-US"), "eng");
+        assert_eq!(to_iso639_2_language("id_ID"), "ind");
+        assert_eq!(to_iso639_2_language("ja"), "jpn");
+        assert_eq!(to_iso639_2_language("fil"), "tgl");
+        assert_eq!(to_iso639_2_language("tl-PH"), "tgl");
+        assert_eq!(to_iso639_2_language("eng"), "eng");
+        assert_eq!(to_iso639_2_language("xx"), "und");
+        assert_eq!(to_iso639_2_language(""), "und");
     }
 }

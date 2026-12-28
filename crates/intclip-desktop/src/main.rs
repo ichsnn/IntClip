@@ -52,7 +52,10 @@ const APP_USER_MODEL_ID: &str = "dev.intclip.desktop";
 const FALLBACK_TOAST_AUMID: &str =
     r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe";
 const MAX_ACTIVE_TOASTS: usize = 32;
+const SINGLE_INSTANCE_MUTEX_NAME: &str = r"Local\IntClip.Desktop.SingleInstance.Mutex";
+const SINGLE_INSTANCE_ACTIVATE_EVENT_NAME: &str = r"Local\IntClip.Desktop.SingleInstance.Activate";
 const TRAY_ICON_ID: &str = "main-tray";
+const PROXY_CREDENTIAL_TARGET: &str = "IntClip/ProxyAuth";
 const APP_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 const DEFAULT_BTBN_FFMPEG_URL: &str =
     "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
@@ -85,6 +88,40 @@ struct DesktopPrefsState {
 
 #[derive(Default, Clone)]
 struct TrayState(Arc<Mutex<Option<MenuItem<tauri::Wry>>>>);
+
+#[derive(Default, Clone)]
+struct AllowExitState(Arc<AtomicBool>);
+
+#[derive(Default, Clone)]
+struct PendingFocusJob(Arc<Mutex<Option<String>>>);
+
+#[derive(Default, Clone)]
+struct AutoUpdateChecked(Arc<AtomicBool>);
+
+fn should_prevent_exit(code: Option<i32>, allow_exit: bool) -> bool {
+    code.is_none() && !allow_exit
+}
+
+fn set_pending_focus_job(state: &PendingFocusJob, job_id: String) {
+    if let Ok(mut slot) = state.0.lock() {
+        *slot = Some(job_id);
+    }
+}
+
+fn take_pending_focus_job_inner(state: &PendingFocusJob) -> Option<String> {
+    state.0.lock().ok().and_then(|mut slot| slot.take())
+}
+
+fn consume_auto_update_check(state: &AutoUpdateChecked) -> bool {
+    !state.0.swap(true, Ordering::AcqRel)
+}
+
+fn request_app_exit(app: &tauri::AppHandle) {
+    app.state::<AllowExitState>()
+        .0
+        .store(true, Ordering::SeqCst);
+    app.exit(0);
+}
 
 #[cfg(windows)]
 struct ToastRequest {
@@ -252,28 +289,39 @@ fn desktop_prefs_json(prefs: &DesktopPrefs, start_with_windows: bool) -> Value {
 }
 
 fn is_active_status_str(status: &str) -> bool {
-    !matches!(status, "completed" | "error" | "cancelled")
+    !matches!(status, "completed" | "error" | "cancelled" | "paused")
 }
 
 fn format_tray_status(jobs: &[Value]) -> (String, String) {
     let mut downloading = 0usize;
     let mut queued = 0usize;
+    let mut paused = 0usize;
     for job in jobs {
         let status = job["status"].as_str().unwrap_or("");
         if status == "queued" {
             queued += 1;
+        } else if status == "paused" {
+            paused += 1;
         } else if is_active_status_str(status) {
             downloading += 1;
         }
     }
-    match (downloading, queued) {
-        (0, 0) => ("No active downloads".into(), "IntClip".into()),
-        (d, 0) => (format!("{d} downloading"), format!("IntClip — {d} downloading")),
-        (0, q) => (format!("{q} queued"), format!("IntClip — {q} queued")),
-        (d, q) => (
-            format!("{d} downloading · {q} queued"),
-            format!("IntClip — {d} downloading · {q} queued"),
-        ),
+    let mut parts = Vec::new();
+    if downloading > 0 {
+        parts.push(format!("{downloading} downloading"));
+    }
+    if queued > 0 {
+        parts.push(format!("{queued} queued"));
+    }
+    if paused > 0 {
+        parts.push(format!("{paused} paused"));
+    }
+    if parts.is_empty() {
+        ("No active downloads".into(), "IntClip".into())
+    } else {
+        let summary = parts.join(" · ");
+        let tooltip = format!("IntClip — {summary}");
+        (summary, tooltip)
     }
 }
 
@@ -468,8 +516,20 @@ fn toast_worker_loop(rx: mpsc::Receiver<ToastRequest>) {
         let job_id_cb = req.job_id.clone();
         let active_act = Arc::clone(&active);
         let activated = TypedEventHandler::new(move |_, _| {
-            show_main_window(&app_cb);
-            let _ = app_cb.emit("intclip-focus-job", json!({ "id": job_id_cb }));
+            let app_for_main = app_cb.clone();
+            let job_id_for_main = job_id_cb.clone();
+            let _ = app_cb.run_on_main_thread(move || {
+                if app_for_main.get_webview_window("main").is_some() {
+                    show_main_window(&app_for_main);
+                    let _ = app_for_main.emit("intclip-focus-job", json!({ "id": job_id_for_main }));
+                } else {
+                    set_pending_focus_job(
+                        &app_for_main.state::<PendingFocusJob>(),
+                        job_id_for_main,
+                    );
+                    show_main_window(&app_for_main);
+                }
+            });
             remove_active_toast(&active_act, toast_id);
             Ok(())
         });
@@ -554,11 +614,59 @@ fn show_windows_toast(app: tauri::AppHandle, job_id: String, title: String, body
     }
 }
 
+#[cfg(windows)]
+fn apply_windows_frame_style(window: &tauri::WebviewWindow) {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = HWND(raw_hwnd.0 as usize as *mut c_void);
+    let border_color: u32 = 0x003A_2923; // #23293a in Win32 BGR COLORREF (--line)
+    let corner_pref = DWMWCP_ROUND;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border_color as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&corner_pref).cast::<c_void>(),
+            std::mem::size_of_val(&corner_pref) as u32,
+        );
+    }
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        return;
+    }
+    let Some(config) = app.config().app.windows.first() else {
+        eprintln!("[intclip-desktop] missing main window config");
+        return;
+    };
+    match tauri::WebviewWindowBuilder::from_config(app, config).and_then(|builder| builder.build())
+    {
+        Ok(window) => {
+            #[cfg(windows)]
+            apply_windows_frame_style(&window);
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+        Err(err) => {
+            eprintln!("[intclip-desktop] failed creating main window: {err}");
+        }
     }
 }
 
@@ -574,8 +682,191 @@ fn trigger_tray_quit(app: tauri::AppHandle) {
     thread::spawn(move || {
         let engine_state = app.state::<DesktopState>().inner().clone();
         let _ = shutdown_engine_gracefully(&engine_state, true);
-        app.exit(0);
+        request_app_exit(&app);
     });
+}
+
+#[cfg(windows)]
+mod single_instance {
+    use std::ffi::c_void;
+    use std::thread;
+    use std::time::Duration;
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0,
+    };
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
+        WaitForMultipleObjects,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    use windows::core::{HSTRING, PCWSTR};
+
+    struct OwnedHandle(HANDLE);
+
+    unsafe impl Send for OwnedHandle {}
+
+    impl OwnedHandle {
+        fn invalid() -> Self {
+            Self(HANDLE(std::ptr::null_mut()))
+        }
+
+        fn is_valid(&self) -> bool {
+            !self.0.is_invalid() && !self.0.0.is_null()
+        }
+
+        fn as_raw_usize(&self) -> usize {
+            self.0.0 as usize
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if self.is_valid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub struct SingleInstanceGuard {
+        watcher: Option<thread::JoinHandle<()>>,
+        shutdown_event: OwnedHandle,
+        activate_event: OwnedHandle,
+        _mutex: OwnedHandle,
+    }
+
+    impl SingleInstanceGuard {
+        fn disabled() -> Self {
+            Self {
+                watcher: None,
+                shutdown_event: OwnedHandle::invalid(),
+                activate_event: OwnedHandle::invalid(),
+                _mutex: OwnedHandle::invalid(),
+            }
+        }
+
+        pub fn start_watcher<F>(&mut self, on_activate: F)
+        where
+            F: Fn() + Send + 'static,
+        {
+            if !self.activate_event.is_valid() || !self.shutdown_event.is_valid() {
+                return;
+            }
+            let activate_raw = self.activate_event.as_raw_usize();
+            let shutdown_raw = self.shutdown_event.as_raw_usize();
+            let handle = thread::Builder::new()
+                .name("intclip-single-instance".into())
+                .spawn(move || {
+                    let activate = HANDLE(activate_raw as *mut c_void);
+                    let shutdown = HANDLE(shutdown_raw as *mut c_void);
+                    let handles = [activate, shutdown];
+                    loop {
+                        let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                        if wait == WAIT_OBJECT_0 {
+                            on_activate();
+                        } else {
+                            break;
+                        }
+                    }
+                });
+            if let Ok(join_handle) = handle {
+                self.watcher = Some(join_handle);
+            }
+        }
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if self.shutdown_event.is_valid() {
+                unsafe {
+                    let _ = SetEvent(self.shutdown_event.0);
+                }
+            }
+            if let Some(watcher) = self.watcher.take() {
+                let _ = watcher.join();
+            }
+        }
+    }
+
+    pub enum SingleInstanceOutcome {
+        Primary(SingleInstanceGuard),
+        SecondaryNotified,
+    }
+
+    pub fn acquire_single_instance_named(
+        mutex_name: &str,
+        event_name: &str,
+        notify_existing: bool,
+    ) -> SingleInstanceOutcome {
+        let mutex_wide = HSTRING::from(mutex_name);
+        let event_wide = HSTRING::from(event_name);
+
+        let mutex_result = unsafe { CreateMutexW(None, false, PCWSTR(mutex_wide.as_ptr())) };
+        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+
+        let mutex = match mutex_result {
+            Ok(handle) => OwnedHandle(handle),
+            Err(err) => {
+                eprintln!("[intclip-desktop] single-instance mutex error: {err}");
+                return SingleInstanceOutcome::Primary(SingleInstanceGuard::disabled());
+            }
+        };
+
+        if already_exists {
+            drop(mutex);
+            if notify_existing {
+                unsafe {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                }
+                for _ in 0..20 {
+                    let opened = unsafe {
+                        OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event_wide.as_ptr()))
+                    };
+                    if let Ok(ev) = opened {
+                        let ev = OwnedHandle(ev);
+                        unsafe {
+                            let _ = SetEvent(ev.0);
+                        }
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            return SingleInstanceOutcome::SecondaryNotified;
+        }
+
+        let activate_event =
+            match unsafe { CreateEventW(None, false, false, PCWSTR(event_wide.as_ptr())) } {
+                Ok(handle) => OwnedHandle(handle),
+                Err(err) => {
+                    eprintln!("[intclip-desktop] single-instance activate event error: {err}");
+                    OwnedHandle::invalid()
+                }
+            };
+        let shutdown_event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+            Ok(handle) => OwnedHandle(handle),
+            Err(err) => {
+                eprintln!("[intclip-desktop] single-instance shutdown event error: {err}");
+                OwnedHandle::invalid()
+            }
+        };
+
+        SingleInstanceOutcome::Primary(SingleInstanceGuard {
+            watcher: None,
+            shutdown_event,
+            activate_event,
+            _mutex: mutex,
+        })
+    }
+
+    pub fn acquire_single_instance(notify_existing: bool) -> SingleInstanceOutcome {
+        acquire_single_instance_named(
+            super::SINGLE_INSTANCE_MUTEX_NAME,
+            super::SINGLE_INSTANCE_ACTIVATE_EVENT_NAME,
+            notify_existing,
+        )
+    }
 }
 
 fn main() {
@@ -587,18 +878,29 @@ fn main() {
         );
     }
 
+    let autostart_launch = std::env::args().any(|arg| arg == "--autostart");
+
+    #[cfg(windows)]
+    let mut single_instance =
+        match single_instance::acquire_single_instance(!autostart_launch) {
+            single_instance::SingleInstanceOutcome::Primary(guard) => guard,
+            single_instance::SingleInstanceOutcome::SecondaryNotified => return,
+        };
+
     let storage = resolve_storage_paths();
     let initial_prefs = load_desktop_prefs(&storage.data_dir);
     let prefs_state = DesktopPrefsState {
         data_dir: storage.data_dir.clone(),
         prefs: Arc::new(Mutex::new(initial_prefs)),
     };
-    let autostart_launch = std::env::args().any(|arg| arg == "--autostart");
 
     let app = tauri::Builder::default()
         .manage(DesktopState::default())
         .manage(prefs_state)
         .manage(TrayState::default())
+        .manage(AllowExitState::default())
+        .manage(PendingFocusJob::default())
+        .manage(AutoUpdateChecked::default())
         .manage(ToastDispatcher::new())
         .setup(move |app| {
             let open_item =
@@ -654,9 +956,15 @@ fn main() {
                 .map(|p| p.minimize_to_tray)
                 .unwrap_or(false);
             if autostart_launch && minimize_on_autostart {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
-                }
+                let app_handle = app.handle().clone();
+                let engine_state = app.state::<DesktopState>().inner().clone();
+                thread::spawn(move || {
+                    if let Err(err) = ensure_engine_started(app_handle, engine_state) {
+                        eprintln!("[intclip-desktop] failed starting engine in tray mode: {err}");
+                    }
+                });
+            } else {
+                show_main_window(app.handle());
             }
 
             let data_dir = app.state::<DesktopPrefsState>().data_dir.clone();
@@ -679,11 +987,15 @@ fn main() {
             open_download_folder,
             get_desktop_prefs,
             set_desktop_prefs,
+            get_proxy_auth_status,
+            save_proxy_credentials,
+            clear_proxy_credentials,
+            read_clipboard_text,
+            take_window_init_state,
             quit_app
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
                 let minimize_to_tray = window
                     .app_handle()
                     .state::<DesktopPrefsState>()
@@ -691,9 +1003,8 @@ fn main() {
                     .lock()
                     .map(|p| p.minimize_to_tray)
                     .unwrap_or(false);
-                if minimize_to_tray {
-                    let _ = window.hide();
-                } else {
+                if !minimize_to_tray {
+                    api.prevent_close();
                     let _ = window.emit("intclip-close-requested", ());
                 }
             }
@@ -701,11 +1012,30 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to build IntClip desktop");
 
-    app.run(|app, event| {
-        if matches!(event, tauri::RunEvent::Exit) {
+    #[cfg(windows)]
+    {
+        let handle = app.handle().clone();
+        single_instance.start_watcher(move || {
+            let h = handle.clone();
+            let _ = handle.run_on_main_thread(move || show_main_window(&h));
+        });
+    }
+
+    app.run(|app, event| match event {
+        tauri::RunEvent::ExitRequested { api, code, .. } => {
+            let allow_exit = app.state::<AllowExitState>().0.load(Ordering::SeqCst);
+            if should_prevent_exit(code, allow_exit) {
+                api.prevent_exit();
+            }
+        }
+        tauri::RunEvent::Exit => {
             stop_engine(&app.state::<DesktopState>());
         }
+        _ => {}
     });
+
+    #[cfg(windows)]
+    drop(single_instance);
 }
 
 #[tauri::command]
@@ -860,37 +1190,50 @@ async fn job_thumbnail(state: State<'_, DesktopState>, id: String) -> Result<Vec
     .map_err(|e| e.to_string())?
 }
 
+fn ensure_engine_started(app: tauri::AppHandle, state: DesktopState) -> Result<String, String> {
+    let mut engine = state.0.lock().map_err(|_| "Engine state unavailable.")?;
+    if let Some(process) = engine.as_mut() {
+        if process
+            .child
+            .try_wait()
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Ok(process.base_url.clone());
+        }
+    }
+    let process = start_engine()?;
+    let url = process.base_url.clone();
+    spawn_sse_bridge(
+        app,
+        url.clone(),
+        process.api_token.clone(),
+        Arc::clone(&process.sse_stop),
+    );
+    *engine = Some(process);
+    Ok(url)
+}
+
+#[tauri::command]
+fn take_window_init_state(
+    pending_focus: State<'_, PendingFocusJob>,
+    auto_update_checked: State<'_, AutoUpdateChecked>,
+) -> Value {
+    json!({
+        "pendingFocusJobId": take_pending_focus_job_inner(&pending_focus),
+        "shouldAutoCheckUpdate": consume_auto_update_check(&auto_update_checked),
+    })
+}
+
 #[tauri::command]
 async fn engine_start(
     app: tauri::AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<String, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut engine = state.0.lock().map_err(|_| "Engine state unavailable.")?;
-        if let Some(process) = engine.as_mut() {
-            if process
-                .child
-                .try_wait()
-                .map_err(|e| e.to_string())?
-                .is_none()
-            {
-                return Ok(process.base_url.clone());
-            }
-        }
-        let process = start_engine()?;
-        let url = process.base_url.clone();
-        spawn_sse_bridge(
-            app,
-            url.clone(),
-            process.api_token.clone(),
-            Arc::clone(&process.sse_stop),
-        );
-        *engine = Some(process);
-        Ok(url)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || ensure_engine_started(app, state))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 fn spawn_sse_bridge(
@@ -1059,6 +1402,58 @@ async fn engine_request(
     .map_err(|e| e.to_string())?
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn normalize_windows_shell_path(raw: &str) -> String {
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    stripped.replace('/', r"\").replace('"', "")
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn format_windows_explorer_select_arg(raw: &str) -> String {
+    format!("/select,\"{}\"", normalize_windows_shell_path(raw))
+}
+
+#[cfg(windows)]
+fn reveal_file_in_explorer(path: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    use windows::core::{HSTRING, PCWSTR};
+
+    let clean = normalize_windows_shell_path(path);
+    let wide = HSTRING::from(clean.as_str());
+    let shell_result = unsafe {
+        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+        let res = if pidl.is_null() {
+            Err(())
+        } else {
+            let r = SHOpenFolderAndSelectItems(pidl, None, 0).map_err(|_| ());
+            ILFree(Some(pidl));
+            r
+        };
+        if com_hr.is_ok() {
+            CoUninitialize();
+        }
+        res
+    };
+    if shell_result.is_ok() {
+        return Ok(());
+    }
+
+    Command::new("explorer.exe")
+        .raw_arg(format_windows_explorer_select_arg(path))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open output location: {e}"))
+}
+
 #[tauri::command]
 async fn show_in_folder(state: State<'_, DesktopState>, id: String) -> Result<(), String> {
     if !valid_id(&id) {
@@ -1073,11 +1468,18 @@ async fn show_in_folder(state: State<'_, DesktopState>, id: String) -> Result<()
         let path = job["output"]["path"]
             .as_str()
             .ok_or("Output path is unavailable.")?;
-        Command::new("explorer.exe")
-            .arg(format!("/select,{path}"))
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Could not open output location: {e}"))
+        #[cfg(windows)]
+        {
+            reveal_file_in_explorer(path)
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("explorer.exe")
+                .arg(format_windows_explorer_select_arg(path))
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Could not open output location: {e}"))
+        }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1138,7 +1540,7 @@ async fn quit_app(
     tauri::async_runtime::spawn_blocking(move || shutdown_engine_gracefully(&state, cancel))
         .await
         .map_err(|e| e.to_string())??;
-    app.exit(0);
+    request_app_exit(&app);
     Ok(())
 }
 
@@ -1149,12 +1551,14 @@ fn valid_id(id: &str) -> bool {
 fn allowed_route(method: &str, path: &str) -> bool {
     match (method, path) {
         ("GET", "/jobs" | "/health" | "/settings" | "/ip-check?proxy=0" | "/ip-check?proxy=1")
-        | ("POST", "/qualities" | "/thumbnail" | "/download" | "/settings") => true,
+        | ("POST", "/qualities" | "/playlist" | "/thumbnail" | "/download" | "/settings" | "/partial-cache/clear") => true,
         ("POST", path) => path
             .strip_prefix("/jobs/")
             .and_then(|rest| {
                 rest.strip_suffix("/cancel")
                     .or_else(|| rest.strip_suffix("/retry"))
+                    .or_else(|| rest.strip_suffix("/pause"))
+                    .or_else(|| rest.strip_suffix("/resume"))
             })
             .is_some_and(valid_id),
         _ => false,
@@ -1164,7 +1568,7 @@ fn allowed_route(method: &str, path: &str) -> bool {
 fn is_active(job: &Value) -> bool {
     !matches!(
         job["status"].as_str(),
-        Some("completed" | "error" | "cancelled")
+        Some("completed" | "error" | "cancelled" | "paused")
     )
 }
 
@@ -1290,8 +1694,9 @@ async fn open_download_folder(
         }
         let dir = target.ok_or("Download folder is not available.")?;
         fs::create_dir_all(&dir).map_err(|e| format!("Could not access folder: {e}"))?;
+        let dir_clean = normalize_windows_shell_path(&dir.to_string_lossy());
         Command::new("explorer.exe")
-            .arg(&dir)
+            .arg(&dir_clean)
             .spawn()
             .map(|_| ())
             .map_err(|e| format!("Could not open folder: {e}"))
@@ -1994,6 +2399,250 @@ fn app_data_dir() -> PathBuf {
     resolve_storage_paths().data_dir
 }
 
+#[cfg(windows)]
+mod proxy_credentials {
+    use windows::Win32::Foundation::ERROR_NOT_FOUND;
+    use windows::Win32::Security::Credentials::{
+        CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree,
+        CredReadW, CredWriteW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    fn to_wide_null(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn read_named(target: &str) -> Result<Option<(String, String)>, String> {
+        let target_w = to_wide_null(target);
+        let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
+        let res = unsafe { CredReadW(PCWSTR(target_w.as_ptr()), CRED_TYPE_GENERIC, None, &mut cred_ptr) };
+        if let Err(err) = res {
+            if err.code() == ERROR_NOT_FOUND.to_hresult() {
+                return Ok(None);
+            }
+            return Err(format!("Could not read proxy credentials: {err}"));
+        }
+        if cred_ptr.is_null() {
+            return Ok(None);
+        }
+        let result = unsafe {
+            let cred = &*cred_ptr;
+            let username = if cred.UserName.is_null() {
+                String::new()
+            } else {
+                cred.UserName
+                    .to_string()
+                    .map_err(|_| "Stored proxy username is invalid UTF-16.".to_owned())?
+            };
+            let password = if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
+                String::new()
+            } else {
+                let bytes = std::slice::from_raw_parts(
+                    cred.CredentialBlob,
+                    cred.CredentialBlobSize as usize,
+                );
+                String::from_utf8(bytes.to_vec())
+                    .map_err(|_| "Stored proxy password is invalid UTF-8.".to_owned())?
+            };
+            CredFree(cred_ptr.cast());
+            Ok(Some((username, password)))
+        };
+        result
+    }
+
+    pub fn write_named(target: &str, username: &str, password: &str) -> Result<(), String> {
+        let mut target_w = to_wide_null(target);
+        let mut user_w = to_wide_null(username);
+        let mut blob = password.as_bytes().to_vec();
+        let cred = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: PWSTR(target_w.as_mut_ptr()),
+            UserName: PWSTR(user_w.as_mut_ptr()),
+            CredentialBlobSize: blob.len() as u32,
+            CredentialBlob: if blob.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                blob.as_mut_ptr()
+            },
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            ..Default::default()
+        };
+        unsafe { CredWriteW(&cred, 0) }
+            .map_err(|err| format!("Could not save proxy credentials: {err}"))
+    }
+
+    pub fn delete_named(target: &str) -> Result<(), String> {
+        let target_w = to_wide_null(target);
+        let res = unsafe { CredDeleteW(PCWSTR(target_w.as_ptr()), CRED_TYPE_GENERIC, None) };
+        if let Err(err) = res {
+            if err.code() == ERROR_NOT_FOUND.to_hresult() {
+                return Ok(());
+            }
+            return Err(format!("Could not clear proxy credentials: {err}"));
+        }
+        Ok(())
+    }
+
+    pub fn read() -> Result<Option<(String, String)>, String> {
+        read_named(super::PROXY_CREDENTIAL_TARGET)
+    }
+
+    pub fn write(username: &str, password: &str) -> Result<(), String> {
+        write_named(super::PROXY_CREDENTIAL_TARGET, username, password)
+    }
+
+    pub fn delete() -> Result<(), String> {
+        delete_named(super::PROXY_CREDENTIAL_TARGET)
+    }
+}
+
+fn push_proxy_auth(base_url: &str, api_token: &str, creds: Option<(&str, &str)>) -> Result<(), String> {
+    let body = match creds {
+        Some((username, password)) => json!({ "username": username, "password": password }),
+        None => json!({ "clear": true }),
+    };
+    request("POST", &format!("{base_url}/proxy-auth"), api_token, Some(body)).map(|_| ())
+}
+
+fn sync_proxy_auth_to_engine(
+    state: &DesktopState,
+    creds: Option<(&str, &str)>,
+) -> Result<(), String> {
+    let Ok((base_url, api_token)) = engine_conn(state) else {
+        return Ok(());
+    };
+    push_proxy_auth(&base_url, &api_token, creds)
+}
+
+#[tauri::command]
+async fn get_proxy_auth_status() -> Result<Value, String> {
+    #[cfg(windows)]
+    {
+        return tauri::async_runtime::spawn_blocking(|| {
+            let creds = proxy_credentials::read()?;
+            Ok(match creds {
+                Some((username, _)) => json!({
+                    "hasCredentials": true,
+                    "username": username
+                }),
+                None => json!({
+                    "hasCredentials": false,
+                    "username": Value::Null
+                }),
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(json!({ "hasCredentials": false, "username": Value::Null }))
+    }
+}
+
+#[tauri::command]
+async fn save_proxy_credentials(
+    state: State<'_, DesktopState>,
+    username: String,
+    password: String,
+) -> Result<Value, String> {
+    let trimmed_user = username.trim().to_owned();
+    if trimmed_user.is_empty() || password.is_empty() {
+        return Err("Both proxy username and password are required.".into());
+    }
+    #[cfg(windows)]
+    {
+        let state = state.inner().clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            proxy_credentials::write(&trimmed_user, &password)?;
+            sync_proxy_auth_to_engine(&state, Some((&trimmed_user, &password)))?;
+            Ok(json!({
+                "hasCredentials": true,
+                "username": trimmed_user
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (state, trimmed_user, password);
+        Err("Windows Credential Manager is only available on Windows.".into())
+    }
+}
+
+#[tauri::command]
+async fn clear_proxy_credentials(state: State<'_, DesktopState>) -> Result<Value, String> {
+    #[cfg(windows)]
+    {
+        let state = state.inner().clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            proxy_credentials::delete()?;
+            sync_proxy_auth_to_engine(&state, None)?;
+            Ok(json!({
+                "hasCredentials": false,
+                "username": Value::Null
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        Err("Windows Credential Manager is only available on Windows.".into())
+    }
+}
+
+#[cfg(windows)]
+fn read_windows_clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX_CLIPBOARD_UTF16_LEN: usize = 8192;
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < MAX_CLIPBOARD_UTF16_LEN && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let _ = GlobalUnlock(hglobal);
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+#[tauri::command]
+fn read_clipboard_text() -> Option<String> {
+    #[cfg(windows)]
+    {
+        read_windows_clipboard_text()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 fn start_engine() -> Result<EngineProcess, String> {
     let storage = resolve_storage_paths();
     let data_dir = storage.data_dir;
@@ -2055,13 +2704,25 @@ fn start_engine() -> Result<EngineProcess, String> {
         if let Ok(bytes) = fs::read(&handshake) {
             if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
                 if value["runtime"] == "rust" {
+                    let base_url = format!(
+                        "http://{}:{}",
+                        value["host"].as_str().unwrap_or("127.0.0.1"),
+                        value["port"].as_u64().unwrap_or(8787)
+                    );
+                    let api_token = value["token"].as_str().unwrap_or_default().to_owned();
+                    #[cfg(windows)]
+                    if let Ok(Some((username, password))) = proxy_credentials::read() {
+                        if let Err(err) =
+                            push_proxy_auth(&base_url, &api_token, Some((&username, &password)))
+                        {
+                            eprintln!(
+                                "[intclip-desktop] failed syncing proxy credentials to engine: {err}"
+                            );
+                        }
+                    }
                     return Ok(EngineProcess {
-                        base_url: format!(
-                            "http://{}:{}",
-                            value["host"].as_str().unwrap_or("127.0.0.1"),
-                            value["port"].as_u64().unwrap_or(8787)
-                        ),
-                        api_token: value["token"].as_str().unwrap_or_default().to_owned(),
+                        base_url,
+                        api_token,
                         child,
                         parent_pipe,
                         sse_stop: Arc::new(AtomicBool::new(false)),
@@ -2434,7 +3095,7 @@ Remove-Item -Recurse -Force -LiteralPath $env:INTCLIP_UPDATE_ROOT -ErrorAction S
             let app_handle = app.clone();
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(250));
-                app_handle.exit(0);
+                request_app_exit(&app_handle);
             });
         }
         #[cfg(not(windows))]
@@ -2500,6 +3161,18 @@ mod tests {
                 "IntClip — 1 downloading · 1 queued".into()
             )
         );
+        let jobs_paused = vec![json!({ "status": "paused" }), json!({ "status": "paused" })];
+        assert_eq!(
+            format_tray_status(&jobs_paused),
+            ("2 paused".into(), "IntClip — 2 paused".into())
+        );
+        assert!(!is_active(&json!({ "status": "paused" })));
+        assert!(!should_notify_transition(
+            Some("downloading_segments"),
+            "paused",
+            false,
+            true
+        ));
     }
 
     #[test]
@@ -2639,12 +3312,18 @@ mod tests {
     }
 
     #[test]
-    fn allowed_route_permits_retry_and_cancel_with_valid_ids() {
+    fn allowed_route_permits_retry_cancel_pause_resume_and_cache_clear() {
         assert!(allowed_route("POST", "/jobs/12345-abc/cancel"));
         assert!(allowed_route("POST", "/jobs/12345-abc/retry"));
+        assert!(allowed_route("POST", "/jobs/12345-abc/pause"));
+        assert!(allowed_route("POST", "/jobs/12345-abc/resume"));
+        assert!(allowed_route("POST", "/partial-cache/clear"));
+        assert!(allowed_route("POST", "/playlist"));
         assert!(!allowed_route("POST", "/jobs/../evil/retry"));
-        assert!(!allowed_route("POST", "/jobs/bad!id/retry"));
+        assert!(!allowed_route("POST", "/jobs/../evil/pause"));
+        assert!(!allowed_route("POST", "/jobs/bad!id/resume"));
         assert!(!allowed_route("GET", "/jobs/12345-abc/retry"));
+        assert!(!allowed_route("GET", "/jobs/12345-abc/pause"));
         assert!(allowed_route("GET", "/settings"));
         assert!(allowed_route("POST", "/settings"));
     }
@@ -2949,5 +3628,121 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
         assert!(leftovers.is_empty(), "unexpected leftover files: {leftovers:?}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn single_instance_blocks_second_acquire_and_signals_activate_event() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let pid = std::process::id();
+        let mutex_name = format!(r"Local\IntClip.Test.Mutex.{pid}.{nonce}");
+        let event_name = format!(r"Local\IntClip.Test.Event.{pid}.{nonce}");
+
+        let mut guard = match single_instance::acquire_single_instance_named(
+            &mutex_name,
+            &event_name,
+            true,
+        ) {
+            single_instance::SingleInstanceOutcome::Primary(g) => g,
+            single_instance::SingleInstanceOutcome::SecondaryNotified => {
+                panic!("first acquire must be primary");
+            }
+        };
+
+        let (tx, rx) = mpsc::channel();
+        guard.start_watcher(move || {
+            let _ = tx.send(());
+        });
+
+        let second =
+            single_instance::acquire_single_instance_named(&mutex_name, &event_name, true);
+        assert!(matches!(
+            second,
+            single_instance::SingleInstanceOutcome::SecondaryNotified
+        ));
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("expected activate signal from second instance");
+
+        let third =
+            single_instance::acquire_single_instance_named(&mutex_name, &event_name, false);
+        assert!(matches!(
+            third,
+            single_instance::SingleInstanceOutcome::SecondaryNotified
+        ));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "notify_existing=false must not signal activate event"
+        );
+
+        drop(guard);
+
+        let after_drop =
+            single_instance::acquire_single_instance_named(&mutex_name, &event_name, true);
+        assert!(matches!(
+            after_drop,
+            single_instance::SingleInstanceOutcome::Primary(_)
+        ));
+    }
+
+    #[test]
+    fn formats_windows_explorer_select_arg_for_spaces_unicode_and_verbatim_paths() {
+        assert_eq!(
+            format_windows_explorer_select_arg(
+                r"C:\Users\IchsanN\Downloads\IntClip\DLDSS-600_ A Mom—The Kids' Pool.mp4"
+            ),
+            r#"/select,"C:\Users\IchsanN\Downloads\IntClip\DLDSS-600_ A Mom—The Kids' Pool.mp4""#
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(r"\\?\C:/Downloads/my video.mp4"),
+            r#"/select,"C:\Downloads\my video.mp4""#
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(r"\\?\UNC\server\share\clip 1.mp4"),
+            r#"/select,"\\server\share\clip 1.mp4""#
+        );
+    }
+
+    #[test]
+    fn prevent_exit_only_when_no_code_and_not_allowed() {
+        assert!(should_prevent_exit(None, false));
+        assert!(!should_prevent_exit(None, true));
+        assert!(!should_prevent_exit(Some(0), false));
+        assert!(!should_prevent_exit(Some(0), true));
+    }
+
+    #[test]
+    fn pending_focus_job_and_auto_update_check_are_consumed_once() {
+        let pending = PendingFocusJob::default();
+        assert_eq!(take_pending_focus_job_inner(&pending), None);
+        set_pending_focus_job(&pending, "job-123".to_owned());
+        assert_eq!(
+            take_pending_focus_job_inner(&pending).as_deref(),
+            Some("job-123")
+        );
+        assert_eq!(take_pending_focus_job_inner(&pending), None);
+
+        let checked = AutoUpdateChecked::default();
+        assert!(consume_auto_update_check(&checked));
+        assert!(!consume_auto_update_check(&checked));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn proxy_credentials_roundtrip_and_clear_in_windows_credential_manager() {
+        let target = format!("IntClip/ProxyAuth/Test-{}", std::process::id());
+        let _ = proxy_credentials::delete_named(&target);
+        assert_eq!(proxy_credentials::read_named(&target).unwrap(), None);
+
+        proxy_credentials::write_named(&target, "alice", "s3cr3t-pass!").unwrap();
+        assert_eq!(
+            proxy_credentials::read_named(&target).unwrap(),
+            Some(("alice".to_owned(), "s3cr3t-pass!".to_owned()))
+        );
+
+        proxy_credentials::delete_named(&target).unwrap();
+        assert_eq!(proxy_credentials::read_named(&target).unwrap(), None);
     }
 }

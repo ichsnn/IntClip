@@ -28,10 +28,10 @@ flowchart LR
 
 ### Cargo workspace & crates
 
-- **`crates/intclip-core`**: generic job lifecycle, schema contracts, explicit routing context, and fail-closed proxy configuration.
-- **`crates/intclip-hls`**: HLS master/media playlist parser, nested-master resolution, preview extraction, cancellable async segment downloader with bounded workers, per-job token-bucket rate limiting & retries, and FFmpeg MP4/M4A/MP3 remuxing/transcoding.
-- **`crates/intclip-engine`**: loopback HTTP/1.1 API host (`127.0.0.1:8787`), OS file locking (`.engine.lock`), FIFO download queue scheduler (`maxConcurrentJobs`), job repository (`.jobs/`) with privacy-preserving retry metadata, filename templates & collision-safe deduplication, `EventHub` SSE broadcaster (`GET /events`), `web.rs` (`yt-dlp` + HTML `.m3u8` + `ffmpegSource` resolution), FFmpeg job thumbnail cache, and local API security (CSPRNG session token + strict extension `Origin` / `X-IntClip-Client: extension` / Fetch-Metadata checks).
-- **`crates/intclip-desktop`**: standalone Tauri v2 desktop app (excluded from root workspace) that spawns and watches `intclip-engine` via parent-stdin pipe, reads `engine-handshake.json` (`token`), bridges SSE `/events` to Tauri events, and provides installed/portable storage mode, native folder picker, parallel `yt-dlp` & FFmpeg installers, Batch URLs mode, system tray with opt-in minimize-to-tray and Start with Windows, and native Windows WinRT toast notifications.
+- **`crates/intclip-core`**: generic job lifecycle (including `Paused` transitions), clip-range & subtitle contracts, smart filename template rendering (`{clip}`), explicit routing context, and fail-closed proxy configuration.
+- **`crates/intclip-hls`**: HLS master/media playlist parser (including `TYPE=SUBTITLES` WebVTT renditions), nested-master resolution, `#EXTINF` clip pruning, resumable `.partial/` segment checkpoints, preview extraction, cancellable async segment downloader with bounded workers, per-job token-bucket rate limiting & retries, and FFmpeg MP4/M4A/MP3 remuxing/transcoding with sidecar `.srt`/`.vtt` or `mov_text` subtitle muxing.
+- **`crates/intclip-engine`**: loopback HTTP/1.1 API host (`127.0.0.1:8787`), OS file locking (`.engine.lock`), FIFO download queue scheduler (`maxConcurrentJobs`), job repository (`.jobs/`) with privacy-preserving pause/resume/retry metadata, in-memory proxy credentials (`POST /proxy-auth`) + `HLS_PROXY_URL` override precedence, filename templates & collision-safe deduplication, `EventHub` SSE broadcaster (`GET /events`), `web.rs` (`yt-dlp` video/playlist/subtitle/clip integration + HTML `.m3u8` + `ffmpegSource` resolution), FFmpeg job thumbnail cache, and local API security (CSPRNG session token + strict extension `Origin` / `X-IntClip-Client: extension` / Fetch-Metadata checks).
+- **`crates/intclip-desktop`**: standalone Tauri v2 desktop app (excluded from root workspace) that spawns and watches `intclip-engine` via parent-stdin pipe, reads `engine-handshake.json` (`token`), syncs Windows Credential Manager (`IntClip/ProxyAuth`) credentials, bridges SSE `/events` to Tauri events, and provides installed/portable storage mode, native folder picker, parallel `yt-dlp` & FFmpeg installers, Single/Batch/Playlist modes, Drag & Drop URL capture, opt-in clipboard watcher, keyboard shortcuts, system tray (destroying the WebView2 window while idling in tray) with Start with Windows, and native Windows WinRT toast notifications.
 
 ### Browser extension (`extension/`)
 
@@ -47,12 +47,16 @@ All routes are served on `http://127.0.0.1:8787`.
 | --- | --- |
 | `GET /health` | Runtime identity, version, proxy, `yt-dlp`, FFmpeg (`ffmpegSource`), storage mode, and `apiAuth` |
 | `GET /events` | Chunked SSE stream emitting `event: jobs` snapshots and 15s keepalives |
-| `GET /settings` / `POST /settings` | Read or update `outputDir`, `maxConcurrentJobs`, `speedLimitKBps`, and `filenameTemplate` |
+| `GET /settings` / `POST /settings` | Read or update `outputDir`, `maxConcurrentJobs`, `speedLimitKBps`, `filenameTemplate`, and non-secret `proxyUrl` |
+| `POST /proxy-auth` | Token-only endpoint setting/clearing in-memory proxy credentials |
+| `POST /partial-cache/clear` | Remove inactive/paused `.partial/` checkpoints |
 | `GET /ip-check?proxy=0\|1` | Egress IP check through the selected route |
 | `GET /jobs` / `GET /jobs/:id` | List or read job snapshots (omits `sourceUrl`) |
-| `POST /qualities` | Inspect HLS variants or web video formats |
-| `POST /thumbnail` | Extract a preview frame from a short HLS sample |
-| `POST /download` | Queue a download job (MP4, audio-only M4A, or MP3) |
+| `POST /qualities` | Inspect HLS variants, subtitles, or web video formats |
+| `POST /playlist` | Flat playlist inspection via `yt-dlp` (`offset` / `limit`) |
+| `POST /thumbnail` | Extract a preview frame from a short HLS sample or proxy-aware `imageUrl` |
+| `POST /download` | Queue a download job (MP4, audio-only M4A/MP3, optional clip range & subtitles) |
+| `POST /jobs/:id/pause` / `POST /jobs/:id/resume` | Pause an active/queued job or resume from checkpoint |
 | `POST /jobs/:id/retry` | Re-queue a failed or cancelled job |
 | `POST /jobs/:id/cancel` | Cancel an active or queued job |
 | `POST /jobs/:id/play` | Open a completed file with the OS default player |

@@ -8,11 +8,17 @@ const DEFAULT_SETTINGS = {
   defaultRoute: "direct",
   rememberFilters: true,
   autoSelectNew: true,
-  autoCheckUpdates: true
+  autoCheckUpdates: true,
+  watchClipboard: false
 };
 
 let online = false;
 let proxyConfigured = false;
+let proxyUrl = "";
+let proxySource = "unconfigured";
+let proxyEnvOverride = null;
+let proxyAuthHasCreds = false;
+let proxyAuthUsername = "";
 let ytdlpAvailable = null;
 let ffmpegAvailable = null;
 let ffmpegSource = "missing";
@@ -35,6 +41,8 @@ let downloadDir = "";
 let maxConcurrentJobs = 2;
 let speedLimitKBps = 0;
 let filenameTemplate = "{title}";
+let partialCacheBytes = 0;
+let partialCacheCount = 0;
 let addMode = "single";
 let desktopPrefs = {
   minimizeToTray: false,
@@ -46,6 +54,19 @@ let lastCheckedId = null;
 let addFetchSeq = 0;
 let addStream = null;
 let addNameEdited = false;
+let playlistFetchSeq = 0;
+let playlistState = null;
+let playlistEntries = [];
+const playlistSelected = new Set();
+const playlistThumbCache = new Map();
+const playlistThumbPending = new Set();
+const playlistThumbQueue = [];
+let playlistThumbWorkers = 0;
+let playlistThumbObserver = null;
+let dragDepth = 0;
+let clipboardCandidateUrl = null;
+let lastSeenClipboardUrl = null;
+let clipboardChecking = false;
 const checkedIds = new Set();
 const rows = new Map();
 const thumbnails = new Map();
@@ -62,7 +83,10 @@ const message = text => {
   node.title = value;
 };
 
-const active = job => !["completed", "error", "cancelled"].includes(job.status);
+const active = job => !["completed", "error", "cancelled", "paused"].includes(job.status);
+const isPaused = job => job.status === "paused";
+const canPause = job => active(job) && job.canPause !== false;
+const canResume = job => isPaused(job) && job.canResume !== false;
 const canRetry = job => ["error", "cancelled"].includes(job.status) && job.canRetry !== false;
 const isAudioOnlyJob = job => /\.(m4a|mp3)$/i.test(job?.fileName || "") || ["m4a", "mp3"].includes(job?.outputFormat);
 
@@ -70,6 +94,26 @@ async function retryJob(id) {
   if (!id) return;
   try {
     await call("POST", `/jobs/${id}/retry`, {});
+    await refreshJobs();
+  } catch (error) {
+    message(error);
+  }
+}
+
+async function pauseJob(id) {
+  if (!id) return;
+  try {
+    await call("POST", `/jobs/${id}/pause`, {});
+    await refreshJobs();
+  } catch (error) {
+    message(error);
+  }
+}
+
+async function resumeJob(id) {
+  if (!id) return;
+  try {
+    await call("POST", `/jobs/${id}/resume`, {});
     await refreshJobs();
   } catch (error) {
     message(error);
@@ -137,6 +181,7 @@ function formatStatus(status) {
 
 function jobCategory(job) {
   if (job.status === "completed") return job.fileAvailable ? "completed" : "missing";
+  if (job.status === "paused") return "paused";
   if (job.status === "error") return "failed";
   if (active(job)) return "uncompleted";
   return "other";
@@ -152,11 +197,12 @@ function jobSize(job) {
   return value != null && Number.isFinite(num) ? num : null;
 }
 
-const statusRank = { uncompleted: 0, completed: 1, missing: 2, failed: 3, other: 4 };
+const statusRank = { uncompleted: 0, paused: 1, completed: 2, missing: 3, failed: 4, other: 5 };
 const statusOptionLabels = [
   ["all", "All statuses"],
   ["completed", "Completed"],
   ["uncompleted", "Uncompleted"],
+  ["paused", "Paused"],
   ["failed", "Failed"],
   ["missing", "Missing"],
   ["other", "Other"]
@@ -207,7 +253,7 @@ function compareJobs(a, b, mode) {
 }
 
 function updateFilterCounts() {
-  const counts = { all: jobs.length, completed: 0, uncompleted: 0, failed: 0, missing: 0, other: 0 };
+  const counts = { all: jobs.length, completed: 0, uncompleted: 0, paused: 0, failed: 0, missing: 0, other: 0 };
   for (const job of jobs) counts[jobCategory(job)]++;
   const select = byId("status-filter");
   for (const [value, label] of statusOptionLabels) {
@@ -224,7 +270,25 @@ function pluralFiles(count) {
 
 function buildRowSubtitle(job) {
   if (job.status === "queued") {
-    return { text: "Waiting in queue…", isError: false };
+    const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 0)));
+    return { text: pct > 0 ? `Waiting in queue · ${pct}% saved` : "Waiting in queue…", isError: false };
+  }
+  if (job.status === "paused") {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 0)));
+    const parts = [`Paused · ${pct}%`];
+    if (job.totalSegments > 0) parts.push(`${job.completedSegments || 0}/${job.totalSegments} segs`);
+    else if (job.downloadedBytes > 0) parts.push(formatSize(job.downloadedBytes));
+    return { text: parts.join(" · "), isError: false };
+  }
+  if (job.status === "merging") {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 90)));
+    const parts = [`Merging segments…`, `${pct}%`];
+    if (job.totalSegments > 0) parts.push(`${job.completedSegments || 0}/${job.totalSegments} segs`);
+    return { text: parts.join(" · "), isError: false };
+  }
+  if (job.status === "remuxing") {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 95)));
+    return { text: `Remuxing video… · ${pct}%`, isError: false };
   }
   if (active(job)) {
     const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 0)));
@@ -241,6 +305,7 @@ function buildRowSubtitle(job) {
   }
   const parts = [];
   if (job.qualityLabel) parts.push(job.qualityLabel);
+  if (job.clipLabel) parts.push(`Clip ${job.clipLabel}`);
   const date = formatDateShort(job.createdAt);
   if (date) parts.push(date);
   return { text: parts.join(" · "), isError: false };
@@ -302,6 +367,8 @@ function selectJob(id) {
 
 const iconPaths = {
   play: "M8 5l12 7-12 7z",
+  resume: "M8 5l12 7-12 7z",
+  pause: "M7 5h4v14H7zM13 5h4v14h-4z",
   retry: "M21 12a9 9 0 1 1-2.64-6.36L21 8M21 3v5h-5",
   folder: "M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
   delete: "M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"
@@ -320,7 +387,7 @@ function rowAction(kind, label, handler) {
   svg.setAttribute("aria-hidden", "true");
   const path = document.createElementNS(ns, "path");
   path.setAttribute("d", iconPaths[kind]);
-  path.setAttribute("fill", kind === "play" ? "currentColor" : "none");
+  path.setAttribute("fill", (kind === "play" || kind === "resume" || kind === "pause") ? "currentColor" : "none");
   path.setAttribute("stroke", "currentColor");
   path.setAttribute("stroke-width", "1.75");
   path.setAttribute("stroke-linecap", "round");
@@ -402,16 +469,27 @@ function syncSelectionUI() {
     .map(id => jobs.find(item => item.id === id))
     .filter(Boolean);
   const activeCount = selectedJobs.filter(active).length;
+  const pausableCount = selectedJobs.filter(canPause).length;
+  const resumableCount = selectedJobs.filter(canResume).length;
+  const cancellableCount = selectedJobs.filter(job => active(job) || isPaused(job)).length;
   const retryableCount = selectedJobs.filter(canRetry).length;
   const deletableCount = selectedJobs.length - activeCount;
+
+  const resumeBtn = byId("bulk-resume");
+  resumeBtn.hidden = resumableCount === 0;
+  resumeBtn.textContent = resumableCount === 1 ? "Resume (1)" : `Resume (${resumableCount})`;
+
+  const pauseBtn = byId("bulk-pause");
+  pauseBtn.hidden = pausableCount === 0;
+  pauseBtn.textContent = pausableCount === 1 ? "Pause (1)" : `Pause (${pausableCount})`;
 
   const retryBtn = byId("bulk-retry");
   retryBtn.hidden = retryableCount === 0;
   retryBtn.textContent = retryableCount === 1 ? "Retry (1)" : `Retry (${retryableCount})`;
 
   const cancelBtn = byId("bulk-cancel");
-  cancelBtn.hidden = activeCount === 0;
-  cancelBtn.textContent = activeCount === 1 ? "Cancel (1)" : `Cancel (${activeCount})`;
+  cancelBtn.hidden = cancellableCount === 0;
+  cancelBtn.textContent = cancellableCount === 1 ? "Cancel (1)" : `Cancel (${cancellableCount})`;
 
   const deleteBtn = byId("bulk-delete");
   deleteBtn.hidden = deletableCount === 0;
@@ -447,6 +525,7 @@ function renderSelection() {
   byId("detail-name").textContent = job.fileName || "Download";
   const viewStatus = displayStatus(job);
   const isActive = active(job);
+  const paused = isPaused(job);
   const isQueued = job.status === "queued";
   const status = byId("detail-status");
   status.textContent = formatStatus(viewStatus);
@@ -458,18 +537,28 @@ function renderSelection() {
   progress.value = pct;
   progress.dataset.status = viewStatus;
   byId("detail-progress-value").textContent = `${Math.round(pct)}%`;
+  const isPostProcess = job.status === "merging" || job.status === "remuxing";
   byId("detail-progress-label").textContent = viewStatus === "missing"
     ? "File missing"
-    : isQueued ? "Queued" : job.status === "completed" ? "Completed" : "Progress";
+    : paused ? "Paused"
+    : isQueued ? "Queued"
+    : job.status === "merging" ? "Merging"
+    : job.status === "remuxing" ? "Remuxing"
+    : job.status === "completed" ? "Completed" : "Progress";
 
   const date = job.createdAt ? new Date(job.createdAt).toLocaleString() : "—";
   const fields = [
     ["Added", date],
     ["Size", formatSize(job.fileSize ?? job.output?.sizeBytes)],
     ["Downloaded", formatSize(job.downloadedBytes)],
-    ["Speed", isActive && !isQueued ? `${formatSize(job.speedBytesPerSec || 0)}/s` : "—"],
+    ["Speed", isActive && !isQueued && !isPostProcess ? `${formatSize(job.speedBytesPerSec || 0)}/s` : "—"],
     ["Segments", job.sourceType === "web" && !job.totalSegments ? "—" : `${job.completedSegments || 0} / ${job.totalSegments || 0}`],
     ["Quality", job.qualityLabel || "—"],
+    ...(job.clipLabel ? [["Clip", job.clipAccurate ? `${job.clipLabel} (exact)` : job.clipLabel]] : []),
+    ...(job.subtitleLabel || job.subtitleLanguages?.length ? [[
+      "Subtitles",
+      `${job.subtitleLabel || job.subtitleLanguages.join(", ")}${Array.isArray(job.subtitleFiles) && job.subtitleFiles.length ? ` (${job.subtitleFiles.length} file${job.subtitleFiles.length === 1 ? "" : "s"})` : ""}`
+    ]] : []),
     ["Connection", job.route || "—"],
     ["Location", job.output?.path || "—", "path-value"]
   ];
@@ -483,11 +572,15 @@ function renderSelection() {
   byId("detail-error").textContent = job.error || "";
 
   const retryable = canRetry(job);
+  const pausable = canPause(job);
+  const resumable = canResume(job);
+  byId("detail-resume").hidden = !resumable;
+  byId("detail-pause").hidden = !pausable;
   byId("detail-retry").hidden = !retryable;
   byId("detail-play").hidden = !job.fileAvailable;
   byId("show-folder").hidden = !job.fileAvailable;
   byId("detail-delete").hidden = isActive;
-  byId("cancel-job").hidden = !isActive;
+  byId("cancel-job").hidden = !(isActive || paused);
 }
 
 function renderJobs() {
@@ -563,6 +656,8 @@ function renderJobs() {
 
       const actions = element("div", undefined, "row-actions");
       actions.append(
+        rowAction("pause", "Pause download", () => pauseJob(job.id)),
+        rowAction("resume", "Resume download", () => resumeJob(job.id)),
         rowAction("retry", "Retry download", () => retryJob(job.id)),
         rowAction("play", "Play video", () => invoke("play_job", { id: job.id })),
         rowAction("folder", "Show in folder", () => invoke("show_in_folder", { id: job.id })),
@@ -578,20 +673,27 @@ function renderJobs() {
     if (container.children[index] !== row) container.insertBefore(row, container.children[index] || null);
 
     const isActive = active(job);
+    const paused = isPaused(job);
     const fileName = job.fileName || "Download";
     row.dataset.status = job.status;
     row.dataset.selected = String(selectedId === job.id);
     row.querySelector(".file-cell").setAttribute("aria-pressed", String(selectedId === job.id));
 
+    const pausable = canPause(job);
+    const resumable = canResume(job);
     const retryable = canRetry(job);
     const isQueued = job.status === "queued";
+    const pauseBtn = row.querySelector(".row-action.pause");
+    const resumeBtn = row.querySelector(".row-action.resume");
     const retryBtn = row.querySelector(".row-action.retry");
     const playBtn = row.querySelector(".row-action.play");
     const folderBtn = row.querySelector(".row-action.folder");
     const deleteBtn = row.querySelector(".row-action.delete");
+    pauseBtn.hidden = !pausable;
+    resumeBtn.hidden = !resumable;
     retryBtn.hidden = !retryable;
-    playBtn.hidden = retryable;
-    folderBtn.hidden = retryable;
+    playBtn.hidden = pausable || resumable || retryable;
+    folderBtn.hidden = pausable || resumable || retryable;
     playBtn.disabled = folderBtn.disabled = !job.fileAvailable;
     deleteBtn.disabled = isActive;
 
@@ -608,8 +710,12 @@ function renderJobs() {
     subEl.classList.toggle("error-text", sub.isError);
 
     const progEl = row.querySelector(".row-progress");
-    progEl.hidden = !isActive || isQueued;
-    if (isActive && !isQueued) progEl.value = Math.max(0, Math.min(100, Number(job.progress) || 0));
+    const showProgress = (isActive && !isQueued) || paused;
+    progEl.hidden = !showProgress;
+    if (showProgress) {
+      progEl.value = Math.max(0, Math.min(100, Number(job.progress) || 0));
+      progEl.dataset.status = paused ? "paused" : job.status;
+    }
 
     const viewStatus = displayStatus(job);
     const pill = row.querySelector(".status-pill");
@@ -743,7 +849,8 @@ function loadSettings() {
     const rememberFilters = raw.rememberFilters !== false;
     const autoSelectNew = raw.autoSelectNew !== false;
     const autoCheckUpdates = raw.autoCheckUpdates !== false;
-    return { workerCount, defaultRoute, rememberFilters, autoSelectNew, autoCheckUpdates };
+    const watchClipboard = raw.watchClipboard === true;
+    return { workerCount, defaultRoute, rememberFilters, autoSelectNew, autoCheckUpdates, watchClipboard };
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
@@ -882,6 +989,68 @@ function applyEngineSettingsSnapshot(data) {
   if (typeof data.filenameTemplate === "string" && data.filenameTemplate) {
     filenameTemplate = data.filenameTemplate;
   }
+  if (typeof data.partialCacheBytes === "number" && Number.isFinite(data.partialCacheBytes)) {
+    partialCacheBytes = Math.max(0, Math.round(data.partialCacheBytes));
+  }
+  if (typeof data.partialCacheCount === "number" && Number.isFinite(data.partialCacheCount)) {
+    partialCacheCount = Math.max(0, Math.round(data.partialCacheCount));
+  }
+  if ("proxyUrl" in data) {
+    proxyUrl = typeof data.proxyUrl === "string" ? data.proxyUrl : "";
+  }
+  if (typeof data.proxyConfigured === "boolean") {
+    proxyConfigured = data.proxyConfigured;
+  }
+  if (typeof data.proxySource === "string") {
+    proxySource = data.proxySource;
+  }
+  if ("proxyEnvOverride" in data) {
+    proxyEnvOverride = typeof data.proxyEnvOverride === "string" ? data.proxyEnvOverride : null;
+  }
+  if (typeof data.proxyAuthConfigured === "boolean") {
+    proxyAuthHasCreds = data.proxyAuthConfigured;
+  }
+}
+
+function setProxyFeedback(text, variant) {
+  const el = byId("setting-proxy-feedback");
+  if (!el) return;
+  if (!text) {
+    el.hidden = true;
+    el.textContent = "";
+    el.classList.remove("ok", "error");
+    return;
+  }
+  el.textContent = text;
+  el.classList.remove("ok", "error");
+  if (variant) el.classList.add(variant);
+  el.hidden = false;
+}
+
+async function refreshProxyAuthStatus() {
+  try {
+    const info = await invoke("get_proxy_auth_status");
+    proxyAuthHasCreds = info?.hasCredentials === true;
+    proxyAuthUsername = typeof info?.username === "string" ? info.username : "";
+  } catch {
+    proxyAuthHasCreds = false;
+    proxyAuthUsername = "";
+  }
+}
+
+function setPartialFeedback(text, variant) {
+  const el = byId("setting-partial-feedback");
+  if (!el) return;
+  if (!text) {
+    el.hidden = true;
+    el.textContent = "";
+    el.classList.remove("ok", "error");
+    return;
+  }
+  el.textContent = text;
+  el.classList.remove("ok", "error");
+  if (variant) el.classList.add(variant);
+  el.hidden = false;
 }
 
 async function refreshEngineSettings() {
@@ -969,6 +1138,7 @@ function syncSettingsUI() {
   byId("setting-route").value = settings.defaultRoute;
   byId("setting-remember-filters").checked = settings.rememberFilters;
   byId("setting-auto-select").checked = settings.autoSelectNew;
+  byId("setting-watch-clipboard").checked = settings.watchClipboard === true;
   byId("setting-auto-check-updates").checked = settings.autoCheckUpdates;
   byId("setting-minimize-to-tray").checked = desktopPrefs.minimizeToTray;
   byId("setting-start-with-windows").checked = desktopPrefs.startWithWindows;
@@ -980,6 +1150,18 @@ function syncSettingsUI() {
   byId("setting-browse-dir").disabled = !online;
   byId("setting-open-dir").disabled = !online && !downloadDir;
   dirInput.disabled = !online;
+  const partialCacheEl = byId("setting-partial-cache");
+  const clearPartialBtn = byId("setting-clear-partial");
+  if (partialCacheEl) {
+    partialCacheEl.textContent = online
+      ? (partialCacheCount > 0
+        ? `${formatSize(partialCacheBytes)} (${partialCacheCount} ${partialCacheCount === 1 ? "item" : "items"})`
+        : "Empty (0 B)")
+      : "—";
+  }
+  if (clearPartialBtn) {
+    clearPartialBtn.disabled = !online || (partialCacheCount === 0 && partialCacheBytes === 0);
+  }
 
   if (online && engineHealth) {
     const name = engineHealth.engine || "IntClip Rust Engine";
@@ -1014,11 +1196,53 @@ function syncSettingsUI() {
   }
 
   if (online) {
+    const isEnv = proxySource === "env";
+    const statusLabel = isEnv
+      ? "Env override"
+      : proxySource === "settings" && proxyConfigured
+        ? "Saved in settings"
+        : "Not configured";
     setDiagPill(
       byId("setting-proxy-status"),
-      proxyConfigured ? "Configured" : "Not configured",
+      statusLabel,
       proxyConfigured ? "ok" : "warn"
     );
+    byId("setting-proxy-source").textContent = proxySource || "unconfigured";
+    const envNote = byId("setting-proxy-env-note");
+    if (isEnv) {
+      envNote.textContent = proxyEnvOverride
+        ? `Managed by HLS_PROXY_URL environment variable (${proxyEnvOverride}). In-app proxy fields are read-only while this override is active.`
+        : "Managed by HLS_PROXY_URL environment variable. In-app proxy fields are read-only while this override is active.";
+      envNote.hidden = false;
+    } else {
+      envNote.hidden = true;
+      envNote.textContent = "";
+    }
+    const urlInput = byId("setting-proxy-url");
+    if (document.activeElement !== urlInput) {
+      urlInput.value = proxyUrl || "";
+    }
+    urlInput.disabled = isEnv;
+    byId("setting-proxy-save").disabled = isEnv;
+    byId("setting-proxy-clear").disabled = isEnv || !proxyUrl;
+
+    const userInput = byId("setting-proxy-user");
+    const passInput = byId("setting-proxy-pass");
+    if (document.activeElement !== userInput) {
+      userInput.value = proxyAuthUsername || "";
+    }
+    passInput.placeholder = proxyAuthHasCreds ? "•••••••• (saved)" : "Proxy password";
+    userInput.disabled = isEnv;
+    passInput.disabled = isEnv;
+    byId("setting-proxy-auth-save").disabled = isEnv;
+    byId("setting-proxy-auth-clear").disabled = isEnv || !proxyAuthHasCreds;
+    setDiagPill(
+      byId("setting-proxy-auth-status"),
+      proxyAuthHasCreds ? "Stored in Credential Manager" : "None",
+      proxyAuthHasCreds ? "ok" : null
+    );
+    byId("setting-test-proxy").disabled = false;
+
     setDiagPill(
       byId("setting-ffmpeg-status"),
       ffmpegStatusLabel(),
@@ -1031,6 +1255,17 @@ function syncSettingsUI() {
     );
   } else {
     setDiagPill(byId("setting-proxy-status"), "Unknown", null);
+    byId("setting-proxy-source").textContent = "—";
+    byId("setting-proxy-env-note").hidden = true;
+    byId("setting-proxy-url").disabled = true;
+    byId("setting-proxy-save").disabled = true;
+    byId("setting-proxy-clear").disabled = true;
+    byId("setting-proxy-user").disabled = true;
+    byId("setting-proxy-pass").disabled = true;
+    byId("setting-proxy-auth-save").disabled = true;
+    byId("setting-proxy-auth-clear").disabled = true;
+    setDiagPill(byId("setting-proxy-auth-status"), "Unknown", null);
+    byId("setting-test-proxy").disabled = true;
     setDiagPill(byId("setting-ffmpeg-status"), "Unknown", null);
     setDiagPill(byId("setting-ytdlp-status"), "Unknown", null);
   }
@@ -1341,20 +1576,24 @@ async function openSettingsView() {
   setDirFeedback("");
   setQueueFeedback("");
   setTemplateFeedback("");
+  setPartialFeedback("");
   setDesktopPrefsFeedback("");
+  setProxyFeedback("");
   renderSelection();
   const prefsPromise = refreshDesktopPrefs();
+  const proxyAuthPromise = refreshProxyAuthStatus();
   if (online) {
     try {
       const [health, engineSettings] = await Promise.all([
         refreshHealth(),
         refreshEngineSettings().catch(() => null),
-        prefsPromise
+        prefsPromise,
+        proxyAuthPromise
       ]);
       downloadDir = engineSettings?.outputDir || health?.outputDir || downloadDir;
     } catch { /* keep previous state */ }
   } else {
-    await prefsPromise;
+    await Promise.all([prefsPromise, proxyAuthPromise]);
   }
   syncSettingsUI();
   if (!installingFfmpeg) byId("setting-ffmpeg-feedback").hidden = true;
@@ -1487,19 +1726,30 @@ function updateBatchSummary() {
 }
 
 function setAddMode(mode) {
-  addMode = mode === "batch" ? "batch" : "single";
+  addMode = mode === "batch" ? "batch" : mode === "playlist" ? "playlist" : "single";
+  const isSingle = addMode === "single";
   const isBatch = addMode === "batch";
-  byId("add-mode-single").classList.toggle("active", !isBatch);
-  byId("add-mode-single").setAttribute("aria-selected", String(!isBatch));
+  const isPlaylist = addMode === "playlist";
+  byId("add-dialog").classList.toggle("playlist-mode", isPlaylist);
+  byId("add-mode-single").classList.toggle("active", isSingle);
+  byId("add-mode-single").setAttribute("aria-selected", String(isSingle));
   byId("add-mode-batch").classList.toggle("active", isBatch);
   byId("add-mode-batch").setAttribute("aria-selected", String(isBatch));
-  byId("add-single-pane").hidden = isBatch;
+  byId("add-mode-playlist").classList.toggle("active", isPlaylist);
+  byId("add-mode-playlist").setAttribute("aria-selected", String(isPlaylist));
+  byId("add-single-pane").hidden = !isSingle;
   byId("add-batch-pane").hidden = !isBatch;
+  byId("add-playlist-pane").hidden = !isPlaylist;
   byId("add-error").hidden = true;
   if (isBatch) {
     updateBatchRouteHint();
     updateBatchSummary();
     byId("add-batch-urls").focus();
+  } else if (isPlaylist) {
+    updatePlaylistRouteHint();
+    updatePlaylistSubtitleUI();
+    updatePlaylistSummary();
+    byId("add-playlist-url").focus();
   } else {
     byId("add-start").disabled = !addStream;
     byId("add-start-label").textContent = "Download";
@@ -1507,17 +1757,55 @@ function setAddMode(mode) {
   }
 }
 
+function resetPlaylistState() {
+  playlistFetchSeq++;
+  playlistState = null;
+  playlistEntries = [];
+  playlistSelected.clear();
+  playlistThumbQueue.length = 0;
+  if (playlistThumbObserver) {
+    playlistThumbObserver.disconnect();
+    playlistThumbObserver = null;
+  }
+  byId("add-playlist-url").value = "";
+  byId("add-playlist-fetch").disabled = false;
+  byId("add-playlist-fetch").textContent = "Load";
+  byId("add-playlist-loading").hidden = true;
+  byId("add-playlist-results").hidden = true;
+  byId("add-playlist-title").textContent = "Playlist";
+  byId("add-playlist-meta").textContent = "";
+  byId("add-playlist-filter").value = "";
+  byId("add-playlist-list").replaceChildren();
+  byId("add-playlist-more-row").hidden = true;
+  byId("add-playlist-load-more").disabled = false;
+  byId("add-playlist-load-more").textContent = "Load more";
+  byId("add-playlist-preset").value = "best";
+  byId("add-playlist-sub-mode").value = "none";
+  byId("add-playlist-sub-langs").value = "en";
+  byId("add-playlist-sub-langs-wrap").hidden = true;
+  byId("add-playlist-sub-audio-note").hidden = true;
+  byId("add-playlist-sub-ffmpeg-warn").hidden = true;
+  byId("add-playlist-route").value = settings.defaultRoute;
+  byId("add-playlist-workers").value = String(settings.workerCount);
+  updatePlaylistRouteHint();
+}
+
 function resetAddDialog() {
   addFetchSeq++;
   addStream = null;
   addNameEdited = false;
   addMode = "single";
+  byId("add-dialog").classList.remove("playlist-mode");
   byId("add-mode-single").classList.add("active");
   byId("add-mode-single").setAttribute("aria-selected", "true");
   byId("add-mode-batch").classList.remove("active");
   byId("add-mode-batch").setAttribute("aria-selected", "false");
+  byId("add-mode-playlist").classList.remove("active");
+  byId("add-mode-playlist").setAttribute("aria-selected", "false");
   byId("add-single-pane").hidden = false;
   byId("add-batch-pane").hidden = true;
+  byId("add-playlist-pane").hidden = true;
+  resetPlaylistState();
   byId("add-url").value = "";
   byId("add-batch-urls").value = "";
   byId("add-batch-preset").value = "best";
@@ -1540,8 +1828,178 @@ function resetAddDialog() {
   byId("add-start-label").textContent = "Download";
   byId("add-route").value = settings.defaultRoute;
   byId("add-workers").value = String(settings.workerCount);
+  byId("add-clip-details").open = false;
+  byId("add-clip-start").value = "";
+  byId("add-clip-end").value = "";
+  byId("add-clip-end").placeholder = "End of video";
+  byId("add-clip-accurate").checked = false;
+  byId("add-clip-badge").hidden = true;
+  byId("add-clip-badge").textContent = "";
+  byId("add-clip-ffmpeg-warn").hidden = true;
+  const clipSummary = byId("add-clip-summary");
+  clipSummary.textContent = "Leave blank to download the full video. Accepts SS, MM:SS, or HH:MM:SS.";
+  clipSummary.classList.remove("ok", "error");
+  byId("add-sub-details").hidden = true;
+  byId("add-sub-details").open = false;
+  byId("add-sub-mode").value = "none";
+  byId("add-sub-mode").disabled = false;
+  byId("add-sub-langs").replaceChildren();
+  byId("add-sub-badge").hidden = true;
+  byId("add-sub-badge").textContent = "";
+  byId("add-sub-audio-note").hidden = true;
+  byId("add-sub-ffmpeg-warn").hidden = true;
+  byId("add-sub-clear").disabled = false;
   updateAddRouteHint();
   updateBatchRouteHint();
+}
+
+function parseTimestampInput(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return { empty: true, value: null };
+  if (trimmed.startsWith("-")) return { empty: false, error: "Timestamp must be non-negative." };
+  const parts = trimmed.split(":");
+  if (parts.length > 3) return { empty: false, error: "Use SS, MM:SS, or HH:MM:SS." };
+  const num = s => {
+    const t = s.trim();
+    if (!t || !/^\d+(?:\.\d+)?$/.test(t)) return NaN;
+    return Number(t);
+  };
+  let seconds = 0;
+  if (parts.length === 1) {
+    seconds = num(parts[0]);
+  } else if (parts.length === 2) {
+    const m = /^\d+$/.test(parts[0].trim()) ? Number(parts[0].trim()) : NaN;
+    const s = num(parts[1]);
+    if (!Number.isFinite(m) || !Number.isFinite(s) || s >= 60) {
+      return { empty: false, error: "Use valid MM:SS (seconds < 60)." };
+    }
+    seconds = m * 60 + s;
+  } else {
+    const h = /^\d+$/.test(parts[0].trim()) ? Number(parts[0].trim()) : NaN;
+    const m = /^\d+$/.test(parts[1].trim()) ? Number(parts[1].trim()) : NaN;
+    const s = num(parts[2]);
+    if (!Number.isFinite(h) || !Number.isFinite(m) || !Number.isFinite(s) || m >= 60 || s >= 60) {
+      return { empty: false, error: "Use valid HH:MM:SS (min/sec < 60)." };
+    }
+    seconds = h * 3600 + m * 60 + s;
+  }
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    return { empty: false, error: "Invalid timestamp." };
+  }
+  return { empty: false, value: seconds };
+}
+
+function formatClipDuration(seconds) {
+  const total = Math.max(0, Number(seconds) || 0);
+  const rounded = Math.round(total * 10) / 10;
+  const h = Math.floor(rounded / 3600);
+  const m = Math.floor((rounded % 3600) / 60);
+  const s = Math.round((rounded % 60) * 10) / 10;
+  const parts = [];
+  if (h > 0) parts.push(`${h}h`);
+  if (m > 0) parts.push(`${m}m`);
+  if (s > 0 || !parts.length) parts.push(`${s}s`);
+  return parts.join(" ");
+}
+
+function evaluateAddClipState() {
+  const startRaw = byId("add-clip-start").value;
+  const endRaw = byId("add-clip-end").value;
+  const accurate = byId("add-clip-accurate").checked;
+  const summaryEl = byId("add-clip-summary");
+  const badgeEl = byId("add-clip-badge");
+  const warnEl = byId("add-clip-ffmpeg-warn");
+  const durationSecs = Number.isFinite(addStream?.durationSecs) && addStream.durationSecs > 0
+    ? addStream.durationSecs
+    : null;
+
+  summaryEl.classList.remove("ok", "error");
+  warnEl.hidden = true;
+
+  const sParsed = parseTimestampInput(startRaw);
+  const eParsed = parseTimestampInput(endRaw);
+  if (sParsed.error || eParsed.error) {
+    const err = sParsed.error || eParsed.error;
+    summaryEl.textContent = err;
+    summaryEl.classList.add("error");
+    badgeEl.hidden = true;
+    if (addMode === "single") byId("add-start").disabled = true;
+    return { ok: false, active: true, error: err };
+  }
+
+  let start = sParsed.value;
+  let end = eParsed.value;
+  if (end !== null && end <= 0) {
+    const err = "End time must be greater than 0.";
+    summaryEl.textContent = err;
+    summaryEl.classList.add("error");
+    badgeEl.hidden = true;
+    if (addMode === "single") byId("add-start").disabled = true;
+    return { ok: false, active: true, error: err };
+  }
+  if (start !== null && end !== null && start >= end) {
+    const err = "Start time must be less than end time.";
+    summaryEl.textContent = err;
+    summaryEl.classList.add("error");
+    badgeEl.hidden = true;
+    if (addMode === "single") byId("add-start").disabled = true;
+    return { ok: false, active: true, error: err };
+  }
+  if (durationSecs !== null) {
+    if (start !== null && start >= durationSecs) {
+      const err = `Start time exceeds video duration (${formatDuration(durationSecs)}).`;
+      summaryEl.textContent = err;
+      summaryEl.classList.add("error");
+      badgeEl.hidden = true;
+      if (addMode === "single") byId("add-start").disabled = true;
+      return { ok: false, active: true, error: err };
+    }
+    if (end !== null && end > durationSecs) {
+      end = durationSecs;
+    }
+    if (start !== null && end !== null && start >= end) {
+      const err = "Start time must be less than end time.";
+      summaryEl.textContent = err;
+      summaryEl.classList.add("error");
+      badgeEl.hidden = true;
+      if (addMode === "single") byId("add-start").disabled = true;
+      return { ok: false, active: true, error: err };
+    }
+  }
+
+  const activeClip = end !== null || (start !== null && start > 0);
+  if (!activeClip) {
+    summaryEl.textContent = "Leave blank to download the full video. Accepts SS, MM:SS, or HH:MM:SS.";
+    badgeEl.hidden = true;
+    if (addMode === "single") byId("add-start").disabled = !addStream;
+    return { ok: true, active: false };
+  }
+
+  const missingFfmpeg = ffmpegAvailable === false;
+  warnEl.hidden = !missingFfmpeg;
+  const effStart = start ?? 0;
+  const effEnd = end ?? durationSecs;
+  const modeText = accurate ? "exact cut" : "fast copy";
+  if (effEnd !== null) {
+    const clipDur = Math.max(0, effEnd - effStart);
+    summaryEl.textContent = `Clip duration: ${formatClipDuration(clipDur)} · ${modeText}`;
+    badgeEl.textContent = formatClipDuration(clipDur);
+  } else {
+    summaryEl.textContent = `From ${formatDuration(effStart) || "0:00"} to end · ${modeText}`;
+    badgeEl.textContent = `from ${formatDuration(effStart) || "0:00"}`;
+  }
+  summaryEl.classList.add("ok");
+  badgeEl.hidden = false;
+  if (addMode === "single") {
+    byId("add-start").disabled = !addStream || missingFfmpeg;
+  }
+  return {
+    ok: !missingFfmpeg,
+    active: true,
+    startSeconds: start,
+    endSeconds: end,
+    accurate
+  };
 }
 
 function formatDuration(seconds) {
@@ -1653,10 +2111,18 @@ async function fetchStreamInfo() {
     );
     byId("add-quality-summary").textContent = summaryParts.join(" · ");
 
-    addStream = { url, resolvedUrl, sourceType, host: check.parsed.hostname };
+    const durationSecs = Number.isFinite(Number(data.durationSecs)) && Number(data.durationSecs) > 0
+      ? Number(data.durationSecs)
+      : null;
+    const subtitles = Array.isArray(data.subtitles) ? data.subtitles.filter(s => s && typeof s.lang === "string" && s.lang.trim()) : [];
+    addStream = { url, resolvedUrl, sourceType, host: check.parsed.hostname, durationSecs, subtitles };
+    byId("add-clip-end").placeholder = durationSecs ? formatDuration(durationSecs) : "End of video";
+    renderAddSubtitles(subtitles);
     byId("add-preview").hidden = false;
     byId("add-start").disabled = false;
     updateAddRouteHint();
+    evaluateAddClipState();
+    evaluateAddSubtitleState();
   } catch (error) {
     if (seq !== addFetchSeq) return;
     byId("add-error").textContent = String(error);
@@ -1727,9 +2193,406 @@ async function submitBatchDownloads() {
   }
 }
 
+function renderAddSubtitles(subtitles) {
+  const details = byId("add-sub-details");
+  const list = byId("add-sub-langs");
+  const modeEl = byId("add-sub-mode");
+  list.replaceChildren();
+  modeEl.value = "none";
+  details.open = false;
+  if (!Array.isArray(subtitles) || !subtitles.length) {
+    details.hidden = true;
+    return;
+  }
+  details.hidden = false;
+  for (const sub of subtitles) {
+    const label = element("label", undefined, "sub-lang-item");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = sub.lang;
+    checkbox.dataset.default = String(sub.isDefault === true);
+    const name = element("span", sub.label || sub.lang, "sub-lang-name");
+    const tag = element("span", sub.lang, "sub-lang-tag");
+    const srcText = sub.source === "auto" ? "auto" : sub.source === "hls" ? "hls" : "manual";
+    const badge = element("span", srcText, "sub-source-badge");
+    badge.dataset.source = srcText;
+    label.append(checkbox, name, tag, badge);
+    list.append(label);
+  }
+}
+
+function getSelectedSubtitleLanguages() {
+  return [...document.querySelectorAll("#add-sub-langs input[type=checkbox]:checked")]
+    .map(cb => cb.value)
+    .filter(Boolean);
+}
+
+function evaluateAddSubtitleState() {
+  const details = byId("add-sub-details");
+  const modeEl = byId("add-sub-mode");
+  const badgeEl = byId("add-sub-badge");
+  const audioNote = byId("add-sub-audio-note");
+  const warnEl = byId("add-sub-ffmpeg-warn");
+  const clearBtn = byId("add-sub-clear");
+  if (!addStream || !Array.isArray(addStream.subtitles) || !addStream.subtitles.length || details.hidden) {
+    return { ok: true, active: false, mode: "none", languages: [] };
+  }
+  const qVal = byId("add-quality").value || "";
+  const isAudioOnly = qVal === "audio-m4a" || qVal === "audio-mp3";
+  audioNote.hidden = !isAudioOnly;
+  modeEl.disabled = isAudioOnly;
+  clearBtn.disabled = isAudioOnly;
+  document.querySelectorAll("#add-sub-langs input[type=checkbox]").forEach(cb => {
+    cb.disabled = isAudioOnly;
+  });
+  warnEl.hidden = true;
+  if (isAudioOnly) {
+    badgeEl.hidden = true;
+    return { ok: true, active: false, mode: "none", languages: [] };
+  }
+  const mode = modeEl.value || "none";
+  const languages = getSelectedSubtitleLanguages();
+  const active = mode !== "none" && languages.length > 0;
+  if (!active) {
+    badgeEl.hidden = true;
+    return { ok: true, active: false, mode: "none", languages: [] };
+  }
+  const shortMode = mode === "embed-mp4" ? "Embed" : mode === "sidecar-srt" ? "SRT" : "VTT";
+  badgeEl.textContent = languages.length === 1 ? `${shortMode} · ${languages[0]}` : `${shortMode} · ${languages.length} langs`;
+  badgeEl.hidden = false;
+  const needsFfmpeg = mode === "sidecar-srt" || mode === "embed-mp4";
+  if (needsFfmpeg && ffmpegAvailable === false) {
+    warnEl.hidden = false;
+    if (addMode === "single") byId("add-start").disabled = true;
+    return { ok: false, active: true, mode, languages, error: "FFmpeg is required for SRT conversion or embedding subtitles into MP4." };
+  }
+  const clipStateOk = !byId("add-clip-summary").classList.contains("error") && byId("add-clip-ffmpeg-warn").hidden;
+  if (addMode === "single" && clipStateOk && online) byId("add-start").disabled = false;
+  return { ok: true, active: true, mode, languages };
+}
+
+function updatePlaylistRouteHint() {
+  const hint = byId("add-playlist-route-hint");
+  if (!hint) return;
+  const useProxy = byId("add-playlist-route").value === "proxy";
+  const show = useProxy && !proxyConfigured;
+  hint.hidden = !show;
+  hint.textContent = show ? "Proxy is not configured on the engine. Switch to Direct if playlist loading fails." : "";
+}
+
+function parsePlaylistSubtitleLangs() {
+  return String(byId("add-playlist-sub-langs").value || "")
+    .split(/[\s,]+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+function updatePlaylistSubtitleUI() {
+  const preset = byId("add-playlist-preset").value;
+  const isAudioOnly = preset === "audio-m4a" || preset === "audio-mp3";
+  const modeEl = byId("add-playlist-sub-mode");
+  const langsWrap = byId("add-playlist-sub-langs-wrap");
+  const audioNote = byId("add-playlist-sub-audio-note");
+  const warnEl = byId("add-playlist-sub-ffmpeg-warn");
+  modeEl.disabled = isAudioOnly;
+  audioNote.hidden = !isAudioOnly;
+  const mode = isAudioOnly ? "none" : (modeEl.value || "none");
+  langsWrap.hidden = isAudioOnly || mode === "none";
+  const needsFfmpeg = mode === "sidecar-srt" || mode === "embed-mp4";
+  const missingFfmpeg = needsFfmpeg && ffmpegAvailable === false;
+  warnEl.hidden = !missingFfmpeg;
+  return { ok: !missingFfmpeg, mode, languages: parsePlaylistSubtitleLangs(), isAudioOnly };
+}
+
+function getFilteredPlaylistEntries() {
+  const query = byId("add-playlist-filter").value.trim().toLowerCase();
+  if (!query) return playlistEntries;
+  return playlistEntries.filter(entry =>
+    String(entry.title || "").toLowerCase().includes(query)
+  );
+}
+
+function updatePlaylistSummary() {
+  if (addMode !== "playlist") return;
+  const sub = updatePlaylistSubtitleUI();
+  const count = playlistSelected.size;
+  byId("add-start").disabled = !online || count === 0 || !sub.ok;
+  byId("add-start-label").textContent = count > 0 ? `Queue selected (${count})` : "Queue selected";
+}
+
+function enqueuePlaylistThumb(thumbBox, imageUrl, useProxy) {
+  if (!imageUrl || !thumbBox) return;
+  if (playlistThumbCache.has(imageUrl)) {
+    const cached = playlistThumbCache.get(imageUrl);
+    if (cached) {
+      const img = document.createElement("img");
+      img.src = cached;
+      img.alt = "";
+      thumbBox.replaceChildren(img);
+    }
+    return;
+  }
+  const key = `${useProxy ? "1" : "0"}|${imageUrl}`;
+  if (playlistThumbPending.has(key)) return;
+  playlistThumbPending.add(key);
+  playlistThumbQueue.push({ thumbBox, imageUrl, useProxy, key });
+  pumpPlaylistThumbQueue();
+}
+
+function pumpPlaylistThumbQueue() {
+  while (playlistThumbWorkers < 3 && playlistThumbQueue.length > 0) {
+    const job = playlistThumbQueue.shift();
+    playlistThumbWorkers++;
+    call("POST", "/thumbnail", { imageUrl: job.imageUrl, useProxy: job.useProxy })
+      .then(res => {
+        const dataUrl = typeof res?.thumbnail === "string" && res.thumbnail.startsWith("data:image/")
+          ? res.thumbnail
+          : null;
+        playlistThumbCache.set(job.imageUrl, dataUrl);
+        if (dataUrl && job.thumbBox.isConnected) {
+          const img = document.createElement("img");
+          img.src = dataUrl;
+          img.alt = "";
+          job.thumbBox.replaceChildren(img);
+        }
+      })
+      .catch(() => {
+        playlistThumbCache.set(job.imageUrl, null);
+      })
+      .finally(() => {
+        playlistThumbPending.delete(job.key);
+        playlistThumbWorkers--;
+        pumpPlaylistThumbQueue();
+      });
+  }
+}
+
+function renderPlaylistEntries() {
+  const list = byId("add-playlist-list");
+  list.replaceChildren();
+  if (playlistThumbObserver) {
+    playlistThumbObserver.disconnect();
+    playlistThumbObserver = null;
+  }
+  const visible = getFilteredPlaylistEntries();
+  if (!visible.length) {
+    list.append(element("div", playlistEntries.length ? "No entries match your filter." : "No playable entries found.", "playlist-empty"));
+    updatePlaylistSummary();
+    return;
+  }
+
+  const useProxy = byId("add-playlist-route").value === "proxy";
+  if (typeof IntersectionObserver === "function") {
+    playlistThumbObserver = new IntersectionObserver(entries => {
+      for (const item of entries) {
+        if (!item.isIntersecting) continue;
+        const box = item.target;
+        playlistThumbObserver?.unobserve(box);
+        const imageUrl = box.dataset.thumbUrl;
+        if (imageUrl) enqueuePlaylistThumb(box, imageUrl, useProxy);
+      }
+    }, { root: list, rootMargin: "80px" });
+  }
+
+  for (const entry of visible) {
+    const row = document.createElement("label");
+    row.className = "playlist-item";
+    row.setAttribute("role", "listitem");
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = playlistSelected.has(entry.url);
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) playlistSelected.add(entry.url);
+      else playlistSelected.delete(entry.url);
+      updatePlaylistSummary();
+    });
+
+    const thumbBox = element("div", undefined, "playlist-thumb");
+    thumbBox.append(createThumbPlaceholder(false, 12));
+    if (entry.thumbnailUrl) {
+      thumbBox.dataset.thumbUrl = entry.thumbnailUrl;
+      if (playlistThumbCache.has(entry.thumbnailUrl)) {
+        enqueuePlaylistThumb(thumbBox, entry.thumbnailUrl, useProxy);
+      } else if (playlistThumbObserver) {
+        playlistThumbObserver.observe(thumbBox);
+      } else {
+        enqueuePlaylistThumb(thumbBox, entry.thumbnailUrl, useProxy);
+      }
+    }
+
+    const body = element("div", undefined, "playlist-item-body");
+    const title = element("span", entry.title || `Video ${entry.index}`, "playlist-item-title");
+    title.title = entry.title || "";
+    const metaParts = [`#${entry.index}`];
+    if (Number.isFinite(entry.durationSeconds) && entry.durationSeconds > 0) {
+      metaParts.push(formatClipTime(entry.durationSeconds));
+    }
+    const meta = element("span", metaParts.join(" · "), "playlist-item-meta");
+    body.append(title, meta);
+
+    row.append(checkbox, thumbBox, body);
+    list.append(row);
+  }
+  updatePlaylistSummary();
+}
+
+async function fetchPlaylistEntries(append = false) {
+  const inputUrl = byId("add-playlist-url").value.trim();
+  const check = validateStreamUrl(inputUrl);
+  if (!check.ok) {
+    byId("add-error").textContent = check.error;
+    byId("add-error").hidden = false;
+    return;
+  }
+  const useProxy = byId("add-playlist-route").value === "proxy";
+  const offset = append && playlistState ? Number(playlistState.nextOffset) || playlistEntries.length : 0;
+  const seq = ++playlistFetchSeq;
+  byId("add-error").hidden = true;
+  if (append) {
+    byId("add-playlist-load-more").disabled = true;
+    byId("add-playlist-load-more").textContent = "Loading…";
+  } else {
+    byId("add-playlist-loading").hidden = false;
+    byId("add-playlist-results").hidden = true;
+    byId("add-playlist-fetch").disabled = true;
+    byId("add-playlist-fetch").textContent = "Loading…";
+    playlistState = null;
+    playlistEntries = [];
+    playlistSelected.clear();
+  }
+  try {
+    const res = await call("POST", "/playlist", {
+      url: inputUrl,
+      useProxy,
+      offset,
+      limit: 100
+    });
+    if (seq !== playlistFetchSeq) return;
+    const incoming = Array.isArray(res?.entries) ? res.entries : [];
+    const totalSkipped = (append && playlistState ? Number(playlistState.skippedCount) || 0 : 0)
+      + (Number(res?.skippedCount) || 0);
+    if (!append) {
+      playlistEntries = incoming;
+      playlistSelected.clear();
+      for (const item of incoming) {
+        if (item?.url) playlistSelected.add(item.url);
+      }
+    } else {
+      const seen = new Set(playlistEntries.map(e => e.url));
+      for (const item of incoming) {
+        if (item?.url && !seen.has(item.url)) {
+          seen.add(item.url);
+          playlistEntries.push(item);
+          playlistSelected.add(item.url);
+        }
+      }
+    }
+    playlistState = {
+      title: res?.title || check.parsed.hostname,
+      totalCount: res?.totalCount ?? null,
+      nextOffset: Number(res?.nextOffset) || playlistEntries.length,
+      hasMore: res?.hasMore === true,
+      skippedCount: totalSkipped
+    };
+    byId("add-playlist-title").textContent = playlistState.title;
+    const metaParts = [`${playlistEntries.length} loaded`];
+    if (playlistState.totalCount) metaParts.push(`${playlistState.totalCount} total`);
+    if (playlistState.skippedCount > 0) metaParts.push(`${playlistState.skippedCount} skipped`);
+    byId("add-playlist-meta").textContent = metaParts.join(" · ");
+    byId("add-playlist-more-row").hidden = !playlistState.hasMore;
+    byId("add-playlist-results").hidden = false;
+    renderPlaylistEntries();
+  } catch (error) {
+    if (seq !== playlistFetchSeq) return;
+    byId("add-error").textContent = String(error);
+    byId("add-error").hidden = false;
+  } finally {
+    if (seq === playlistFetchSeq) {
+      byId("add-playlist-loading").hidden = true;
+      byId("add-playlist-fetch").disabled = false;
+      byId("add-playlist-fetch").textContent = "Load";
+      byId("add-playlist-load-more").disabled = false;
+      byId("add-playlist-load-more").textContent = "Load more";
+      updatePlaylistSummary();
+    }
+  }
+}
+
+async function submitPlaylistDownloads() {
+  const selected = playlistEntries.filter(entry => playlistSelected.has(entry.url));
+  if (!selected.length) return;
+  const sub = updatePlaylistSubtitleUI();
+  if (!sub.ok) {
+    byId("add-error").textContent = "FFmpeg is required for SRT conversion or embedding subtitles into MP4.";
+    byId("add-error").hidden = false;
+    return;
+  }
+  const startBtn = byId("add-start");
+  const preset = byId("add-playlist-preset").value;
+  const useProxy = byId("add-playlist-route").value === "proxy";
+  const concurrency = Number(byId("add-playlist-workers").value) || 8;
+  const qualityId = preset === "best" ? undefined : preset;
+  const presetLabels = {
+    "web-h1080": "1080p",
+    "web-h720": "720p",
+    "audio-m4a": "M4A",
+    "audio-mp3": "MP3"
+  };
+  const qualityLabel = presetLabels[preset] || undefined;
+  const useSubs = !sub.isAudioOnly && sub.mode !== "none" && sub.languages.length > 0;
+
+  startBtn.disabled = true;
+  byId("add-start-label").textContent = "Queuing…";
+  byId("add-error").hidden = true;
+  let queued = 0;
+  let lastId = null;
+  const errors = [];
+  for (const entry of selected) {
+    const isM3u8 = /\.m3u8(?:$|[?#])/i.test(entry.url);
+    const sourceType = isM3u8 ? "hls" : "web";
+    const payload = {
+      url: entry.url,
+      sourceType,
+      concurrency,
+      outputName: entry.title || suggestFileName(entry.url),
+      qualityId,
+      qualityLabel,
+      useProxy
+    };
+    if (useSubs) {
+      payload.subtitleMode = sub.mode;
+      payload.subtitleLanguages = sub.languages;
+    }
+    try {
+      const result = await call("POST", "/download", payload);
+      queued++;
+      if (result?.id) lastId = result.id;
+    } catch (error) {
+      errors.push(`${entry.title || entry.index}: ${error}`);
+    }
+  }
+  await refreshJobs();
+  if (errors.length) {
+    byId("add-error").textContent = queued > 0
+      ? `Queued ${queued} of ${selected.length}. First error: ${errors[0]}`
+      : errors[0];
+    byId("add-error").hidden = false;
+    startBtn.disabled = false;
+    updatePlaylistSummary();
+  } else {
+    byId("add-dialog").close();
+    message(`Queued ${queued} playlist download${queued === 1 ? "" : "s"}.`);
+    if (lastId && settings.autoSelectNew) selectJob(lastId);
+  }
+}
+
 async function submitAddDownload() {
   if (addMode === "batch") {
     return submitBatchDownloads();
+  }
+  if (addMode === "playlist") {
+    return submitPlaylistDownloads();
   }
   if (!addStream) return;
   const startBtn = byId("add-start");
@@ -1741,11 +2604,24 @@ async function submitAddDownload() {
   const useProxy = byId("add-route").value === "proxy";
   const concurrency = Number(byId("add-workers").value) || 8;
 
+  const clipState = evaluateAddClipState();
+  if (!clipState.ok) {
+    byId("add-error").textContent = clipState.error || "FFmpeg is required for clip trimming.";
+    byId("add-error").hidden = false;
+    return;
+  }
+  const subState = evaluateAddSubtitleState();
+  if (!subState.ok) {
+    byId("add-error").textContent = subState.error || "FFmpeg is required for the selected subtitle mode.";
+    byId("add-error").hidden = false;
+    return;
+  }
+
   startBtn.disabled = true;
   byId("add-start-label").textContent = "Starting…";
   byId("add-error").hidden = true;
   try {
-    const result = await call("POST", "/download", {
+    const body = {
       url,
       sourceType: addStream.sourceType,
       concurrency,
@@ -1753,7 +2629,18 @@ async function submitAddDownload() {
       qualityId,
       qualityLabel,
       useProxy
-    });
+    };
+    if (clipState.active) {
+      if (clipState.startSeconds !== null) body.clipStartSeconds = clipState.startSeconds;
+      if (clipState.endSeconds !== null) body.clipEndSeconds = clipState.endSeconds;
+      body.clipAccurate = clipState.accurate === true;
+      if (addStream.durationSecs) body.durationSecs = addStream.durationSecs;
+    }
+    if (subState.active) {
+      body.subtitleMode = subState.mode;
+      body.subtitleLanguages = subState.languages;
+    }
+    const result = await call("POST", "/download", body);
     byId("add-dialog").close();
     await refreshJobs();
     if (result?.id && settings.autoSelectNew) selectJob(result.id);
@@ -1773,6 +2660,28 @@ document.querySelectorAll(".settings-nav-item").forEach(btn => {
 });
 byId("setting-browse-dir").addEventListener("click", browseDownloadFolder);
 byId("setting-open-dir").addEventListener("click", openDownloadFolder);
+byId("setting-clear-partial").addEventListener("click", async () => {
+  if (!online) return;
+  const btn = byId("setting-clear-partial");
+  btn.disabled = true;
+  try {
+    const res = await call("POST", "/partial-cache/clear", {});
+    applyEngineSettingsSnapshot(res);
+    syncSettingsUI();
+    const removed = Number(res?.removedEntries) || 0;
+    const freed = Number(res?.freedBytes) || 0;
+    setPartialFeedback(
+      removed > 0
+        ? `Cleared ${removed} partial ${removed === 1 ? "entry" : "entries"} (${formatSize(freed)} freed).`
+        : "No inactive partial cache entries to clear.",
+      "ok"
+    );
+    await refreshJobs();
+  } catch (error) {
+    syncSettingsUI();
+    setPartialFeedback(String(error), "error");
+  }
+});
 byId("setting-download-dir").addEventListener("keydown", event => {
   if (event.key === "Enter") {
     event.preventDefault();
@@ -1840,6 +2749,16 @@ byId("setting-remember-filters").addEventListener("change", event => {
 byId("setting-auto-select").addEventListener("change", event => {
   settings.autoSelectNew = event.target.checked;
   saveSettings();
+});
+byId("setting-watch-clipboard").addEventListener("change", event => {
+  settings.watchClipboard = event.target.checked === true;
+  saveSettings();
+  if (!settings.watchClipboard) {
+    hideClipboardBanner(false);
+    lastSeenClipboardUrl = null;
+  } else {
+    checkClipboardForUrl();
+  }
 });
 byId("setting-minimize-to-tray").addEventListener("change", event => {
   const checked = event.target.checked;
@@ -1926,7 +2845,7 @@ async function checkAppUpdate(silent = false) {
       if (!silent) {
         feedback.classList.remove("error");
         feedback.classList.add("ok");
-        feedback.textContent = `You are running the latest version (v${info.currentVersion || "0.2.0"}).`;
+        feedback.textContent = `You are running the latest version (v${info.currentVersion || "0.3.0"}).`;
         feedback.hidden = false;
       }
     }
@@ -1981,7 +2900,101 @@ async function installAppUpdate() {
   }
 }
 
+async function saveProxyUrlSetting(clear = false) {
+  if (!online) return;
+  const raw = clear ? null : byId("setting-proxy-url").value.trim();
+  const saveBtn = byId("setting-proxy-save");
+  const clearBtn = byId("setting-proxy-clear");
+  saveBtn.disabled = true;
+  clearBtn.disabled = true;
+  try {
+    const res = await call("POST", "/settings", { proxyUrl: raw || null });
+    applyEngineSettingsSnapshot(res);
+    await refreshHealth().catch(() => null);
+    syncSettingsUI();
+    updateAddRouteHint();
+    updateBatchRouteHint();
+    updatePlaylistRouteHint();
+    setProxyFeedback(clear ? "Proxy endpoint cleared." : "Proxy endpoint saved.", "ok");
+  } catch (error) {
+    syncSettingsUI();
+    setProxyFeedback(String(error), "error");
+  }
+}
+
+async function saveProxyAuthCredentials() {
+  const username = byId("setting-proxy-user").value.trim();
+  const password = byId("setting-proxy-pass").value;
+  if (!username || !password) {
+    setProxyFeedback("Enter both proxy username and password.", "error");
+    return;
+  }
+  const btn = byId("setting-proxy-auth-save");
+  btn.disabled = true;
+  try {
+    const res = await invoke("save_proxy_credentials", { username, password });
+    proxyAuthHasCreds = res?.hasCredentials === true;
+    proxyAuthUsername = typeof res?.username === "string" ? res.username : username;
+    byId("setting-proxy-pass").value = "";
+    syncSettingsUI();
+    setProxyFeedback("Proxy credentials saved in Windows Credential Manager.", "ok");
+  } catch (error) {
+    syncSettingsUI();
+    setProxyFeedback(String(error), "error");
+  }
+}
+
+async function clearProxyAuthCredentials() {
+  const btn = byId("setting-proxy-auth-clear");
+  btn.disabled = true;
+  try {
+    await invoke("clear_proxy_credentials");
+    proxyAuthHasCreds = false;
+    proxyAuthUsername = "";
+    byId("setting-proxy-user").value = "";
+    byId("setting-proxy-pass").value = "";
+    syncSettingsUI();
+    setProxyFeedback("Proxy credentials cleared from Windows Credential Manager.", "ok");
+  } catch (error) {
+    syncSettingsUI();
+    setProxyFeedback(String(error), "error");
+  }
+}
+
+async function testProxyConnection() {
+  const resultEl = byId("setting-proxy-test-result");
+  const btn = byId("setting-test-proxy");
+  if (!online) {
+    resultEl.textContent = "Engine offline";
+    return;
+  }
+  btn.disabled = true;
+  resultEl.textContent = "Testing proxy…";
+  setProxyFeedback("");
+  try {
+    const data = await call("GET", "/ip-check?proxy=1");
+    resultEl.textContent = `Egress IP: ${data.egressIp} (${data.route})`;
+    setProxyFeedback("Proxy connection succeeded.", "ok");
+  } catch (error) {
+    resultEl.textContent = "Proxy check failed";
+    setProxyFeedback(String(error), "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 byId("setting-check-ip").addEventListener("click", checkEngineIp);
+byId("setting-proxy-save").addEventListener("click", () => saveProxyUrlSetting(false));
+byId("setting-proxy-clear").addEventListener("click", () => saveProxyUrlSetting(true));
+byId("setting-proxy-url").addEventListener("keydown", event => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    saveProxyUrlSetting(false);
+  }
+});
+byId("setting-proxy-auth-save").addEventListener("click", saveProxyAuthCredentials);
+byId("setting-proxy-auth-clear").addEventListener("click", clearProxyAuthCredentials);
+byId("setting-test-proxy").addEventListener("click", testProxyConnection);
 byId("setting-check-update").addEventListener("click", () => checkAppUpdate(false));
 byId("setting-install-update").addEventListener("click", installAppUpdate);
 byId("setting-release-notes").addEventListener("click", () => {
@@ -2018,6 +3031,7 @@ byId("settings-reset").addEventListener("click", async () => {
   setDirFeedback("");
   setQueueFeedback("");
   setTemplateFeedback("");
+  setPartialFeedback("");
   setDesktopPrefsFeedback("");
   try {
     const res = await invoke("set_desktop_prefs", {
@@ -2047,6 +3061,25 @@ byId("settings-reset").addEventListener("click", async () => {
 byId("add-open").addEventListener("click", openAddDialog);
 byId("add-mode-single").addEventListener("click", () => setAddMode("single"));
 byId("add-mode-batch").addEventListener("click", () => setAddMode("batch"));
+byId("add-mode-playlist").addEventListener("click", () => setAddMode("playlist"));
+byId("add-playlist-fetch-form").addEventListener("submit", event => {
+  event.preventDefault();
+  fetchPlaylistEntries(false);
+});
+byId("add-playlist-filter").addEventListener("input", renderPlaylistEntries);
+byId("add-playlist-select-all").addEventListener("click", () => {
+  for (const entry of getFilteredPlaylistEntries()) playlistSelected.add(entry.url);
+  renderPlaylistEntries();
+});
+byId("add-playlist-select-none").addEventListener("click", () => {
+  for (const entry of getFilteredPlaylistEntries()) playlistSelected.delete(entry.url);
+  renderPlaylistEntries();
+});
+byId("add-playlist-load-more").addEventListener("click", () => fetchPlaylistEntries(true));
+byId("add-playlist-preset").addEventListener("change", updatePlaylistSummary);
+byId("add-playlist-sub-mode").addEventListener("change", updatePlaylistSummary);
+byId("add-playlist-sub-langs").addEventListener("input", updatePlaylistSummary);
+byId("add-playlist-route").addEventListener("change", updatePlaylistRouteHint);
 byId("add-batch-urls").addEventListener("input", () => {
   byId("add-error").hidden = true;
   updateBatchSummary();
@@ -2074,6 +3107,44 @@ byId("add-route").addEventListener("change", () => {
   if (byId("add-url").value.trim() && (addStream || !byId("add-error").hidden)) {
     fetchStreamInfo();
   }
+});
+byId("add-clip-start").addEventListener("input", () => {
+  byId("add-error").hidden = true;
+  evaluateAddClipState();
+});
+byId("add-clip-end").addEventListener("input", () => {
+  byId("add-error").hidden = true;
+  evaluateAddClipState();
+});
+byId("add-clip-accurate").addEventListener("change", evaluateAddClipState);
+byId("add-clip-reset").addEventListener("click", () => {
+  byId("add-clip-start").value = "";
+  byId("add-clip-end").value = "";
+  byId("add-clip-accurate").checked = false;
+  byId("add-error").hidden = true;
+  evaluateAddClipState();
+  evaluateAddSubtitleState();
+});
+byId("add-quality").addEventListener("change", evaluateAddSubtitleState);
+byId("add-sub-mode").addEventListener("change", () => {
+  const mode = byId("add-sub-mode").value;
+  if (mode !== "none" && !getSelectedSubtitleLanguages().length) {
+    const boxes = [...document.querySelectorAll("#add-sub-langs input[type=checkbox]")];
+    const def = boxes.find(cb => cb.dataset.default === "true") || boxes[0];
+    if (def) def.checked = true;
+  }
+  byId("add-error").hidden = true;
+  evaluateAddSubtitleState();
+});
+byId("add-sub-langs").addEventListener("change", () => {
+  byId("add-error").hidden = true;
+  evaluateAddSubtitleState();
+});
+byId("add-sub-clear").addEventListener("click", () => {
+  document.querySelectorAll("#add-sub-langs input[type=checkbox]").forEach(cb => { cb.checked = false; });
+  byId("add-sub-mode").value = "none";
+  byId("add-error").hidden = true;
+  evaluateAddSubtitleState();
 });
 byId("add-start").addEventListener("click", submitAddDownload);
 byId("search").addEventListener("input", renderJobs);
@@ -2108,6 +3179,38 @@ byId("bulk-clear").addEventListener("click", () => {
 byId("bulk-delete").addEventListener("click", () => {
   openDelete([...checkedIds]);
 });
+byId("bulk-resume").addEventListener("click", async () => {
+  const targets = [...checkedIds]
+    .map(id => jobs.find(item => item.id === id))
+    .filter(job => job && canResume(job));
+  if (!targets.length) return;
+  const btn = byId("bulk-resume");
+  btn.disabled = true;
+  const errors = [];
+  for (const job of targets) {
+    try { await call("POST", `/jobs/${job.id}/resume`, {}); }
+    catch (error) { errors.push(String(error)); }
+  }
+  btn.disabled = false;
+  if (errors.length) message(errors[0]);
+  await refreshJobs();
+});
+byId("bulk-pause").addEventListener("click", async () => {
+  const targets = [...checkedIds]
+    .map(id => jobs.find(item => item.id === id))
+    .filter(job => job && canPause(job));
+  if (!targets.length) return;
+  const btn = byId("bulk-pause");
+  btn.disabled = true;
+  const errors = [];
+  for (const job of targets) {
+    try { await call("POST", `/jobs/${job.id}/pause`, {}); }
+    catch (error) { errors.push(String(error)); }
+  }
+  btn.disabled = false;
+  if (errors.length) message(errors[0]);
+  await refreshJobs();
+});
 byId("bulk-retry").addEventListener("click", async () => {
   const targets = [...checkedIds]
     .map(id => jobs.find(item => item.id === id))
@@ -2127,7 +3230,7 @@ byId("bulk-retry").addEventListener("click", async () => {
 byId("bulk-cancel").addEventListener("click", async () => {
   const targets = [...checkedIds]
     .map(id => jobs.find(item => item.id === id))
-    .filter(job => job && active(job));
+    .filter(job => job && (active(job) || isPaused(job)));
   if (!targets.length) return;
   const btn = byId("bulk-cancel");
   btn.disabled = true;
@@ -2170,6 +3273,22 @@ byId("delete-confirm").addEventListener("click", async () => {
 });
 
 byId("close-details").addEventListener("click", () => selectJob(null));
+byId("detail-resume").addEventListener("click", async () => {
+  const id = selectedId;
+  if (!id) return;
+  const btn = byId("detail-resume");
+  btn.disabled = true;
+  try { await resumeJob(id); }
+  finally { btn.disabled = false; }
+});
+byId("detail-pause").addEventListener("click", async () => {
+  const id = selectedId;
+  if (!id) return;
+  const btn = byId("detail-pause");
+  btn.disabled = true;
+  try { await pauseJob(id); }
+  finally { btn.disabled = false; }
+});
 byId("detail-retry").addEventListener("click", async () => {
   const id = selectedId;
   if (!id) return;
@@ -2204,16 +3323,286 @@ byId("cancel-job").addEventListener("click", async () => {
   finally { byId("cancel-job").disabled = false; }
 });
 
-document.addEventListener("keydown", event => {
-  if (event.key !== "Escape") return;
-  if (
+function hasOpenDialog() {
+  return (
     byId("delete-dialog").open
     || byId("close-dialog").open
     || byId("add-dialog").open
     || byId("tools-onboarding-dialog").open
-  ) return;
+  );
+}
+
+function isEditableTarget(target) {
+  if (!target) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return Boolean(target.isContentEditable);
+}
+
+function extractDroppedUrls(dataTransfer) {
+  if (!dataTransfer) return [];
+  const rawChunks = [];
+  const uriList = dataTransfer.getData("text/uri-list");
+  if (uriList) rawChunks.push(uriList);
+  const plain = dataTransfer.getData("text/plain");
+  if (plain) rawChunks.push(plain);
+  const seen = new Set();
+  const valid = [];
+  for (const chunk of rawChunks) {
+    for (const rawLine of String(chunk).split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const check = validateStreamUrl(line);
+      if (check.ok && !seen.has(line)) {
+        seen.add(line);
+        valid.push(line);
+      }
+    }
+  }
+  return valid;
+}
+
+function isLikelyPlaylistUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return /youtube\.com$/i.test(parsed.hostname)
+      && parsed.pathname === "/playlist"
+      && Boolean(parsed.searchParams.get("list"));
+  } catch {
+    return false;
+  }
+}
+
+function openAddWithUrls(urls) {
+  if (!Array.isArray(urls) || !urls.length) {
+    message("No valid HTTP/HTTPS URLs found in dropped text.");
+    return;
+  }
   if (settingsOpen) closeSettingsView();
-  else if (selectedId) selectJob(null);
+  openAddDialog();
+  if (urls.length === 1) {
+    const url = urls[0];
+    if (isLikelyPlaylistUrl(url)) {
+      setAddMode("playlist");
+      byId("add-playlist-url").value = url;
+      fetchPlaylistEntries(false);
+    } else {
+      setAddMode("single");
+      byId("add-url").value = url;
+      fetchStreamInfo();
+    }
+  } else {
+    setAddMode("batch");
+    byId("add-batch-urls").value = urls.join("\n");
+    updateBatchSummary();
+  }
+}
+
+const CLIPBOARD_MEDIA_HOSTS = [
+  "youtube.com",
+  "youtu.be",
+  "vimeo.com",
+  "twitch.tv",
+  "dailymotion.com",
+  "bilibili.com",
+  "tiktok.com",
+  "x.com",
+  "twitter.com",
+  "instagram.com",
+  "facebook.com",
+  "fb.watch",
+  "reddit.com",
+  "v.redd.it",
+  "soundcloud.com",
+  "rumble.com",
+  "odysee.com",
+  "kick.com",
+  "loom.com",
+  "streamable.com"
+];
+
+function detectClipboardMediaUrl(rawText) {
+  const trimmed = String(rawText || "").trim();
+  if (!trimmed || trimmed.length > 2048 || /[\r\n\s]/.test(trimmed)) return null;
+  const check = validateStreamUrl(trimmed);
+  if (!check.ok) return null;
+  const host = check.parsed.hostname.toLowerCase();
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {
+    return null;
+  }
+  const path = check.parsed.pathname.toLowerCase();
+  if (/\.(m3u8|mpd|mp4)(?:$|[?#])/i.test(trimmed)) return trimmed;
+  if (CLIPBOARD_MEDIA_HOSTS.some(domain => host === domain || host.endsWith(`.${domain}`))) {
+    return trimmed;
+  }
+  if (/^\/(?:watch|playlist|videos?|embed)\b/i.test(path)) return trimmed;
+  return null;
+}
+
+function showClipboardBanner(url) {
+  clipboardCandidateUrl = url;
+  const urlEl = byId("clipboard-banner-url");
+  urlEl.textContent = url;
+  urlEl.title = url;
+  byId("clipboard-banner").hidden = false;
+}
+
+function hideClipboardBanner(markSeen = false) {
+  if (markSeen && clipboardCandidateUrl) {
+    lastSeenClipboardUrl = clipboardCandidateUrl;
+  }
+  clipboardCandidateUrl = null;
+  byId("clipboard-banner").hidden = true;
+}
+
+async function checkClipboardForUrl() {
+  if (
+    !settings.watchClipboard
+    || !online
+    || hasOpenDialog()
+    || clipboardChecking
+    || document.visibilityState !== "visible"
+  ) {
+    return;
+  }
+  clipboardChecking = true;
+  try {
+    let rawText = null;
+    try {
+      rawText = await invoke("read_clipboard_text");
+    } catch {
+      if (navigator.clipboard?.readText) {
+        rawText = await navigator.clipboard.readText().catch(() => null);
+      }
+    }
+    const detected = detectClipboardMediaUrl(rawText);
+    if (detected && detected !== lastSeenClipboardUrl && detected !== clipboardCandidateUrl) {
+      showClipboardBanner(detected);
+    }
+  } finally {
+    clipboardChecking = false;
+  }
+}
+
+byId("clipboard-banner-dismiss").addEventListener("click", () => {
+  hideClipboardBanner(true);
+});
+byId("clipboard-banner-add").addEventListener("click", () => {
+  const url = clipboardCandidateUrl;
+  hideClipboardBanner(true);
+  if (url) openAddWithUrls([url]);
+});
+
+function hasDropTextType(dataTransfer) {
+  const types = Array.from(dataTransfer?.types || []);
+  return types.includes("text/plain") || types.includes("text/uri-list");
+}
+
+window.addEventListener("dragenter", event => {
+  if (hasOpenDialog() || !hasDropTextType(event.dataTransfer)) return;
+  event.preventDefault();
+  dragDepth++;
+  byId("drop-overlay").hidden = false;
+});
+window.addEventListener("dragover", event => {
+  if (hasOpenDialog() || !hasDropTextType(event.dataTransfer)) return;
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+  byId("drop-overlay").hidden = false;
+});
+window.addEventListener("dragleave", () => {
+  if (dragDepth > 0) dragDepth--;
+  if (dragDepth === 0) byId("drop-overlay").hidden = true;
+});
+window.addEventListener("drop", event => {
+  if (!hasDropTextType(event.dataTransfer)) return;
+  event.preventDefault();
+  dragDepth = 0;
+  byId("drop-overlay").hidden = true;
+  if (hasOpenDialog()) return;
+  const urls = extractDroppedUrls(event.dataTransfer);
+  openAddWithUrls(urls);
+});
+window.addEventListener("blur", () => {
+  dragDepth = 0;
+  byId("drop-overlay").hidden = true;
+});
+window.addEventListener("focus", () => {
+  checkClipboardForUrl();
+});
+
+document.addEventListener("keydown", event => {
+  const mod = event.ctrlKey || event.metaKey;
+  const key = event.key.toLowerCase();
+
+  if (mod && !event.altKey && !event.shiftKey) {
+    if (key === "n" && !hasOpenDialog()) {
+      event.preventDefault();
+      openAddDialog();
+      return;
+    }
+    if (key === "f" && !hasOpenDialog()) {
+      event.preventDefault();
+      if (settingsOpen) closeSettingsView();
+      const search = byId("search");
+      search.focus();
+      search.select();
+      return;
+    }
+    if (event.key === "," && !hasOpenDialog()) {
+      event.preventDefault();
+      if (settingsOpen) closeSettingsView();
+      else openSettingsView();
+      return;
+    }
+  }
+
+  if (event.key === "Escape") {
+    if (hasOpenDialog()) return;
+    if (!byId("clipboard-banner").hidden) {
+      hideClipboardBanner(true);
+    } else if (settingsOpen) {
+      closeSettingsView();
+    } else if (selectedId) {
+      selectJob(null);
+    }
+    return;
+  }
+
+  if (hasOpenDialog() || settingsOpen || isEditableTarget(event.target)) return;
+
+  if ((event.key === " " || event.key === "Enter") && !mod && !event.altKey) {
+    if (event.target?.closest?.("button, a, summary, [role='button']")) return;
+    const job = jobs.find(item => item.id === selectedId);
+    if (!job) return;
+    if (job.status === "completed" && job.fileAvailable) {
+      event.preventDefault();
+      invoke("play_job", { id: job.id }).catch(message);
+    } else if (canPause(job)) {
+      event.preventDefault();
+      pauseJob(job.id);
+    } else if (canResume(job)) {
+      event.preventDefault();
+      resumeJob(job.id);
+    }
+    return;
+  }
+
+  if (event.key === "Delete" && !mod && !event.altKey) {
+    const targets = checkedIds.size > 0
+      ? [...checkedIds].filter(id => {
+          const j = jobs.find(item => item.id === id);
+          return j && !active(j);
+        })
+      : (selectedId && (() => {
+          const j = jobs.find(item => item.id === selectedId);
+          return j && !active(j) ? [selectedId] : [];
+        })()) || [];
+    if (targets.length) {
+      event.preventDefault();
+      openDelete(targets);
+    }
+  }
 });
 
 byId("stay").addEventListener("click", () => byId("close-dialog").close());
@@ -2240,7 +3629,77 @@ async function quit(cancel) {
   }
 }
 
+function initWindowControls() {
+  const shell = byId("window-shell");
+  const minBtn = byId("win-minimize");
+  const maxBtn = byId("win-maximize");
+  const closeBtn = byId("win-close");
+  const maxIcon = byId("win-icon-max");
+  const restoreIcon = byId("win-icon-restore");
+
+  if (shell) {
+    const syncFocus = () => {
+      shell.dataset.focused = document.hasFocus() ? "true" : "false";
+    };
+    window.addEventListener("focus", () => { shell.dataset.focused = "true"; });
+    window.addEventListener("blur", () => { shell.dataset.focused = "false"; });
+    syncFocus();
+  }
+
+  const appWindow = window.__TAURI__?.window?.getCurrentWindow?.();
+  if (!appWindow) return;
+
+  const syncMaximized = async () => {
+    try {
+      const max = await appWindow.isMaximized();
+      if (shell) shell.dataset.maximized = String(max);
+      if (maxIcon) maxIcon.hidden = max;
+      if (restoreIcon) restoreIcon.hidden = !max;
+      if (maxBtn) {
+        const label = max ? "Restore" : "Maximize";
+        maxBtn.title = label;
+        maxBtn.setAttribute("aria-label", label);
+      }
+    } catch { /* Ignore window query errors */ }
+  };
+
+  if (minBtn) minBtn.addEventListener("click", () => { appWindow.minimize().catch(() => {}); });
+  if (maxBtn) maxBtn.addEventListener("click", () => { appWindow.toggleMaximize().then(syncMaximized).catch(() => {}); });
+  if (closeBtn) closeBtn.addEventListener("click", () => { appWindow.close().catch(() => {}); });
+
+  if (typeof appWindow.onResized === "function") {
+    appWindow.onResized(() => { syncMaximized(); }).catch(() => {});
+  }
+  syncMaximized();
+}
+
+async function focusJobById(id) {
+  if (!id) return;
+  if (settingsOpen) closeSettingsView();
+  if (!jobs.some(item => item.id === id)) {
+    await refreshJobs();
+  }
+  const existingRow = rows.get(id);
+  if (!existingRow || existingRow.hidden) {
+    byId("search").value = "";
+    byId("status-filter").value = "all";
+    renderJobs();
+  }
+  if (jobs.some(item => item.id === id)) {
+    selectJob(id);
+    const row = rows.get(id);
+    if (row) {
+      row.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      row.classList.remove("toast-highlight");
+      void row.offsetWidth;
+      row.classList.add("toast-highlight");
+      setTimeout(() => row.classList.remove("toast-highlight"), 1700);
+    }
+  }
+}
+
 async function initialize() {
+  initWindowControls();
   loadSavedFilters();
   await refreshDesktopPrefs();
   syncSettingsUI();
@@ -2270,29 +3729,7 @@ async function initialize() {
     }
   });
   await listen("intclip-focus-job", async event => {
-    const id = event.payload?.id;
-    if (!id) return;
-    if (settingsOpen) closeSettingsView();
-    if (!jobs.some(item => item.id === id)) {
-      await refreshJobs();
-    }
-    const existingRow = rows.get(id);
-    if (!existingRow || existingRow.hidden) {
-      byId("search").value = "";
-      byId("status-filter").value = "all";
-      renderJobs();
-    }
-    if (jobs.some(item => item.id === id)) {
-      selectJob(id);
-      const row = rows.get(id);
-      if (row) {
-        row.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        row.classList.remove("toast-highlight");
-        void row.offsetWidth;
-        row.classList.add("toast-highlight");
-        setTimeout(() => row.classList.remove("toast-highlight"), 1700);
-      }
-    }
+    await focusJobById(event.payload?.id);
   });
   await listen("intclip-close-requested", async () => {
     if (closing || byId("close-dialog").open) return;
@@ -2321,11 +3758,23 @@ async function initialize() {
     }
     syncSettingsUI();
     await refreshJobs();
+    const initState = await invoke("take_window_init_state").catch(() => null);
+    if (initState?.pendingFocusJobId) {
+      await focusJobById(initState.pendingFocusJobId);
+    }
     maybeShowToolsOnboarding();
-    if (settings.autoCheckUpdates) {
+    if (settings.autoCheckUpdates && initState?.shouldAutoCheckUpdate !== false) {
       checkAppUpdate(true);
     }
     setInterval(() => { if (!sseConnected) refreshJobs(); }, 5000);
+    setInterval(() => {
+      if (settings.watchClipboard && document.hasFocus() && !hasOpenDialog()) {
+        checkClipboardForUrl();
+      }
+    }, 2500);
+    if (settings.watchClipboard) {
+      checkClipboardForUrl();
+    }
   } catch (error) {
     byId("engine-status").textContent = "Engine offline";
     message(error);

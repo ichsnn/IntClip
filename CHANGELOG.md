@@ -6,6 +6,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+### Added
+- **Pause & Resume with cross-restart checkpoints (`intclip-core`, `intclip-hls`, `intclip-engine`, UI)**:
+  - `Paused` job status with `POST /jobs/:id/pause` and `POST /jobs/:id/resume`, freeing FIFO queue slots immediately on pause and supporting bulk Pause/Resume in the desktop UI.
+  - Resumable `.partial/<job_id>/` checkpoints (HLS `checkpoint.json` + manifest fingerprint validation + segment skip; `yt-dlp --continue` with `-P temp:<partial_dir>`), automatic cleanup on completion/cancel/delete, and partial cache management under **Settings → Downloads**.
+  - Browser-session headers remain strictly memory-only and never leak to disk or API responses.
+- **Video Clip Trimming (`intclip-core`, `intclip-hls`, `intclip-engine`, UI, `extension`)**:
+  - Optional `clipStartSeconds`, `clipEndSeconds`, and `clipAccurate` options with `#EXTINF` segment-level pruning (downloading only overlapping segments + init/audio) and `yt-dlp --download-sections` / `--force-keyframes-at-cuts`.
+  - Fast `-c copy` by default with optional accurate re-encode, live clip duration summary, FFmpeg availability warning, and `{clip}` smart filename template token.
+- **Subtitle Support (`intclip-core`, `intclip-hls`, `intclip-engine`, UI)**:
+  - Inspects HLS `#EXT-X-MEDIA:TYPE=SUBTITLES` WebVTT renditions and `yt-dlp` manual/auto captions.
+  - Supports `sidecar-srt`, `sidecar-vtt`, and `embed-mp4` (`mov_text` with ISO 639-2 language metadata), automatically skipping subtitles for audio-only M4A/MP3 outputs.
+- **Playlist & Multi-Video Picker (`intclip-engine`, `intclip-desktop`)**:
+  - `POST /playlist` endpoint using `yt-dlp --flat-playlist --dump-single-json` with default 100-entry cap, `Load more` pagination, and fail-closed proxy enforcement.
+  - **Playlist** tab in the desktop **Add download** dialog with checklist selection, **Select all / None**, title filter, lazy proxy-aware thumbnails, and shared quality/subtitle/network/workers preset queuing into the FIFO scheduler.
+- **In-App Proxy Configuration UI (`intclip-engine`, `intclip-desktop`)**:
+  - Non-secret `proxyUrl` (`http://`, `https://`, `socks5://`, `socks5h://`) stored in `settings.json`, rejecting embedded `user:pass@` URLs.
+  - Optional proxy credentials stored strictly in **Windows Credential Manager** (`IntClip/ProxyAuth`), synced in-memory via token-only `POST /proxy-auth`, with read-only `HLS_PROXY_URL` environment override and live **Test proxy & Check IP** verification.
+- **Quick Capture UX (`intclip-desktop`)**:
+  - Window-wide Drag & Drop URL overlay (single URL auto-fetches; playlist URL opens Playlist picker; multi-line drops prefill Batch URLs).
+  - Opt-in clipboard watcher (`watchClipboard: false` by default) displaying a non-intrusive bottom-right **Add / Dismiss** banner without auto-queuing.
+  - Keyboard shortcuts (`Ctrl+N`, `Ctrl+F`, `Ctrl+,`, `Space`/`Enter`, `Delete`, `Esc`) skipped inside inputs and native buttons.
+- **Automated Release Notes (`.github/workflows/release.yml`)**:
+  - Extracts the matching version section from `CHANGELOG.md` into `dist/RELEASE_NOTES.md` when publishing tagged GitHub Releases.
+
+### Changed
+- Aligned version `0.3.0` across `Cargo.toml`, `crates/intclip-desktop/Cargo.toml`, `crates/intclip-desktop/tauri.conf.json`, `extension/manifest.json`, and UI fallback labels.
+- Custom frameless dark titlebar and `#23293a` DWM window border matching the landing page palette.
+- Destroys the `"main"` WebView2 window when minimized/closed to the system tray (and skips creating it on `--autostart` when `minimizeToTray` is enabled), releasing `WebView2 Manager` memory while keeping `intclip-engine` and tray/toast notifications running.
+- Buffered 4 MB HLS segment joining with live `Merging` / `Remuxing` progress phases and cancellable FFmpeg remuxing.
+
+### Fixed
+- Prevented duplicate desktop windows and tray icons via a Windows single-instance named mutex and activation event.
+- Normalized BMP/image-disguised HLS segments before FFmpeg remuxing to avoid `Could not find tag for codec bmp in stream #0`.
+- Fixed Windows **Show in folder** on paths containing spaces or Unicode via `SHOpenFolderAndSelectItems`.
+- Removed extension popup card hover shift glitch.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
@@ -82,6 +120,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Removed
 - Retired the legacy Node.js backend (`server.mjs`, `hls-playlist.mjs`, `job-metadata.mjs`, `package.json`, `test/`) while retaining shared `fixtures/hls/` for Rust tests.
 
-[Unreleased]: https://github.com/ichsnn/IntClip/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/ichsnn/IntClip/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/ichsnn/IntClip/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ichsnn/IntClip/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ichsnn/IntClip/releases/tag/v0.1.0

@@ -1,4 +1,4 @@
-use intclip_core::OutputFormat;
+use intclip_core::{ClipRange, OutputFormat, SubtitleMode, SubtitleOptions};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -11,6 +11,30 @@ use std::thread;
 use std::time::Duration;
 
 const MAX_THUMBNAIL_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_PLAYLIST_LIMIT: usize = 100;
+pub const MAX_PLAYLIST_LIMIT: usize = 500;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaylistEntry {
+    pub index: u64,
+    pub title: String,
+    pub url: String,
+    pub duration_secs: Option<f64>,
+    pub thumbnail_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaylistInspect {
+    pub title: Option<String>,
+    pub extractor: Option<String>,
+    pub total_count: Option<u64>,
+    pub offset: usize,
+    pub limit: usize,
+    pub next_offset: usize,
+    pub has_more: bool,
+    pub skipped_count: usize,
+    pub entries: Vec<PlaylistEntry>,
+}
 
 pub struct WebInspect {
     pub title: Option<String>,
@@ -19,6 +43,7 @@ pub struct WebInspect {
     pub duration_secs: Option<f64>,
     pub qualities: Vec<Value>,
     pub selected_id: String,
+    pub subtitles: Vec<Value>,
 }
 
 pub struct HtmlExtraction {
@@ -40,6 +65,14 @@ pub struct WebDownloadOutput {
     pub size_bytes: u64,
     pub downloaded_bytes: u64,
     pub quality_label: String,
+    pub subtitle_files: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebDownloadError {
+    Cancelled,
+    Paused,
+    Failed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,6 +270,7 @@ pub fn inspect_ytdlp(
     let thumbnail = thumb_url.and_then(|t| fetch_thumbnail_data_url(client, t));
 
     let (qualities, selected_id) = build_quality_options(&meta);
+    let subtitles = extract_ytdlp_subtitles(&meta);
 
     Ok(WebInspect {
         title,
@@ -245,7 +279,364 @@ pub fn inspect_ytdlp(
         duration_secs,
         qualities,
         selected_id,
+        subtitles,
     })
+}
+
+pub fn build_ytdlp_playlist_args(
+    url: &str,
+    offset: usize,
+    limit: usize,
+    use_proxy: bool,
+    proxy_url: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let clamped = limit.clamp(1, MAX_PLAYLIST_LIMIT);
+    let start = offset.saturating_add(1);
+    let end = offset.saturating_add(clamped).saturating_add(1);
+    let mut args = vec![
+        "--flat-playlist".to_owned(),
+        "--dump-single-json".to_owned(),
+        "--skip-download".to_owned(),
+        "--no-warnings".to_owned(),
+        "--no-color".to_owned(),
+        "--playlist-start".to_owned(),
+        start.to_string(),
+        "--playlist-end".to_owned(),
+        end.to_string(),
+    ];
+    if use_proxy {
+        let proxy = proxy_url
+            .filter(|s| !s.is_empty())
+            .ok_or("Proxy mode dipilih, tetapi HLS_PROXY_URL belum dikonfigurasi.")?;
+        args.push("--proxy".to_owned());
+        args.push(proxy.to_owned());
+    } else {
+        args.push("--proxy".to_owned());
+        args.push(String::new());
+    }
+    args.push("--".to_owned());
+    args.push(url.to_owned());
+    Ok(args)
+}
+
+fn is_unavailable_playlist_title(title: &str) -> bool {
+    matches!(
+        title.trim().to_ascii_lowercase().as_str(),
+        "[deleted video]" | "[private video]" | "[unavailable video]"
+    )
+}
+
+fn validate_http_no_credentials(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn resolve_entry_url(entry: &Value, root_extractor: Option<&str>) -> Option<String> {
+    if let Some(webpage) = entry["webpage_url"].as_str() {
+        if let Some(valid) = validate_http_no_credentials(webpage) {
+            return Some(valid);
+        }
+    }
+    if let Some(raw_url) = entry["url"].as_str() {
+        if let Some(valid) = validate_http_no_credentials(raw_url) {
+            return Some(valid);
+        }
+    }
+    let extractor = entry["ie_key"]
+        .as_str()
+        .or_else(|| entry["extractor"].as_str())
+        .or(root_extractor)
+        .unwrap_or("");
+    if extractor.to_ascii_lowercase().starts_with("youtube") {
+        let candidate_id = entry["url"]
+            .as_str()
+            .filter(|s| !s.contains("://") && !s.trim().is_empty())
+            .or_else(|| entry["id"].as_str().filter(|s| !s.trim().is_empty()));
+        if let Some(id) = candidate_id {
+            let clean_id = id.trim();
+            if clean_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Some(format!("https://www.youtube.com/watch?v={clean_id}"));
+            }
+        }
+    }
+    None
+}
+
+fn pick_entry_thumbnail(entry: &Value) -> Option<String> {
+    if let Some(thumb) = entry["thumbnail"].as_str() {
+        if let Some(valid) = validate_http_no_credentials(thumb) {
+            return Some(valid);
+        }
+    }
+    let thumbs = entry["thumbnails"].as_array()?;
+    let mut fallback: Option<String> = None;
+    for t in thumbs {
+        let Some(raw) = t["url"].as_str() else {
+            continue;
+        };
+        let Some(valid) = validate_http_no_credentials(raw) else {
+            continue;
+        };
+        let width = t["width"].as_u64();
+        if width.is_some_and(|w| (160..=480).contains(&w)) {
+            return Some(valid);
+        }
+        fallback = Some(valid);
+    }
+    fallback
+}
+
+pub fn parse_ytdlp_playlist_json(
+    meta: &Value,
+    offset: usize,
+    limit: usize,
+) -> Result<PlaylistInspect, String> {
+    let clamped = limit.clamp(1, MAX_PLAYLIST_LIMIT);
+    let title = meta["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let extractor = meta["extractor_key"]
+        .as_str()
+        .or_else(|| meta["extractor"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let total_count = meta["playlist_count"].as_u64();
+
+    if let Some(arr) = meta["entries"].as_array() {
+        let raw_len = arr.len();
+        let has_more = raw_len > clamped
+            || total_count.is_some_and(|t| ((offset + raw_len.min(clamped)) as u64) < t);
+        let page = &arr[..raw_len.min(clamped)];
+        let mut skipped_count = 0usize;
+        let mut entries = Vec::new();
+        for (i, entry) in page.iter().enumerate() {
+            if entry.is_null() {
+                skipped_count += 1;
+                continue;
+            }
+            let entry_title = entry["title"].as_str().unwrap_or("").trim();
+            if !entry_title.is_empty() && is_unavailable_playlist_title(entry_title) {
+                skipped_count += 1;
+                continue;
+            }
+            let Some(entry_url) = resolve_entry_url(entry, extractor.as_deref()) else {
+                skipped_count += 1;
+                continue;
+            };
+            let index = entry["playlist_index"]
+                .as_u64()
+                .unwrap_or((offset + i + 1) as u64);
+            let final_title = if entry_title.is_empty() {
+                format!("Video {index}")
+            } else {
+                entry_title.to_owned()
+            };
+            let duration_secs = entry["duration"]
+                .as_f64()
+                .filter(|d| d.is_finite() && *d > 0.0);
+            let thumbnail_url = pick_entry_thumbnail(entry);
+            entries.push(PlaylistEntry {
+                index,
+                title: final_title,
+                url: entry_url,
+                duration_secs,
+                thumbnail_url,
+            });
+        }
+        return Ok(PlaylistInspect {
+            title,
+            extractor,
+            total_count,
+            offset,
+            limit: clamped,
+            next_offset: offset + page.len(),
+            has_more,
+            skipped_count,
+            entries,
+        });
+    }
+
+    let root_title = title.clone().unwrap_or_default();
+    if !root_title.is_empty() && is_unavailable_playlist_title(&root_title) {
+        return Err("No playable playlist entries found at this URL.".to_owned());
+    }
+    let Some(single_url) = resolve_entry_url(meta, extractor.as_deref()) else {
+        return Err("No playable playlist entries found at this URL.".to_owned());
+    };
+    let duration_secs = meta["duration"]
+        .as_f64()
+        .filter(|d| d.is_finite() && *d > 0.0);
+    let thumbnail_url = pick_entry_thumbnail(meta);
+    let entry_title = if root_title.is_empty() {
+        "Video 1".to_owned()
+    } else {
+        root_title
+    };
+    Ok(PlaylistInspect {
+        title,
+        extractor,
+        total_count: Some(1),
+        offset,
+        limit: clamped,
+        next_offset: offset + 1,
+        has_more: false,
+        skipped_count: 0,
+        entries: vec![PlaylistEntry {
+            index: 1,
+            title: entry_title,
+            url: single_url,
+            duration_secs,
+            thumbnail_url,
+        }],
+    })
+}
+
+pub fn inspect_ytdlp_playlist(
+    url: &str,
+    offset: usize,
+    limit: usize,
+    use_proxy: bool,
+    proxy_url: Option<&str>,
+) -> Result<PlaylistInspect, String> {
+    let bin = find_ytdlp().ok_or_else(|| {
+        "yt-dlp is not installed. Open Settings -> Engine & Tools to install yt-dlp for playlist inspection.".to_owned()
+    })?;
+    let args = build_ytdlp_playlist_args(url, offset, limit, use_proxy, proxy_url)?;
+    let mut cmd = Command::new(&bin);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_window(&mut cmd);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Could not run yt-dlp: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(clean_ytdlp_error(&stderr));
+    }
+    let meta: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "yt-dlp returned unreadable playlist metadata.".to_owned())?;
+    parse_ytdlp_playlist_json(&meta, offset, limit)
+}
+
+pub fn extract_ytdlp_subtitles(meta: &Value) -> Vec<Value> {
+    let mut manual = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(obj) = meta["subtitles"].as_object() {
+        for (lang, tracks) in obj {
+            let lang = lang.trim();
+            if lang.is_empty() || lang.eq_ignore_ascii_case("live_chat") {
+                continue;
+            }
+            let key = lang.to_ascii_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
+            let name = tracks
+                .as_array()
+                .and_then(|arr| arr.iter().find_map(|t| t["name"].as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(lang);
+            manual.push((
+                lang.to_owned(),
+                json!({
+                    "lang": lang,
+                    "label": name,
+                    "source": "manual",
+                    "isDefault": false,
+                    "forced": false
+                }),
+            ));
+        }
+    }
+    manual.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+
+    let mut auto = Vec::new();
+    if let Some(obj) = meta["automatic_captions"].as_object() {
+        for (lang, tracks) in obj {
+            let lang = lang.trim();
+            if lang.is_empty() || lang.eq_ignore_ascii_case("live_chat") {
+                continue;
+            }
+            let key = lang.to_ascii_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
+            let name = tracks
+                .as_array()
+                .and_then(|arr| arr.iter().find_map(|t| t["name"].as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(lang);
+            auto.push((
+                lang.to_owned(),
+                json!({
+                    "lang": lang,
+                    "label": name,
+                    "source": "auto",
+                    "isDefault": false,
+                    "forced": false
+                }),
+            ));
+        }
+    }
+    const PRIORITY: &[&str] = &["en", "en-orig", "id", "ja", "ko", "zh-hans", "zh-hant", "es", "fr", "de", "pt", "ru"];
+    auto.sort_by(|a, b| {
+        let rank = |s: &str| {
+            let lc = s.to_ascii_lowercase();
+            PRIORITY.iter().position(|p| *p == lc).unwrap_or(usize::MAX)
+        };
+        rank(&a.0)
+            .cmp(&rank(&b.0))
+            .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+    });
+    auto.truncate(30);
+
+    let mut out: Vec<Value> = manual.into_iter().map(|(_, v)| v).collect();
+    out.extend(auto.into_iter().map(|(_, v)| v));
+    out
+}
+
+fn collect_sidecar_subtitles(out_path: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(stem)) = (out_path.parent(), out_path.file_stem()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}.", stem.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if name.starts_with(&prefix) && (lower.ends_with(".vtt") || lower.ends_with(".srt")) {
+            found.push(path);
+        }
+    }
+    found.sort();
+    found
 }
 
 pub fn quality_label_for(quality_id: Option<&str>) -> String {
@@ -291,6 +682,19 @@ fn ytdlp_output_target(out_path: &Path, output_format: OutputFormat) -> PathBuf 
     }
 }
 
+fn ytdlp_relative_output_target(out_path: &Path, output_format: OutputFormat) -> Option<(PathBuf, std::ffi::OsString)> {
+    let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty())?.to_path_buf();
+    let target = if output_format.is_audio_only() {
+        let stem = out_path.file_stem()?;
+        let mut s = stem.to_os_string();
+        s.push(".%(ext)s");
+        s
+    } else {
+        out_path.file_name()?.to_os_string()
+    };
+    Some((parent, target))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_ytdlp_download_args(
     url: &str,
@@ -302,20 +706,27 @@ fn build_ytdlp_download_args(
     speed_limit_kbps: u64,
     use_proxy: bool,
     proxy_url: Option<&str>,
+    partial_dir: Option<&Path>,
+    clip: Option<&ClipRange>,
+    subtitles: Option<&SubtitleOptions>,
 ) -> Result<Vec<std::ffi::OsString>, String> {
     let fragments = concurrency.clamp(1, 16).to_string();
     let mut args: Vec<std::ffi::OsString> = [
         "--newline",
         "--progress",
         "--no-playlist",
-        "--no-part",
-        "--no-mtime",
-        "--no-warnings",
-        "--no-color",
     ]
     .into_iter()
     .map(std::ffi::OsString::from)
     .collect();
+    if partial_dir.is_some() {
+        args.push("--continue".into());
+    } else {
+        args.push("--no-part".into());
+    }
+    args.push("--no-mtime".into());
+    args.push("--no-warnings".into());
+    args.push("--no-color".into());
     match output_format {
         OutputFormat::Mp4 => {
             args.push("--merge-output-format".into());
@@ -346,6 +757,43 @@ fn build_ytdlp_download_args(
         args.push("--ffmpeg-location".into());
         args.push(dir.as_os_str().to_owned());
     }
+    if let Some(clip) = clip.filter(|c| c.is_active()) {
+        if let Some(section) = clip.ytdlp_section() {
+            args.push("--download-sections".into());
+            args.push(section.into());
+        }
+        if clip.accurate {
+            args.push("--force-keyframes-at-cuts".into());
+        }
+    }
+    if let Some(subs) = subtitles.and_then(|s| s.effective_for(output_format)) {
+        args.push("--write-subs".into());
+        args.push("--write-auto-subs".into());
+        args.push("--sub-langs".into());
+        args.push(subs.languages.join(",").into());
+        match subs.mode {
+            SubtitleMode::SidecarVtt => {
+                args.push("--sub-format".into());
+                args.push("vtt/best".into());
+                if ffmpeg_path.is_some() {
+                    args.push("--convert-subs".into());
+                    args.push("vtt".into());
+                }
+            }
+            SubtitleMode::SidecarSrt => {
+                args.push("--sub-format".into());
+                args.push("srt/vtt/best".into());
+                args.push("--convert-subs".into());
+                args.push("srt".into());
+            }
+            SubtitleMode::EmbedMp4 => {
+                args.push("--embed-subs".into());
+                args.push("--sub-format".into());
+                args.push("vtt/srt/best".into());
+            }
+            SubtitleMode::None => {}
+        }
+    }
     if use_proxy {
         let proxy = proxy_url
             .filter(|s| !s.is_empty())
@@ -358,8 +806,30 @@ fn build_ytdlp_download_args(
     }
     args.push("-f".into());
     args.push(selector.into());
-    args.push("-o".into());
-    args.push(ytdlp_output_target(out_path, output_format).as_os_str().to_owned());
+    if let Some(pdir) = partial_dir {
+        if let Some((home_dir, rel_target)) = ytdlp_relative_output_target(out_path, output_format) {
+            let mut home_arg = std::ffi::OsString::from("home:");
+            home_arg.push(home_dir.as_os_str());
+            let mut temp_arg = std::ffi::OsString::from("temp:");
+            temp_arg.push(pdir.as_os_str());
+            args.push("-P".into());
+            args.push(home_arg);
+            args.push("-P".into());
+            args.push(temp_arg);
+            args.push("-o".into());
+            args.push(rel_target);
+        } else {
+            let mut temp_arg = std::ffi::OsString::from("temp:");
+            temp_arg.push(pdir.as_os_str());
+            args.push("-P".into());
+            args.push(temp_arg);
+            args.push("-o".into());
+            args.push(ytdlp_output_target(out_path, output_format).as_os_str().to_owned());
+        }
+    } else {
+        args.push("-o".into());
+        args.push(ytdlp_output_target(out_path, output_format).as_os_str().to_owned());
+    }
     args.push("--".into());
     args.push(url.into());
     Ok(args)
@@ -374,16 +844,46 @@ pub fn download_ytdlp(
     speed_limit_kbps: u64,
     use_proxy: bool,
     proxy_url: Option<&str>,
+    partial_dir: Option<&Path>,
+    clip: Option<&ClipRange>,
+    subtitles: Option<&SubtitleOptions>,
     cancel: &Arc<AtomicBool>,
+    pause: &Arc<AtomicBool>,
     on_progress: impl Fn(WebProgress) + Send + Sync + 'static,
-) -> Result<WebDownloadOutput, String> {
+) -> Result<WebDownloadOutput, WebDownloadError> {
     let bin = find_ytdlp().ok_or_else(|| {
-        "yt-dlp is not installed. Install it (e.g. winget install yt-dlp.yt-dlp) to download from YouTube and other websites.".to_owned()
+        WebDownloadError::Failed(
+            "yt-dlp is not installed. Install it (e.g. winget install yt-dlp.yt-dlp) to download from YouTube and other websites.".to_owned(),
+        )
     })?;
+    if let Some(pdir) = partial_dir {
+        std::fs::create_dir_all(pdir)
+            .map_err(|e| WebDownloadError::Failed(format!("Could not create partial download folder: {e}")))?;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        if let Some(pdir) = partial_dir {
+            let _ = std::fs::remove_dir_all(pdir);
+        }
+        return Err(WebDownloadError::Cancelled);
+    }
+    if pause.load(Ordering::Relaxed) {
+        return Err(WebDownloadError::Paused);
+    }
     let selector = format_selector_for(quality_id);
     let label = quality_label_for(quality_id);
     let output_format = OutputFormat::from_quality_id(quality_id);
     let ffmpeg = find_ffmpeg();
+    if clip.is_some_and(ClipRange::is_active) && ffmpeg.is_none() {
+        return Err(WebDownloadError::Failed(
+            "FFmpeg is required for clip trimming. Open Settings -> Engine & Tools to install FFmpeg, or add it to PATH.".to_owned(),
+        ));
+    }
+    let effective_subs = subtitles.and_then(|s| s.effective_for(output_format));
+    if effective_subs.as_ref().is_some_and(|s| s.mode.requires_ffmpeg()) && ffmpeg.is_none() {
+        return Err(WebDownloadError::Failed(
+            "FFmpeg is required for SRT conversion or embedding subtitles into MP4. Open Settings -> Engine & Tools to install FFmpeg, or add it to PATH.".to_owned(),
+        ));
+    }
     let args = build_ytdlp_download_args(
         url,
         out_path,
@@ -394,7 +894,11 @@ pub fn download_ytdlp(
         speed_limit_kbps,
         use_proxy,
         proxy_url,
-    )?;
+        partial_dir,
+        clip,
+        effective_subs.as_ref(),
+    )
+    .map_err(WebDownloadError::Failed)?;
 
     let mut cmd = Command::new(&bin);
     cmd.args(&args);
@@ -405,7 +909,7 @@ pub fn download_ytdlp(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Could not start yt-dlp: {e}"))?;
+        .map_err(|e| WebDownloadError::Failed(format!("Could not start yt-dlp: {e}")))?;
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -450,7 +954,22 @@ pub fn download_ytdlp(
                 let _ = h.join();
             }
             let _ = std::fs::remove_file(out_path);
-            return Err("Download cancelled.".to_owned());
+            if let Some(pdir) = partial_dir {
+                let _ = std::fs::remove_dir_all(pdir);
+            }
+            return Err(WebDownloadError::Cancelled);
+        }
+        if pause.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            // Keep partial_dir and .part files intact for cross-restart resume.
+            return Err(WebDownloadError::Paused);
         }
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -458,7 +977,7 @@ pub fn download_ytdlp(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("Failed waiting for yt-dlp: {e}"));
+                return Err(WebDownloadError::Failed(format!("Failed waiting for yt-dlp: {e}")));
             }
         }
     };
@@ -470,21 +989,44 @@ pub fn download_ytdlp(
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
 
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(out_path);
+        if let Some(pdir) = partial_dir {
+            let _ = std::fs::remove_dir_all(pdir);
+        }
+        return Err(WebDownloadError::Cancelled);
+    }
+    if pause.load(Ordering::Relaxed) {
+        return Err(WebDownloadError::Paused);
+    }
+
     if !status.success() {
         let _ = std::fs::remove_file(out_path);
-        return Err(clean_ytdlp_error(&stderr_text));
+        return Err(WebDownloadError::Failed(clean_ytdlp_error(&stderr_text)));
     }
 
     let size_bytes = std::fs::metadata(out_path)
         .map(|m| m.len())
-        .map_err(|_| "yt-dlp finished, but output file was not found.".to_owned())?;
+        .map_err(|_| WebDownloadError::Failed("yt-dlp finished, but output file was not found.".to_owned()))?;
+    if let Some(pdir) = partial_dir {
+        let _ = std::fs::remove_dir_all(pdir);
+    }
     let downloaded_bytes = (*last_bytes.lock().unwrap()).max(size_bytes);
+    let subtitle_files = if effective_subs
+        .as_ref()
+        .is_some_and(|s| matches!(s.mode, SubtitleMode::SidecarVtt | SubtitleMode::SidecarSrt))
+    {
+        collect_sidecar_subtitles(out_path)
+    } else {
+        Vec::new()
+    };
 
     Ok(WebDownloadOutput {
         path: out_path.to_path_buf(),
         size_bytes,
         downloaded_bytes,
         quality_label: label,
+        subtitle_files,
     })
 }
 
@@ -1026,6 +1568,9 @@ mod tests {
             0,
             false,
             None,
+            None,
+            None,
+            None,
         )
         .unwrap();
         let pos = args_with
@@ -1043,6 +1588,9 @@ mod tests {
             None,
             0,
             false,
+            None,
+            None,
+            None,
             None,
         )
         .unwrap();
@@ -1063,6 +1611,9 @@ mod tests {
             1024,
             false,
             None,
+            None,
+            None,
+            None,
         )
         .unwrap();
         let pos = limited
@@ -1081,6 +1632,9 @@ mod tests {
             0,
             false,
             None,
+            None,
+            None,
+            None,
         )
         .unwrap();
         assert!(!unlimited.iter().any(|a| a == "--limit-rate"));
@@ -1098,6 +1652,9 @@ mod tests {
             None,
             0,
             false,
+            None,
+            None,
+            None,
             None,
         )
         .unwrap();
@@ -1119,6 +1676,9 @@ mod tests {
             0,
             false,
             None,
+            None,
+            None,
+            None,
         )
         .unwrap();
         assert!(mp3.iter().any(|a| a == "-x"));
@@ -1126,5 +1686,408 @@ mod tests {
         assert_eq!(mp3[fmt_pos + 1], "mp3");
         let o_pos = mp3.iter().position(|a| a == "-o").unwrap();
         assert_eq!(mp3[o_pos + 1], r"C:\Downloads\song.%(ext)s");
+    }
+
+    #[test]
+    fn ytdlp_download_args_use_partial_temp_dir_and_continue_when_enabled() {
+        let out = PathBuf::from(r"C:\Downloads\video.mp4");
+        let partial = PathBuf::from(r"C:\Data\.partial\job-1");
+        let args = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            None,
+            0,
+            false,
+            None,
+            Some(&partial),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(args.iter().any(|a| a == "--continue"));
+        assert!(!args.iter().any(|a| a == "--no-part"));
+        let p_values: Vec<_> = args
+            .windows(2)
+            .filter(|w| w[0] == "-P")
+            .map(|w| w[1].to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(p_values, vec![r"home:C:\Downloads", r"temp:C:\Data\.partial\job-1"]);
+        let o_pos = args.iter().position(|a| a == "-o").unwrap();
+        assert_eq!(args[o_pos + 1], "video.mp4");
+
+        let audio_out = PathBuf::from(r"C:\Downloads\track.m4a");
+        let audio_args = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &audio_out,
+            "bestaudio[ext=m4a]/bestaudio/best",
+            OutputFormat::M4a,
+            4,
+            None,
+            0,
+            false,
+            None,
+            Some(&partial),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(audio_args.iter().any(|a| a == "--continue"));
+        assert!(!audio_args.iter().any(|a| a == "--no-part"));
+        let o_pos = audio_args.iter().position(|a| a == "-o").unwrap();
+        assert_eq!(audio_args[o_pos + 1], "track.%(ext)s");
+    }
+
+    #[test]
+    fn ytdlp_download_args_include_download_sections_and_force_keyframes() {
+        let out = PathBuf::from(r"C:\Downloads\clip.mp4");
+        let fast = ClipRange {
+            start_seconds: Some(70.0),
+            end_seconds: Some(165.0),
+            accurate: false,
+        };
+        let args_fast = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            None,
+            0,
+            false,
+            None,
+            None,
+            Some(&fast),
+            None,
+        )
+        .unwrap();
+        let pos = args_fast
+            .iter()
+            .position(|a| a == "--download-sections")
+            .expect("expected --download-sections");
+        assert_eq!(args_fast[pos + 1], "*00:01:10-00:02:45");
+        assert!(!args_fast.iter().any(|a| a == "--force-keyframes-at-cuts"));
+
+        let accurate = ClipRange {
+            start_seconds: Some(70.0),
+            end_seconds: Some(165.0),
+            accurate: true,
+        };
+        let args_acc = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            None,
+            0,
+            false,
+            None,
+            None,
+            Some(&accurate),
+            None,
+        )
+        .unwrap();
+        assert!(args_acc.iter().any(|a| a == "--force-keyframes-at-cuts"));
+
+        let start_only = ClipRange {
+            start_seconds: Some(70.0),
+            end_seconds: None,
+            accurate: false,
+        };
+        let args_start = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            None,
+            0,
+            false,
+            None,
+            None,
+            Some(&start_only),
+            None,
+        )
+        .unwrap();
+        let pos = args_start.iter().position(|a| a == "--download-sections").unwrap();
+        assert_eq!(args_start[pos + 1], "*00:01:10-inf");
+
+        let end_only = ClipRange {
+            start_seconds: None,
+            end_seconds: Some(165.0),
+            accurate: false,
+        };
+        let args_end = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            None,
+            0,
+            false,
+            None,
+            None,
+            Some(&end_only),
+            None,
+        )
+        .unwrap();
+        let pos = args_end.iter().position(|a| a == "--download-sections").unwrap();
+        assert_eq!(args_end[pos + 1], "*00:00:00-00:02:45");
+
+        let args_none = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            None,
+            0,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!args_none.iter().any(|a| a == "--download-sections"));
+        assert!(!args_none.iter().any(|a| a == "--force-keyframes-at-cuts"));
+    }
+
+    #[test]
+    fn extract_ytdlp_subtitles_parses_manual_and_auto_and_skips_live_chat() {
+        let meta = json!({
+            "subtitles": {
+                "en": [{ "ext": "vtt", "name": "English" }],
+                "live_chat": [{ "ext": "json" }]
+            },
+            "automatic_captions": {
+                "en": [{ "ext": "vtt", "name": "English (auto)" }],
+                "id": [{ "ext": "vtt", "name": "Indonesian" }],
+                "live_chat": [{ "ext": "json" }]
+            }
+        });
+        let subs = extract_ytdlp_subtitles(&meta);
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0]["lang"], "en");
+        assert_eq!(subs[0]["source"], "manual");
+        assert_eq!(subs[0]["label"], "English");
+        assert_eq!(subs[1]["lang"], "id");
+        assert_eq!(subs[1]["source"], "auto");
+    }
+
+    #[test]
+    fn ytdlp_download_args_include_subtitle_flags_and_skip_audio_only() {
+        let out = PathBuf::from(r"C:\Downloads\video.mp4");
+        let ffmpeg = PathBuf::from(r"C:\Tools\ffmpeg.exe");
+        let srt = SubtitleOptions {
+            mode: SubtitleMode::SidecarSrt,
+            languages: vec!["en".into(), "id".into()],
+        };
+        let srt_args = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            Some(&ffmpeg),
+            0,
+            false,
+            None,
+            None,
+            None,
+            Some(&srt),
+        )
+        .unwrap();
+        assert!(srt_args.iter().any(|a| a == "--write-subs"));
+        assert!(srt_args.iter().any(|a| a == "--write-auto-subs"));
+        let langs_pos = srt_args.iter().position(|a| a == "--sub-langs").unwrap();
+        assert_eq!(srt_args[langs_pos + 1], "en,id");
+        let conv_pos = srt_args.iter().position(|a| a == "--convert-subs").unwrap();
+        assert_eq!(srt_args[conv_pos + 1], "srt");
+
+        let embed = SubtitleOptions {
+            mode: SubtitleMode::EmbedMp4,
+            languages: vec!["en".into()],
+        };
+        let embed_args = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            Some(&ffmpeg),
+            0,
+            false,
+            None,
+            None,
+            None,
+            Some(&embed),
+        )
+        .unwrap();
+        assert!(embed_args.iter().any(|a| a == "--embed-subs"));
+
+        let audio_args = build_ytdlp_download_args(
+            "https://example.com/watch",
+            &PathBuf::from(r"C:\Downloads\audio.m4a"),
+            "bestaudio",
+            OutputFormat::M4a,
+            4,
+            Some(&ffmpeg),
+            0,
+            false,
+            None,
+            None,
+            None,
+            Some(&embed),
+        )
+        .unwrap();
+        assert!(!audio_args.iter().any(|a| a == "--write-subs"));
+        assert!(!audio_args.iter().any(|a| a == "--embed-subs"));
+    }
+
+    #[test]
+    fn ytdlp_playlist_args_enforce_cap_pagination_and_fail_closed_proxy() {
+        let direct = build_ytdlp_playlist_args(
+            "https://www.youtube.com/playlist?list=PL123",
+            0,
+            DEFAULT_PLAYLIST_LIMIT,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(direct.contains(&"--flat-playlist".to_owned()));
+        assert!(direct.contains(&"--dump-single-json".to_owned()));
+        let start_pos = direct.iter().position(|a| a == "--playlist-start").unwrap();
+        assert_eq!(direct[start_pos + 1], "1");
+        let end_pos = direct.iter().position(|a| a == "--playlist-end").unwrap();
+        assert_eq!(direct[end_pos + 1], "101");
+        let proxy_pos = direct.iter().position(|a| a == "--proxy").unwrap();
+        assert_eq!(direct[proxy_pos + 1], "");
+        assert_eq!(
+            direct.last().map(String::as_str),
+            Some("https://www.youtube.com/playlist?list=PL123")
+        );
+
+        let paged = build_ytdlp_playlist_args(
+            "https://www.youtube.com/playlist?list=PL123",
+            100,
+            9999,
+            true,
+            Some("http://127.0.0.1:8080"),
+        )
+        .unwrap();
+        let start_pos = paged.iter().position(|a| a == "--playlist-start").unwrap();
+        assert_eq!(paged[start_pos + 1], "101");
+        let end_pos = paged.iter().position(|a| a == "--playlist-end").unwrap();
+        assert_eq!(paged[end_pos + 1], "601");
+        let proxy_pos = paged.iter().position(|a| a == "--proxy").unwrap();
+        assert_eq!(paged[proxy_pos + 1], "http://127.0.0.1:8080");
+
+        let err = build_ytdlp_playlist_args(
+            "https://www.youtube.com/playlist?list=PL123",
+            0,
+            100,
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("HLS_PROXY_URL"));
+    }
+
+    #[test]
+    fn parses_flat_playlist_json_with_missing_fields_unavailable_entries_and_pagination() {
+        let meta = json!({
+            "title": "Sample Playlist",
+            "extractor_key": "YoutubeTab",
+            "entries": [
+                {
+                    "id": "abc123",
+                    "url": "abc123",
+                    "title": "First Video",
+                    "duration": 125.0,
+                    "ie_key": "Youtube",
+                    "thumbnails": [
+                        { "url": "https://img.test/small.jpg", "width": 120 },
+                        { "url": "https://img.test/med.jpg", "width": 320 },
+                        { "url": "https://img.test/big.jpg", "width": 1280 }
+                    ]
+                },
+                null,
+                {
+                    "id": "del1",
+                    "url": "https://www.youtube.com/watch?v=del1",
+                    "title": "[Deleted video]"
+                },
+                {
+                    "id": "priv1",
+                    "url": "https://www.youtube.com/watch?v=priv1",
+                    "title": " [Private video] "
+                },
+                {
+                    "id": "no_thumb",
+                    "url": "https://example.test/video-2",
+                    "title": "Second Playable"
+                },
+                {
+                    "id": "extra_item",
+                    "url": "https://example.test/video-3",
+                    "title": "Third Page Trigger"
+                }
+            ]
+        });
+
+        let parsed = parse_ytdlp_playlist_json(&meta, 0, 5).unwrap();
+        assert_eq!(parsed.title.as_deref(), Some("Sample Playlist"));
+        assert_eq!(parsed.extractor.as_deref(), Some("YoutubeTab"));
+        assert_eq!(parsed.offset, 0);
+        assert_eq!(parsed.limit, 5);
+        assert_eq!(parsed.next_offset, 5);
+        assert!(parsed.has_more);
+        assert_eq!(parsed.skipped_count, 3);
+        assert_eq!(parsed.entries.len(), 2);
+
+        assert_eq!(parsed.entries[0].index, 1);
+        assert_eq!(parsed.entries[0].title, "First Video");
+        assert_eq!(
+            parsed.entries[0].url,
+            "https://www.youtube.com/watch?v=abc123"
+        );
+        assert_eq!(parsed.entries[0].duration_secs, Some(125.0));
+        assert_eq!(
+            parsed.entries[0].thumbnail_url.as_deref(),
+            Some("https://img.test/med.jpg")
+        );
+
+        assert_eq!(parsed.entries[1].index, 5);
+        assert_eq!(parsed.entries[1].url, "https://example.test/video-2");
+        assert_eq!(parsed.entries[1].duration_secs, None);
+        assert_eq!(parsed.entries[1].thumbnail_url, None);
+    }
+
+    #[test]
+    fn parses_single_video_fallback_in_playlist_json() {
+        let meta = json!({
+            "id": "single1",
+            "title": "Single Clip",
+            "webpage_url": "https://example.test/single1",
+            "duration": 42.5,
+            "thumbnail": "https://img.test/single.jpg"
+        });
+        let parsed = parse_ytdlp_playlist_json(&meta, 0, 100).unwrap();
+        assert_eq!(parsed.total_count, Some(1));
+        assert!(!parsed.has_more);
+        assert_eq!(parsed.next_offset, 1);
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].title, "Single Clip");
+        assert_eq!(parsed.entries[0].url, "https://example.test/single1");
+        assert_eq!(parsed.entries[0].duration_secs, Some(42.5));
+        assert_eq!(
+            parsed.entries[0].thumbnail_url.as_deref(),
+            Some("https://img.test/single.jpg")
+        );
     }
 }

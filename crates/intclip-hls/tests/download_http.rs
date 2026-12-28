@@ -1,4 +1,4 @@
-use intclip_core::{NetworkRoute, OperationContext, RoutingConfig, SourceAdapter};
+use intclip_core::{NetworkRoute, OperationContext, RoutingConfig, SourceAdapter, SubtitleMode};
 use intclip_hls::{DownloadRequest, HlsAdapter};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -91,6 +91,12 @@ fn download_request(playlist_url: String, output_dir: std::path::PathBuf) -> Dow
         selected_quality_id: None,
         ffmpeg_path: None,
         speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
     }
 }
 
@@ -828,6 +834,12 @@ fn remuxes_hls_with_explicit_managed_ffmpeg_path() {
         selected_quality_id: None,
         ffmpeg_path: Some(managed_ffmpeg),
         speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
     };
     let result = HlsAdapter
         .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1027,6 +1039,12 @@ fn exports_audio_only_m4a_skipping_video_segments() {
         selected_quality_id: Some("audio-m4a".into()),
         ffmpeg_path: None,
         speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
     };
     let result = HlsAdapter
         .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1065,6 +1083,12 @@ fn exports_audio_only_mp3_via_ffmpeg_transcode() {
         selected_quality_id: Some("audio-mp3".into()),
         ffmpeg_path: None,
         speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
     };
     let result = HlsAdapter
         .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1074,4 +1098,783 @@ fn exports_audio_only_mp3_via_ffmpeg_transcode() {
     assert_eq!(result.downloaded_bytes, AUDIO_SEGMENT.len() as u64);
     assert_audio_only_output(&result.path, "mp3");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+fn serve_counting_routes(
+    routes: HashMap<String, (&'static str, Vec<u8>)>,
+) -> (
+    String,
+    Arc<Mutex<HashMap<String, usize>>>,
+    Arc<AtomicBool>,
+    JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let hits = Arc::new(Mutex::new(HashMap::new()));
+    let hits_srv = Arc::clone(&hits);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut request = [0u8; 2048];
+            let Ok(length) = stream.read(&mut request) else {
+                continue;
+            };
+            let line = String::from_utf8_lossy(&request[..length]);
+            let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+            *hits_srv.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
+            let (status, content_type, body) = routes
+                .get(&path)
+                .map(|(kind, body)| ("200 OK", *kind, body.as_slice()))
+                .unwrap_or(("404 Not Found", "text/plain", b"not found".as_slice()));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{address}"), hits, stop, server)
+}
+
+#[test]
+fn pause_mid_download_and_resume_skips_completed_segments_and_remuxes_mp4() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let playlist = "#EXTM3U\n#EXTINF:1,\n0.ts\n#EXTINF:1,\n1.ts\n#EXTINF:1,\n2.ts\n#EXTINF:1,\n3.ts\n#EXT-X-ENDLIST\n";
+    let (base_url, hits, stop, server) = serve_counting_routes(HashMap::from([
+        (
+            "/media.m3u8".into(),
+            ("application/vnd.apple.mpegurl", playlist.as_bytes().to_vec()),
+        ),
+        ("/0.ts".into(), ("video/mp2t", VIDEO_SEGMENT.to_vec())),
+        ("/1.ts".into(), ("video/mp2t", VIDEO_SEGMENT.to_vec())),
+        ("/2.ts".into(), ("video/mp2t", VIDEO_SEGMENT.to_vec())),
+        ("/3.ts".into(), ("video/mp2t", VIDEO_SEGMENT.to_vec())),
+    ]));
+
+    let root = output_dir();
+    let out_dir = root.join("downloads");
+    let partial_dir = root.join("data").join(".partial").join("job-pause-1");
+    let playlist_url = format!("{base_url}/media.m3u8");
+    let req = DownloadRequest {
+        playlist_url: playlist_url.clone(),
+        output_dir: out_dir,
+        file_name: "resumed.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: Some(partial_dir.clone()),
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
+    };
+    let mut ctx = direct_context();
+    ctx.concurrency = 1;
+
+    // First run: pause right after 2 completed segments.
+    let cancelled = AtomicBool::new(false);
+    let paused = Arc::new(AtomicBool::new(false));
+    let paused_trigger = Arc::clone(&paused);
+    let res1 = HlsAdapter.download_to_resumable(
+        &req,
+        &ctx,
+        &cancelled,
+        &paused,
+        &HashMap::new(),
+        Arc::new(move |done, _total, _bytes| {
+            if done >= 2 {
+                paused_trigger.store(true, Ordering::Relaxed);
+            }
+        }),
+    );
+    assert_eq!(res1, Err(intclip_hls::HlsError::Paused));
+
+    let cp_path = partial_dir.join("checkpoint.json");
+    assert!(cp_path.is_file(), "expected checkpoint.json to persist on pause");
+    let cp_raw = std::fs::read_to_string(&cp_path).unwrap();
+    assert!(!cp_raw.contains(&playlist_url), "checkpoint must not store playlist URL");
+    assert!(!cp_raw.contains("127.0.0.1"), "checkpoint must not store host/URL");
+    let cp: serde_json::Value = serde_json::from_str(&cp_raw).unwrap();
+    assert_eq!(cp["totalSegments"], 4);
+    assert_eq!(cp["completedIndices"].as_array().unwrap().len(), 2);
+
+    // Second run: resume from the same partial directory.
+    let seen_initial = Arc::new(Mutex::new(None::<(u64, u64)>));
+    let seen_initial_cb = Arc::clone(&seen_initial);
+    let res2 = HlsAdapter
+        .download_to_resumable(
+            &req,
+            &ctx,
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            &HashMap::new(),
+            Arc::new(move |done, total, _bytes| {
+                let mut slot = seen_initial_cb.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some((done, total));
+                }
+            }),
+        )
+        .unwrap();
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+
+    // Restored progress must start from 2/4 immediately.
+    assert_eq!(*seen_initial.lock().unwrap(), Some((2, 4)));
+
+    // Each segment must have been fetched exactly once across both runs.
+    let h = hits.lock().unwrap();
+    for seg in ["/0.ts", "/1.ts", "/2.ts", "/3.ts"] {
+        assert_eq!(
+            h.get(seg).copied().unwrap_or(0),
+            1,
+            "expected {seg} to be fetched exactly once, hits={:?}",
+            *h
+        );
+    }
+
+    assert_eq!(res2.downloaded_bytes, VIDEO_SEGMENT.len() as u64 * 4);
+    assert_playable_mp4(&res2.path, false);
+    assert!(
+        !partial_dir.exists(),
+        "partial directory should be cleaned up on completion"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn resume_redownloads_truncated_or_missing_segment_file() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let playlist = "#EXTM3U\n#EXTINF:1,\n0.ts\n#EXTINF:1,\n1.ts\n#EXTINF:1,\n2.ts\n#EXTINF:1,\n3.ts\n#EXT-X-ENDLIST\n";
+    let (base_url, hits, stop, server) = serve_counting_routes(HashMap::from([
+        (
+            "/media.m3u8".into(),
+            ("application/vnd.apple.mpegurl", playlist.as_bytes().to_vec()),
+        ),
+        ("/0.ts".into(), ("video/mp2t", VIDEO_SEGMENT.to_vec())),
+        ("/1.ts".into(), ("video/mp2t", VIDEO_SEGMENT.to_vec())),
+        ("/2.ts".into(), ("video/mp2t", VIDEO_SEGMENT.to_vec())),
+        ("/3.ts".into(), ("video/mp2t", VIDEO_SEGMENT.to_vec())),
+    ]));
+
+    let root = output_dir();
+    let out_dir = root.join("downloads");
+    let partial_dir = root.join("data").join(".partial").join("job-corrupt-1");
+    let req = DownloadRequest {
+        playlist_url: format!("{base_url}/media.m3u8"),
+        output_dir: out_dir,
+        file_name: "repaired.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: Some(partial_dir.clone()),
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
+    };
+    let mut ctx = direct_context();
+    ctx.concurrency = 1;
+
+    let paused = Arc::new(AtomicBool::new(false));
+    let paused_trigger = Arc::clone(&paused);
+    let res1 = HlsAdapter.download_to_resumable(
+        &req,
+        &ctx,
+        &AtomicBool::new(false),
+        &paused,
+        &HashMap::new(),
+        Arc::new(move |done, _total, _bytes| {
+            if done >= 2 {
+                paused_trigger.store(true, Ordering::Relaxed);
+            }
+        }),
+    );
+    assert_eq!(res1, Err(intclip_hls::HlsError::Paused));
+
+    // Truncate segment 0 and remove segment 1 before resuming.
+    std::fs::write(partial_dir.join("video-00000000.segment"), b"trunc").unwrap();
+    std::fs::remove_file(partial_dir.join("video-00000001.segment")).unwrap();
+
+    let res2 = HlsAdapter
+        .download_to_resumable(
+            &req,
+            &ctx,
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            &HashMap::new(),
+            Arc::new(|_, _, _| {}),
+        )
+        .unwrap();
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+
+    let h = hits.lock().unwrap();
+    assert_eq!(h.get("/0.ts").copied().unwrap_or(0), 2, "truncated segment must re-download");
+    assert_eq!(h.get("/1.ts").copied().unwrap_or(0), 2, "missing segment must re-download");
+    assert_eq!(h.get("/2.ts").copied().unwrap_or(0), 1);
+    assert_eq!(h.get("/3.ts").copied().unwrap_or(0), 1);
+
+    assert_playable_mp4(&res2.path, false);
+    assert!(!partial_dir.exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn generate_4s_hls_routes(dir: &std::path::Path) -> HashMap<String, (&'static str, Vec<u8>)> {
+    std::fs::create_dir_all(dir).unwrap();
+    let playlist_path = dir.join("media.m3u8");
+    let seg_pattern = dir.join("seg%d.ts");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=4:size=320x240:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-keyint_min",
+            "25",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-f",
+            "hls",
+            "-hls_time",
+            "1",
+            "-hls_list_size",
+            "0",
+            "-hls_segment_filename",
+        ])
+        .arg(&seg_pattern)
+        .arg(&playlist_path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "ffmpeg failed generating 4s HLS clip fixture");
+
+    let mut routes = HashMap::new();
+    let m3u8_bytes = std::fs::read(&playlist_path).unwrap();
+    routes.insert(
+        "/media.m3u8".into(),
+        ("application/vnd.apple.mpegurl", m3u8_bytes),
+    );
+    for i in 0..4 {
+        let seg_file = dir.join(format!("seg{i}.ts"));
+        let bytes = std::fs::read(&seg_file).unwrap();
+        routes.insert(format!("/seg{i}.ts"), ("video/mp2t", bytes));
+    }
+    routes
+}
+
+fn probe_duration_seconds(path: &std::path::Path) -> f64 {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .unwrap()
+}
+
+#[test]
+fn clip_trim_fetches_only_overlapping_segments_and_matches_duration() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let root = output_dir();
+    let routes = generate_4s_hls_routes(&root.join("fixture"));
+    let (base_url, hits, stop, server) = serve_counting_routes(routes);
+
+    // 1. Fast stream-copy cut [1.0, 3.0] -> only seg1.ts & seg2.ts requested, duration ~2.0s.
+    let fast_out = root.join("fast");
+    let fast_req = DownloadRequest {
+        playlist_url: format!("{base_url}/media.m3u8"),
+        output_dir: fast_out,
+        file_name: "clip-fast.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: Some(1.0),
+        clip_end_seconds: Some(3.0),
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
+    };
+    let fast_res = HlsAdapter
+        .download_to(
+            &fast_req,
+            &direct_context(),
+            &AtomicBool::new(false),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+    assert_playable_mp4(&fast_res.path, true);
+    let fast_dur = probe_duration_seconds(&fast_res.path);
+    assert!(
+        (fast_dur - 2.0).abs() < 0.35,
+        "expected fast clip ~2.0s, got {fast_dur:.3}s"
+    );
+    {
+        let h = hits.lock().unwrap();
+        assert_eq!(h.get("/seg0.ts").copied().unwrap_or(0), 0, "seg0 must be pruned");
+        assert_eq!(h.get("/seg3.ts").copied().unwrap_or(0), 0, "seg3 must be pruned");
+        assert_eq!(h.get("/seg1.ts").copied().unwrap_or(0), 1);
+        assert_eq!(h.get("/seg2.ts").copied().unwrap_or(0), 1);
+    }
+
+    // 2. Accurate re-encode cut [1.2, 2.7] -> only seg1.ts & seg2.ts requested again, duration ~1.5s.
+    let acc_out = root.join("accurate");
+    let acc_req = DownloadRequest {
+        playlist_url: format!("{base_url}/media.m3u8"),
+        output_dir: acc_out,
+        file_name: "clip-accurate.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: Some(1.2),
+        clip_end_seconds: Some(2.7),
+        clip_accurate: true,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
+    };
+    let acc_res = HlsAdapter
+        .download_to(
+            &acc_req,
+            &direct_context(),
+            &AtomicBool::new(false),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+    assert_playable_mp4(&acc_res.path, true);
+    let acc_dur = probe_duration_seconds(&acc_res.path);
+    assert!(
+        (acc_dur - 1.5).abs() < 0.25,
+        "expected accurate clip ~1.5s, got {acc_dur:.3}s"
+    );
+    {
+        let h = hits.lock().unwrap();
+        assert_eq!(h.get("/seg0.ts").copied().unwrap_or(0), 0, "seg0 must stay pruned");
+        assert_eq!(h.get("/seg3.ts").copied().unwrap_or(0), 0, "seg3 must stay pruned");
+        assert_eq!(h.get("/seg1.ts").copied().unwrap_or(0), 2);
+        assert_eq!(h.get("/seg2.ts").copied().unwrap_or(0), 2);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn clip_trim_audio_only_m4a_and_mp3_produces_trimmed_audio() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let root = output_dir();
+    let routes = generate_4s_hls_routes(&root.join("fixture-audio"));
+    let (base_url, hits, stop, server) = serve_counting_routes(routes);
+
+    for (quality_id, ext, file_name) in [
+        ("audio-m4a", "m4a", "clip.m4a"),
+        ("audio-mp3", "mp3", "clip.mp3"),
+    ] {
+        let req = DownloadRequest {
+            playlist_url: format!("{base_url}/media.m3u8"),
+            output_dir: root.join(ext),
+            file_name: file_name.into(),
+            selected_quality_id: Some(quality_id.into()),
+            ffmpeg_path: None,
+            speed_limit_kbps: 0,
+            partial_dir: None,
+            clip_start_seconds: Some(1.0),
+            clip_end_seconds: Some(3.0),
+            clip_accurate: false,
+            subtitle_mode: SubtitleMode::None,
+            subtitle_languages: Vec::new(),
+        };
+        let res = HlsAdapter
+            .download_to(
+                &req,
+                &direct_context(),
+                &AtomicBool::new(false),
+                Arc::new(|_, _| {}),
+            )
+            .unwrap();
+        assert_audio_only_output(&res.path, ext);
+        let dur = probe_duration_seconds(&res.path);
+        assert!(
+            (dur - 2.0).abs() < 0.35,
+            "expected trimmed {ext} ~2.0s, got {dur:.3}s"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+
+    let h = hits.lock().unwrap();
+    assert_eq!(h.get("/seg0.ts").copied().unwrap_or(0), 0);
+    assert_eq!(h.get("/seg3.ts").copied().unwrap_or(0), 0);
+    assert_eq!(h.get("/seg1.ts").copied().unwrap_or(0), 2);
+    assert_eq!(h.get("/seg2.ts").copied().unwrap_or(0), 2);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn downloads_bmp_disguised_hls_segments_and_remuxes_playable_mp4() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let root = output_dir();
+    let mut routes = generate_4s_hls_routes(&root.join("fixture-bmp"));
+    // Minimal 54-byte BMP header (1x1 24-bit) — triggers FFmpeg's
+    // "Could not find tag for codec bmp in stream #0" if not stripped.
+    let mut bmp_header = vec![0u8; 54];
+    bmp_header[0..2].copy_from_slice(b"BM");
+    bmp_header[2..6].copy_from_slice(&58u32.to_le_bytes());
+    bmp_header[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp_header[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp_header[18..22].copy_from_slice(&1i32.to_le_bytes());
+    bmp_header[22..26].copy_from_slice(&1i32.to_le_bytes());
+    bmp_header[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp_header[28..30].copy_from_slice(&24u16.to_le_bytes());
+    for i in 0..4 {
+        let key = format!("/seg{i}.ts");
+        let (_, ts_bytes) = routes.remove(&key).unwrap();
+        let mut disguised = bmp_header.clone();
+        disguised.extend_from_slice(&ts_bytes);
+        routes.insert(key, ("image/bmp", disguised));
+    }
+    let (base_url, _hits, stop, server) = serve_counting_routes(routes);
+    let playlist_url = format!("{base_url}/media.m3u8");
+
+    let req = DownloadRequest {
+        playlist_url: playlist_url.clone(),
+        output_dir: root.join("out"),
+        file_name: "bmp-disguised.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
+    };
+    let result = HlsAdapter
+        .download_to(
+            &req,
+            &direct_context(),
+            &AtomicBool::new(false),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+    assert_playable_mp4(&result.path, true);
+
+    let preview = HlsAdapter
+        .preview_with_ffmpeg(&playlist_url, &direct_context(), None)
+        .unwrap()
+        .expect("expected preview data URL");
+    assert!(
+        preview.starts_with("data:image/jpeg;base64,"),
+        "unexpected preview prefix"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn download_reports_merging_and_remuxing_phases() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let root = output_dir();
+    let routes = generate_4s_hls_routes(&root.join("fixture-phases"));
+    let (base_url, _hits, stop, server) = serve_counting_routes(routes);
+
+    let req = DownloadRequest {
+        playlist_url: format!("{base_url}/media.m3u8"),
+        output_dir: root.join("out"),
+        file_name: "phases.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
+    };
+    let events = Arc::new(Mutex::new(Vec::<(intclip_hls::HlsPhase, u8)>::new()));
+    let events_cb = Arc::clone(&events);
+    let res = HlsAdapter
+        .download_to_resumable_with_phase(
+            &req,
+            &direct_context(),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            &HashMap::new(),
+            Arc::new(|_, _, _| {}),
+            Arc::new(move |phase, pct| {
+                events_cb.lock().unwrap().push((phase, pct));
+            }),
+        )
+        .unwrap();
+    assert_playable_mp4(&res.path, true);
+
+    let recorded = events.lock().unwrap().clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|(phase, pct)| *phase == intclip_hls::HlsPhase::Merging && (90..=95).contains(pct)),
+        "expected Merging phase in 90..=95, got {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|(phase, pct)| *phase == intclip_hls::HlsPhase::Remuxing && (95..=99).contains(pct)),
+        "expected Remuxing phase in 95..=99, got {recorded:?}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn subtitles_hls_sidecar_vtt_srt_and_embed_mp4_plus_audio_skip() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let root = output_dir();
+    let mut routes = generate_4s_hls_routes(&root.join("fixture-subs"));
+    let master_m3u8 = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE=\"en\",URI=\"sub-en.m3u8\"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Indonesian\",DEFAULT=NO,AUTOSELECT=YES,LANGUAGE=\"id\",URI=\"sub-id.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=320x240,SUBTITLES=\"subs\"
+media.m3u8
+";
+    let sub_en_m3u8 = "#EXTM3U\n#EXTINF:2,\nen-0.vtt\n#EXTINF:2,\nen-1.vtt\n#EXT-X-ENDLIST\n";
+    let sub_id_m3u8 = "#EXTM3U\n#EXTINF:2,\nid-0.vtt\n#EXT-X-ENDLIST\n";
+    let en_0 = "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nHello\n\n00:00:01.500 --> 00:00:02.500\nShared line\n";
+    let en_1 = "WEBVTT\n\n00:00:01.500 --> 00:00:02.500\nShared line\n\n00:00:02.500 --> 00:00:04.000\nGoodbye\n";
+    let id_0 = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHalo\n";
+
+    routes.insert("/master.m3u8".into(), ("application/vnd.apple.mpegurl", master_m3u8.as_bytes().to_vec()));
+    routes.insert("/sub-en.m3u8".into(), ("application/vnd.apple.mpegurl", sub_en_m3u8.as_bytes().to_vec()));
+    routes.insert("/sub-id.m3u8".into(), ("application/vnd.apple.mpegurl", sub_id_m3u8.as_bytes().to_vec()));
+    routes.insert("/en-0.vtt".into(), ("text/vtt", en_0.as_bytes().to_vec()));
+    routes.insert("/en-1.vtt".into(), ("text/vtt", en_1.as_bytes().to_vec()));
+    routes.insert("/id-0.vtt".into(), ("text/vtt", id_0.as_bytes().to_vec()));
+
+    let (base_url, hits, stop, server) = serve_counting_routes(routes);
+    let master_url = format!("{base_url}/master.m3u8");
+
+    // 1. Fail-closed proxy mode rejects before any subtitle/media network access.
+    let bad_proxy_ctx = OperationContext {
+        routing: RoutingConfig {
+            route: NetworkRoute::Proxy,
+            proxy_url: None,
+        },
+        concurrency: 2,
+    };
+    let proxy_req = DownloadRequest {
+        playlist_url: master_url.clone(),
+        output_dir: root.join("proxy-fail"),
+        file_name: "fail.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::SidecarVtt,
+        subtitle_languages: vec!["en".into()],
+    };
+    assert!(HlsAdapter
+        .download_to(&proxy_req, &bad_proxy_ctx, &AtomicBool::new(false), Arc::new(|_, _| {}))
+        .is_err());
+    assert_eq!(hits.lock().unwrap().len(), 0);
+
+    // 2. Sidecar VTT (en + id) with header and cue deduplication.
+    let vtt_dir = root.join("vtt");
+    let vtt_req = DownloadRequest {
+        playlist_url: master_url.clone(),
+        output_dir: vtt_dir.clone(),
+        file_name: "video-vtt.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::SidecarVtt,
+        subtitle_languages: vec!["en".into(), "id".into()],
+    };
+    let vtt_res = HlsAdapter
+        .download_to(&vtt_req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
+        .unwrap();
+    assert_playable_mp4(&vtt_res.path, true);
+    assert_eq!(vtt_res.subtitle_files.len(), 2);
+    let en_vtt_content = std::fs::read_to_string(vtt_dir.join("video-vtt.en.vtt")).unwrap();
+    assert_eq!(en_vtt_content.matches("WEBVTT").count(), 1);
+    assert_eq!(en_vtt_content.matches("Shared line").count(), 1);
+    let id_vtt_content = std::fs::read_to_string(vtt_dir.join("video-vtt.id.vtt")).unwrap();
+    assert!(id_vtt_content.contains("Halo"));
+
+    // 3. Sidecar SRT (en) via FFmpeg conversion.
+    let srt_dir = root.join("srt");
+    let srt_req = DownloadRequest {
+        playlist_url: master_url.clone(),
+        output_dir: srt_dir.clone(),
+        file_name: "video-srt.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::SidecarSrt,
+        subtitle_languages: vec!["en".into()],
+    };
+    let srt_res = HlsAdapter
+        .download_to(&srt_req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
+        .unwrap();
+    assert_eq!(srt_res.subtitle_files.len(), 1);
+    let en_srt_content = std::fs::read_to_string(srt_dir.join("video-srt.en.srt")).unwrap();
+    assert!(en_srt_content.contains("00:00:00,000 --> 00:00:01,500"), "unexpected srt: {en_srt_content}");
+    assert!(en_srt_content.contains("Goodbye"));
+
+    // 4. Embed into MP4 (mov_text) with eng/ind language tags verified via ffprobe.
+    let embed_dir = root.join("embed");
+    let embed_req = DownloadRequest {
+        playlist_url: master_url.clone(),
+        output_dir: embed_dir.clone(),
+        file_name: "video-embed.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::EmbedMp4,
+        subtitle_languages: vec!["en".into(), "id".into()],
+    };
+    let embed_res = HlsAdapter
+        .download_to(&embed_req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
+        .unwrap();
+    assert_playable_mp4(&embed_res.path, true);
+    assert!(embed_res.subtitle_files.is_empty());
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "s",
+            "-show_entries",
+            "stream=codec_name:stream_tags=language",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&embed_res.path)
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let sub_probe = String::from_utf8_lossy(&probe.stdout);
+    assert!(sub_probe.contains("mov_text"), "expected mov_text track, got: {sub_probe}");
+    assert!(sub_probe.contains("eng"), "expected eng language tag, got: {sub_probe}");
+    assert!(sub_probe.contains("ind"), "expected ind language tag, got: {sub_probe}");
+
+    // 5. Audio-only (m4a) skips subtitle requests and emits no sidecar files.
+    let before_sub_hits = {
+        let h = hits.lock().unwrap();
+        h.get("/sub-en.m3u8").copied().unwrap_or(0)
+            + h.get("/sub-id.m3u8").copied().unwrap_or(0)
+    };
+    let audio_dir = root.join("audio-skip");
+    let audio_req = DownloadRequest {
+        playlist_url: master_url,
+        output_dir: audio_dir.clone(),
+        file_name: "track.m4a".into(),
+        selected_quality_id: Some("audio-m4a".into()),
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::SidecarVtt,
+        subtitle_languages: vec!["en".into(), "id".into()],
+    };
+    let audio_res = HlsAdapter
+        .download_to(&audio_req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
+        .unwrap();
+    assert_audio_only_output(&audio_res.path, "m4a");
+    assert!(audio_res.subtitle_files.is_empty());
+    let after_sub_hits = {
+        let h = hits.lock().unwrap();
+        h.get("/sub-en.m3u8").copied().unwrap_or(0)
+            + h.get("/sub-id.m3u8").copied().unwrap_or(0)
+    };
+    assert_eq!(after_sub_hits, before_sub_hits, "audio-only export must skip subtitle requests");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(root);
 }

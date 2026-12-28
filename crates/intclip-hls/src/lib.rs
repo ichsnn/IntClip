@@ -1,12 +1,15 @@
-use intclip_core::{CoreError, OperationContext, OutputFormat, SourceAdapter};
+use intclip_core::{
+    ClipRange, CoreError, OperationContext, OutputFormat, SourceAdapter, SubtitleMode,
+    to_iso639_2_language,
+};
 use reqwest::blocking::Client;
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, copy};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,6 +36,8 @@ pub struct Quality {
     pub height: Option<u32>,
     pub codecs: Option<String>,
     pub audio_group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitles_group_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,12 +49,163 @@ pub struct AudioRendition {
     pub autoselect: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleRendition {
+    pub group_id: Option<String>,
+    pub language: Option<String>,
+    pub name: Option<String>,
+    pub uri: Option<String>,
+    pub is_default: bool,
+    pub autoselect: bool,
+    pub forced: bool,
+}
+
+impl SubtitleRendition {
+    pub fn effective_lang(&self) -> String {
+        if let Some(lang) = self.language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return lang.to_owned();
+        }
+        if let Some(name) = self.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let clean: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(24)
+                .collect();
+            if !clean.is_empty() {
+                return clean.to_ascii_lowercase();
+            }
+        }
+        "und".to_owned()
+    }
+
+    pub fn display_label(&self) -> String {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.language.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or("Subtitle")
+            .to_owned()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaPlaylist {
     pub segments: Vec<MediaSegment>,
     pub init_segment: Option<String>,
     pub has_end_list: bool,
+}
+
+impl MediaPlaylist {
+    pub fn total_duration_seconds(&self) -> Option<f64> {
+        if self.segments.is_empty() {
+            return None;
+        }
+        let mut total = 0.0f64;
+        for seg in &self.segments {
+            let d = seg.duration_seconds?;
+            if !d.is_finite() || d <= 0.0 {
+                return None;
+            }
+            total += d;
+        }
+        Some(total)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrunedTrack {
+    pub kept_indices: Vec<usize>,
+    pub first_kept_start_seconds: f64,
+    pub total_duration_seconds: Option<f64>,
+}
+
+pub fn prune_media_segments(
+    segments: &[MediaSegment],
+    clip_start: Option<f64>,
+    clip_end: Option<f64>,
+) -> Result<PrunedTrack, HlsError> {
+    if segments.is_empty() {
+        return Err(HlsError::MissingSegmentUri);
+    }
+    let has_start = clip_start.is_some_and(|s| s > 0.0);
+    let has_end = clip_end.is_some();
+
+    let mut total_duration = 0.0f64;
+    let mut all_durations_valid = true;
+    for seg in segments {
+        match seg.duration_seconds {
+            Some(d) if d.is_finite() && d > 0.0 => total_duration += d,
+            _ => {
+                all_durations_valid = false;
+                break;
+            }
+        }
+    }
+    let total_opt = all_durations_valid.then_some(total_duration);
+
+    if !has_start && !has_end {
+        return Ok(PrunedTrack {
+            kept_indices: (0..segments.len()).collect(),
+            first_kept_start_seconds: 0.0,
+            total_duration_seconds: total_opt,
+        });
+    }
+
+    if !all_durations_valid {
+        // Without reliable EXTINF durations, keep all segments and let FFmpeg trim.
+        return Ok(PrunedTrack {
+            kept_indices: (0..segments.len()).collect(),
+            first_kept_start_seconds: 0.0,
+            total_duration_seconds: None,
+        });
+    }
+
+    const EPS: f64 = 1e-6;
+    if clip_start.is_some_and(|s| s >= total_duration - EPS) {
+        return Err(HlsError::InvalidClipRange(
+            "Clip start time exceeds media duration.".into(),
+        ));
+    }
+    let start = clip_start.unwrap_or(0.0).max(0.0);
+    let end = clip_end.map(|e| e.min(total_duration));
+    if let Some(e) = end {
+        if start >= e - EPS {
+            return Err(HlsError::InvalidClipRange(
+                "Clip start time must be less than end time.".into(),
+            ));
+        }
+    }
+
+    let mut cursor = 0.0f64;
+    let mut kept_indices = Vec::new();
+    let mut first_kept_start_seconds = 0.0f64;
+    for (idx, seg) in segments.iter().enumerate() {
+        let dur = seg.duration_seconds.unwrap();
+        let seg_start = cursor;
+        let seg_end = cursor + dur;
+        cursor = seg_end;
+        let after_start = seg_end > start + EPS;
+        let before_end = end.is_none_or(|e| seg_start < e - EPS);
+        if after_start && before_end {
+            if kept_indices.is_empty() {
+                first_kept_start_seconds = seg_start;
+            }
+            kept_indices.push(idx);
+        }
+    }
+    if kept_indices.is_empty() {
+        return Err(HlsError::InvalidClipRange(
+            "Selected clip range does not overlap any media segments.".into(),
+        ));
+    }
+    Ok(PrunedTrack {
+        kept_indices,
+        first_kept_start_seconds,
+        total_duration_seconds: total_opt,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -75,6 +231,32 @@ pub struct DownloadRequest {
     pub selected_quality_id: Option<String>,
     pub ffmpeg_path: Option<PathBuf>,
     pub speed_limit_kbps: u64,
+    pub partial_dir: Option<PathBuf>,
+    pub clip_start_seconds: Option<f64>,
+    pub clip_end_seconds: Option<f64>,
+    pub clip_accurate: bool,
+    pub subtitle_mode: SubtitleMode,
+    pub subtitle_languages: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HlsCheckpoint {
+    pub schema_version: u32,
+    pub manifest_checksum: String,
+    pub selected_quality_id: Option<String>,
+    pub output_format: String,
+    pub clip_start_seconds: Option<f64>,
+    pub clip_end_seconds: Option<f64>,
+    pub clip_accurate: bool,
+    #[serde(default)]
+    pub subtitle_mode: SubtitleMode,
+    #[serde(default)]
+    pub subtitle_languages: Vec<String>,
+    pub total_segments: usize,
+    pub completed_indices: Vec<usize>,
+    pub segment_sizes: BTreeMap<usize, u64>,
+    pub updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,10 +265,13 @@ pub struct DownloadResult {
     pub size_bytes: u64,
     pub downloaded_bytes: u64,
     pub selected_quality_label: Option<String>,
+    pub subtitle_files: Vec<PathBuf>,
+    pub subtitle_languages: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 struct SegmentTask {
+    index: usize,
     url: String,
     path: PathBuf,
 }
@@ -96,6 +281,8 @@ struct TrackFiles {
     name: &'static str,
     init_path: Option<PathBuf>,
     segment_paths: Vec<PathBuf>,
+    first_kept_start_seconds: f64,
+    total_duration_seconds: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -104,6 +291,8 @@ pub enum Inspection {
     Master {
         qualities: Vec<Quality>,
         audio_renditions: Vec<AudioRendition>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        subtitle_renditions: Vec<SubtitleRendition>,
     },
     Media(MediaPlaylist),
 }
@@ -121,10 +310,12 @@ pub enum HlsError {
     MultipleInitSegments,
     UnknownQuality(String),
     NoSelectableQuality,
+    InvalidClipRange(String),
     Network(String),
     Io(String),
     Ffmpeg(String),
     Cancelled,
+    Paused,
     Core(CoreError),
 }
 
@@ -143,13 +334,21 @@ impl HlsError {
             Self::MultipleInitSegments => "Playlist yang mengganti init segment di tengah stream belum didukung.".into(),
             Self::UnknownQuality(_) => "Selected quality is no longer available. Refresh the stream and choose again.".into(),
             Self::NoSelectableQuality => "This playlist has no selectable quality variants. Refresh the stream and choose source quality.".into(),
-            Self::Network(message) | Self::Io(message) | Self::Ffmpeg(message) => message.clone(),
+            Self::InvalidClipRange(message) | Self::Network(message) | Self::Io(message) | Self::Ffmpeg(message) => message.clone(),
             Self::Cancelled => "Download cancelled.".into(),
+            Self::Paused => "Download paused.".into(),
             Self::Core(CoreError::ProxyUnavailable) => "Proxy mode dipilih, tetapi HLS_PROXY_URL belum dikonfigurasi.".into(),
             Self::Core(CoreError::InvalidConcurrency(value)) => format!("Invalid concurrency: {value}."),
             Self::Core(CoreError::InvalidTransition { .. }) => "Invalid job status transition.".into(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlsPhase {
+    DownloadingSegments,
+    Merging,
+    Remuxing,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -198,25 +397,78 @@ impl HlsAdapter {
         browser_headers: &HashMap<String, HeaderMap>,
         progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
     ) -> Result<DownloadResult, HlsError> {
+        let never_paused = AtomicBool::new(false);
+        self.download_to_resumable(
+            request,
+            context,
+            cancelled,
+            &never_paused,
+            browser_headers,
+            progress,
+        )
+    }
+
+    pub fn download_to_resumable(
+        &self,
+        request: &DownloadRequest,
+        context: &OperationContext,
+        cancelled: &AtomicBool,
+        paused: &AtomicBool,
+        browser_headers: &HashMap<String, HeaderMap>,
+        progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+    ) -> Result<DownloadResult, HlsError> {
+        self.download_to_resumable_with_phase(
+            request,
+            context,
+            cancelled,
+            paused,
+            browser_headers,
+            progress,
+            Arc::new(|_, _| {}),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn download_to_resumable_with_phase(
+        &self,
+        request: &DownloadRequest,
+        context: &OperationContext,
+        cancelled: &AtomicBool,
+        paused: &AtomicBool,
+        browser_headers: &HashMap<String, HeaderMap>,
+        progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+        on_phase: Arc<dyn Fn(HlsPhase, u8) + Send + Sync>,
+    ) -> Result<DownloadResult, HlsError> {
         context.validate().map_err(HlsError::Core)?;
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(HlsError::Cancelled);
+        let clip_range = ClipRange {
+            start_seconds: request.clip_start_seconds,
+            end_seconds: request.clip_end_seconds,
+            accurate: request.clip_accurate,
+        }
+        .validate(None)
+        .map_err(HlsError::InvalidClipRange)?;
+        if let Some(err) = stop_error(cancelled, paused) {
+            return Err(err);
         }
 
         let parsed_url = validate_source_url(&request.playlist_url)?;
         let client = make_client(context)?;
         let async_client = make_async_client(context)?;
         let master_text = fetch_text(&client, &request.playlist_url, browser_headers)?;
+        if let Some(err) = stop_error(cancelled, paused) {
+            return Err(err);
+        }
         let master = parse_playlist(&master_text)?;
         let master_url = parsed_url;
 
         let output_format = OutputFormat::from_quality_id(request.selected_quality_id.as_deref());
         let is_audio_only = output_format.is_audio_only();
 
-        let (mut quality, mut video_playlist_url, mut audio_playlist_url) = match master {
+        let (mut quality, mut video_playlist_url, mut audio_playlist_url, mut subtitle_candidates) = match master {
             Inspection::Master {
                 qualities,
                 audio_renditions,
+                subtitle_renditions,
             } => {
                 let quality = if is_audio_only {
                     // Prefer a variant carrying a separate audio rendition so we can skip video segments.
@@ -247,7 +499,23 @@ impl HlsAdapter {
                 let audio = default_audio_for_quality(&quality, &audio_renditions)
                     .map(|uri| resolve_url(&master_url, &uri))
                     .transpose()?;
-                (Some(quality), video, audio)
+                let subs = if !is_audio_only && request.subtitle_mode.is_active() && !request.subtitle_languages.is_empty() {
+                    select_subtitle_renditions(
+                        &subtitle_renditions,
+                        quality.subtitles_group_id.as_deref(),
+                        &request.subtitle_languages,
+                    )
+                    .into_iter()
+                    .filter_map(|sub| {
+                        let raw_uri = sub.uri.as_deref()?;
+                        let resolved = resolve_url(&master_url, raw_uri).ok()?;
+                        Some((sub, resolved))
+                    })
+                    .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                (Some(quality), video, audio, subs)
             }
             Inspection::Media(_) => {
                 if !is_audio_only
@@ -258,7 +526,7 @@ impl HlsAdapter {
                 {
                     return Err(HlsError::NoSelectableQuality);
                 }
-                (None, request.playlist_url.clone(), None)
+                (None, request.playlist_url.clone(), None, Vec::new())
             }
         };
 
@@ -276,6 +544,7 @@ impl HlsAdapter {
             if let Inspection::Master {
                 qualities,
                 audio_renditions,
+                subtitle_renditions,
             } = parse_playlist(&video_text)?
             {
                 let nested_quality = if is_audio_only {
@@ -304,6 +573,24 @@ impl HlsAdapter {
                         default_audio_for_quality(&nested_quality, &audio_renditions)
                             .map(|uri| resolve_url(&video_url, &uri))
                             .transpose()?;
+                }
+                if subtitle_candidates.is_empty()
+                    && !is_audio_only
+                    && request.subtitle_mode.is_active()
+                    && !request.subtitle_languages.is_empty()
+                {
+                    subtitle_candidates = select_subtitle_renditions(
+                        &subtitle_renditions,
+                        nested_quality.subtitles_group_id.as_deref(),
+                        &request.subtitle_languages,
+                    )
+                    .into_iter()
+                    .filter_map(|sub| {
+                        let raw_uri = sub.uri.as_deref()?;
+                        let resolved = resolve_url(&video_url, raw_uri).ok()?;
+                        Some((sub, resolved))
+                    })
+                    .collect();
                 }
                 video_playlist_url = resolve_url(&video_url, &nested_quality.uri)?;
                 video_url = reqwest::Url::parse(&video_playlist_url)
@@ -335,8 +622,17 @@ impl HlsAdapter {
             None
         };
 
-        let nonce = unique_nonce();
-        let work_dir = std::env::temp_dir().join(format!("intclip-{nonce}"));
+        if let Some(err) = stop_error(cancelled, paused) {
+            return Err(err);
+        }
+        let use_persistent_partial = request.partial_dir.is_some();
+        let work_dir = match request.partial_dir.clone() {
+            Some(dir) => dir,
+            None => {
+                let nonce = unique_nonce();
+                std::env::temp_dir().join(format!("intclip-{nonce}"))
+            }
+        };
         fs::create_dir_all(&work_dir).map_err(io_error)?;
         let quality_label = match output_format {
             OutputFormat::M4a => Some("Audio only (M4A)".into()),
@@ -348,15 +644,33 @@ impl HlsAdapter {
             request,
             context,
             cancelled,
+            paused,
             progress,
+            on_phase,
             quality_label,
             video,
             audio,
+            subtitle_candidates,
             output_format,
+            clip_range,
             &work_dir,
+            use_persistent_partial,
             browser_headers,
+            &client,
         );
-        let _ = fs::remove_dir_all(&work_dir);
+        if !use_persistent_partial {
+            let _ = fs::remove_dir_all(&work_dir);
+        } else {
+            match &result {
+                Ok(_) | Err(HlsError::Cancelled) => {
+                    let _ = fs::remove_dir_all(&work_dir);
+                }
+                Err(_) => {
+                    // Preserve completed segments and checkpoint.json for resume; clean temp/joined files.
+                    cleanup_partial_scratch(&work_dir);
+                }
+            }
+        }
         result
     }
 
@@ -367,14 +681,43 @@ impl HlsAdapter {
         request: &DownloadRequest,
         context: &OperationContext,
         cancelled: &AtomicBool,
+        paused: &AtomicBool,
         progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+        on_phase: Arc<dyn Fn(HlsPhase, u8) + Send + Sync>,
         quality_label: Option<String>,
         video: Option<(MediaPlaylist, reqwest::Url)>,
         audio: Option<(MediaPlaylist, reqwest::Url)>,
+        subtitle_candidates: Vec<(SubtitleRendition, String)>,
         output_format: OutputFormat,
+        clip_range: Option<ClipRange>,
         work_dir: &Path,
+        use_persistent_partial: bool,
         browser_headers: &HashMap<String, HeaderMap>,
+        sync_client: &Client,
     ) -> Result<DownloadResult, HlsError> {
+        let clip_start = clip_range.and_then(|c| c.start_seconds);
+        let clip_end = clip_range.and_then(|c| c.end_seconds);
+        let clip_accurate = clip_range.is_some_and(|c| c.accurate);
+        let effective_sub_mode = if output_format.is_audio_only() {
+            SubtitleMode::None
+        } else {
+            request.subtitle_mode
+        };
+        let effective_sub_langs = if effective_sub_mode.is_active() {
+            request.subtitle_languages.as_slice()
+        } else {
+            &[]
+        };
+
+        let checksum = compute_manifest_checksum(
+            output_format.extension(),
+            request.selected_quality_id.as_deref(),
+            clip_range,
+            effective_sub_mode,
+            effective_sub_langs,
+            video.as_ref(),
+            audio.as_ref(),
+        );
         let mut tracks = Vec::new();
         let mut tasks = Vec::new();
         for (name, (playlist, base_url)) in video
@@ -382,9 +725,12 @@ impl HlsAdapter {
             .map(|track| ("video", track))
             .chain(audio.into_iter().map(|track| ("audio", track)))
         {
+            let pruned = prune_media_segments(&playlist.segments, clip_start, clip_end)?;
             let init_path = if let Some(uri) = playlist.init_segment {
                 let path = work_dir.join(format!("{name}-init.segment"));
+                let index = tasks.len();
                 tasks.push(SegmentTask {
+                    index,
                     url: resolve_url(&base_url, &uri)?,
                     path: path.clone(),
                 });
@@ -393,9 +739,12 @@ impl HlsAdapter {
                 None
             };
             let mut segment_paths = Vec::new();
-            for (index, segment) in playlist.segments.iter().enumerate() {
-                let path = work_dir.join(format!("{name}-{index:08}.segment"));
+            for seg_idx in pruned.kept_indices {
+                let segment = &playlist.segments[seg_idx];
+                let path = work_dir.join(format!("{name}-{seg_idx:08}.segment"));
+                let index = tasks.len();
                 tasks.push(SegmentTask {
+                    index,
                     url: resolve_url(&base_url, &segment.uri)?,
                     path: path.clone(),
                 });
@@ -405,115 +754,281 @@ impl HlsAdapter {
                 name,
                 init_path,
                 segment_paths,
+                first_kept_start_seconds: pruned.first_kept_start_seconds,
+                total_duration_seconds: pruned.total_duration_seconds,
             });
         }
         if tasks.is_empty() {
             return Err(HlsError::MissingSegmentUri);
         }
 
-        let task_count = tasks.len() as u64;
-        let queue = Arc::new(Mutex::new(VecDeque::from(tasks)));
+        let task_count = tasks.len();
+        let mut completed_set: HashSet<usize> = HashSet::new();
+        let mut segment_sizes: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut initial_bytes = 0u64;
+
+        if use_persistent_partial {
+            let loaded = load_checkpoint(work_dir);
+            if let Some(cp) = loaded.filter(|cp| {
+                cp.schema_version == 1
+                    && cp.manifest_checksum == checksum
+                    && cp.total_segments == task_count
+            }) {
+                for idx in cp.completed_indices {
+                    if idx >= task_count {
+                        continue;
+                    }
+                    let seg_path = &tasks[idx].path;
+                    let expected_size = cp.segment_sizes.get(&idx).copied();
+                    let valid = fs::metadata(seg_path)
+                        .ok()
+                        .filter(|m| m.is_file() && m.len() > 0)
+                        .filter(|m| expected_size.is_none_or(|exp| m.len() == exp));
+                    if let Some(meta) = valid {
+                        let len = meta.len();
+                        if completed_set.insert(idx) {
+                            segment_sizes.insert(idx, len);
+                            initial_bytes = initial_bytes.saturating_add(len);
+                        }
+                    } else {
+                        let _ = fs::remove_file(seg_path);
+                    }
+                }
+            } else {
+                clear_stale_partial_files(work_dir);
+            }
+        }
+
+        let initial_completed = completed_set.len();
+        let mut sorted_completed: Vec<usize> = completed_set.iter().copied().collect();
+        sorted_completed.sort_unstable();
+        let checkpoint = Arc::new(Mutex::new(HlsCheckpoint {
+            schema_version: 1,
+            manifest_checksum: checksum,
+            selected_quality_id: request.selected_quality_id.clone(),
+            output_format: output_format.extension().to_owned(),
+            clip_start_seconds: clip_start,
+            clip_end_seconds: clip_end,
+            clip_accurate,
+            subtitle_mode: effective_sub_mode,
+            subtitle_languages: effective_sub_langs.to_vec(),
+            total_segments: task_count,
+            completed_indices: sorted_completed,
+            segment_sizes,
+            updated_at_ms: now_ms(),
+        }));
+        if use_persistent_partial {
+            let cp = checkpoint.lock().unwrap().clone();
+            let _ = save_checkpoint(work_dir, &cp);
+        }
+
+        let pending_tasks: Vec<SegmentTask> = tasks
+            .into_iter()
+            .filter(|task| !completed_set.contains(&task.index))
+            .collect();
+
+        progress(initial_completed as u64, task_count as u64, initial_bytes);
+
+        let queue = Arc::new(Mutex::new(VecDeque::from(pending_tasks)));
         let failure = Arc::new(Mutex::new(None::<String>));
-        let completed = Arc::new(AtomicUsize::new(0));
-        let downloaded_bytes = Arc::new(AtomicU64::new(0));
-        let transferred_bytes = Arc::new(AtomicU64::new(0));
+        let completed = Arc::new(AtomicUsize::new(initial_completed));
+        let downloaded_bytes = Arc::new(AtomicU64::new(initial_bytes));
+        let transferred_bytes = Arc::new(AtomicU64::new(initial_bytes));
+        let last_cp_save = Arc::new(Mutex::new(Instant::now()));
         let limiter = (request.speed_limit_kbps > 0).then(|| {
             Arc::new(TokenBucket::new(
                 request.speed_limit_kbps.saturating_mul(1024),
             ))
         });
-        let worker_count = context.concurrency.min(task_count as usize).max(1);
-        let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(worker_count)
-                .enable_all()
-                .build()
-                .map_err(|error| {
-                    HlsError::Network(format!("Could not start async HTTP runtime: {error}"))
-                })?,
-        );
-        std::thread::scope(|scope| {
-            for _ in 0..worker_count {
-                let client = client.clone();
-                let queue = Arc::clone(&queue);
-                let failure = Arc::clone(&failure);
-                let completed = Arc::clone(&completed);
-                let downloaded_bytes = Arc::clone(&downloaded_bytes);
-                let transferred_bytes = Arc::clone(&transferred_bytes);
-                let completed_for_transfer = Arc::clone(&completed);
-                let progress = Arc::clone(&progress);
-                let runtime = Arc::clone(&runtime);
-                let browser_headers = browser_headers.clone();
-                let limiter = limiter.clone();
-                scope.spawn(move || {
-                    loop {
-                        if cancelled.load(Ordering::Relaxed) || failure.lock().unwrap().is_some() {
-                            break;
-                        }
-                        let task = queue.lock().unwrap().pop_front();
-                        let Some(task) = task else {
-                            break;
-                        };
-                        let transfer_callback: Arc<dyn Fn(u64) + Send + Sync> = Arc::new({
-                            let progress = Arc::clone(&progress);
-                            let completed = Arc::clone(&completed_for_transfer);
-                            move |bytes| {
-                                progress(
-                                    completed.load(Ordering::Relaxed) as u64,
-                                    task_count,
-                                    bytes,
-                                )
-                            }
-                        });
-                        match runtime.block_on(download_with_retry(
-                            &client,
-                            &task.url,
-                            &task.path,
-                            headers_for_url(&task.url, &browser_headers),
-                            cancelled,
-                            Arc::clone(&transferred_bytes),
-                            transfer_callback,
-                            limiter.clone(),
-                        )) {
-                            Ok(bytes) => {
-                                downloaded_bytes.fetch_add(bytes, Ordering::Relaxed);
-                                let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                                progress(
-                                    done as u64,
-                                    task_count,
-                                    transferred_bytes.load(Ordering::Relaxed),
-                                );
-                            }
-                            Err(error) => {
-                                *failure.lock().unwrap() = Some(error);
+        let worker_count = context.concurrency.min(task_count).max(1);
+        if initial_completed < task_count {
+            let runtime = Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(worker_count)
+                    .enable_all()
+                    .build()
+                    .map_err(|error| {
+                        HlsError::Network(format!("Could not start async HTTP runtime: {error}"))
+                    })?,
+            );
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    let client = client.clone();
+                    let queue = Arc::clone(&queue);
+                    let failure = Arc::clone(&failure);
+                    let completed = Arc::clone(&completed);
+                    let downloaded_bytes = Arc::clone(&downloaded_bytes);
+                    let transferred_bytes = Arc::clone(&transferred_bytes);
+                    let completed_for_transfer = Arc::clone(&completed);
+                    let progress = Arc::clone(&progress);
+                    let runtime = Arc::clone(&runtime);
+                    let browser_headers = browser_headers.clone();
+                    let limiter = limiter.clone();
+                    let checkpoint = Arc::clone(&checkpoint);
+                    let last_cp_save = Arc::clone(&last_cp_save);
+                    scope.spawn(move || {
+                        loop {
+                            if stop_error(cancelled, paused).is_some()
+                                || failure.lock().unwrap().is_some()
+                            {
                                 break;
                             }
+                            let task = queue.lock().unwrap().pop_front();
+                            let Some(task) = task else {
+                                break;
+                            };
+                            let transfer_callback: Arc<dyn Fn(u64) + Send + Sync> = Arc::new({
+                                let progress = Arc::clone(&progress);
+                                let completed = Arc::clone(&completed_for_transfer);
+                                move |bytes| {
+                                    progress(
+                                        completed.load(Ordering::Relaxed) as u64,
+                                        task_count as u64,
+                                        bytes,
+                                    )
+                                }
+                            });
+                            match runtime.block_on(download_with_retry(
+                                &client,
+                                &task.url,
+                                &task.path,
+                                headers_for_url(&task.url, &browser_headers),
+                                cancelled,
+                                paused,
+                                Arc::clone(&transferred_bytes),
+                                transfer_callback,
+                                limiter.clone(),
+                            )) {
+                                Ok(bytes) => {
+                                    downloaded_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                    let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                                    if use_persistent_partial {
+                                        let mut cp = checkpoint.lock().unwrap();
+                                        if !cp.completed_indices.contains(&task.index) {
+                                            cp.completed_indices.push(task.index);
+                                            cp.completed_indices.sort_unstable();
+                                        }
+                                        cp.segment_sizes.insert(task.index, bytes);
+                                        cp.updated_at_ms = now_ms();
+                                        let should_save = {
+                                            let mut last = last_cp_save.lock().unwrap();
+                                            if done == task_count
+                                                || last.elapsed() >= Duration::from_millis(250)
+                                            {
+                                                *last = Instant::now();
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        };
+                                        let snapshot = should_save.then(|| cp.clone());
+                                        drop(cp);
+                                        if let Some(snap) = snapshot {
+                                            let _ = save_checkpoint(work_dir, &snap);
+                                        }
+                                    }
+                                    progress(
+                                        done as u64,
+                                        task_count as u64,
+                                        transferred_bytes.load(Ordering::Relaxed),
+                                    );
+                                }
+                                Err(error) => {
+                                    if stop_error(cancelled, paused).is_none()
+                                        && error != "download cancelled"
+                                        && error != "download paused"
+                                    {
+                                        *failure.lock().unwrap() = Some(error);
+                                    }
+                                    break;
+                                }
+                            }
                         }
-                    }
-                });
-            }
-        });
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(HlsError::Cancelled);
+                    });
+                }
+            });
+        }
+        if use_persistent_partial && !cancelled.load(Ordering::Relaxed) {
+            let cp = checkpoint.lock().unwrap().clone();
+            let _ = save_checkpoint(work_dir, &cp);
+        }
+        if let Some(err) = stop_error(cancelled, paused) {
+            return Err(err);
         }
         if let Some(error) = failure.lock().unwrap().clone() {
             return Err(HlsError::Network(error));
         }
-        if completed.load(Ordering::Relaxed) != task_count as usize {
+        if completed.load(Ordering::Relaxed) != task_count {
             return Err(HlsError::Network("segment download ended early".into()));
         }
 
         let mut joined = Vec::new();
+        let mut probe_buf = vec![0u8; SEGMENT_PROBE_BUF_SIZE];
+        let mut copy_buf = vec![0u8; SEGMENT_COPY_BUF_SIZE];
+        let total_merge_segments: usize = tracks.iter().map(|t| t.segment_paths.len()).sum();
+        let mut merged_segments = 0usize;
+        let mut last_merge_pct = 90u8;
+        let mut last_merge_emit = Instant::now();
+        on_phase(HlsPhase::Merging, 90);
         for track in &tracks {
+            if let Some(err) = stop_error(cancelled, paused) {
+                return Err(err);
+            }
             let path = work_dir.join(format!("joined-{}.media", track.name));
-            let mut output = File::create(&path).map_err(io_error)?;
+            let file = File::create(&path).map_err(io_error)?;
+            let mut output = BufWriter::with_capacity(SEGMENT_COPY_BUF_SIZE, file);
+            let expect_fmp4 = track.init_path.is_some();
+            let mut track_format = if expect_fmp4 {
+                SegmentFormat::Fmp4
+            } else {
+                SegmentFormat::Other
+            };
             if let Some(init) = &track.init_path {
-                copy(&mut File::open(init).map_err(io_error)?, &mut output).map_err(io_error)?;
+                append_normalized_segment(init, &mut output, &mut probe_buf, &mut copy_buf, true)?;
             }
             for segment in &track.segment_paths {
-                copy(&mut File::open(segment).map_err(io_error)?, &mut output).map_err(io_error)?;
+                if let Some(err) = stop_error(cancelled, paused) {
+                    return Err(err);
+                }
+                let seg_fmt = append_normalized_segment(
+                    segment,
+                    &mut output,
+                    &mut probe_buf,
+                    &mut copy_buf,
+                    expect_fmp4,
+                )?;
+                if !expect_fmp4 {
+                    if seg_fmt == SegmentFormat::MpegTs {
+                        track_format = SegmentFormat::MpegTs;
+                    } else if track_format == SegmentFormat::Other && seg_fmt == SegmentFormat::Fmp4
+                    {
+                        track_format = SegmentFormat::Fmp4;
+                    }
+                }
+                merged_segments += 1;
+                if total_merge_segments > 0 {
+                    let pct = (90 + (merged_segments * 5 / total_merge_segments)).min(95) as u8;
+                    if pct > last_merge_pct
+                        || merged_segments == total_merge_segments
+                        || last_merge_emit.elapsed() >= Duration::from_millis(200)
+                    {
+                        last_merge_pct = pct;
+                        last_merge_emit = Instant::now();
+                        on_phase(HlsPhase::Merging, pct);
+                    }
+                }
             }
-            joined.push((track.name, path));
+            output.flush().map_err(io_error)?;
+            joined.push((
+                track.name,
+                path,
+                track_format,
+                track.first_kept_start_seconds,
+                track.total_duration_seconds,
+            ));
+        }
+        if let Some(err) = stop_error(cancelled, paused) {
+            return Err(err);
         }
 
         fs::create_dir_all(&request.output_dir).map_err(io_error)?;
@@ -534,53 +1049,274 @@ impl HlsAdapter {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
-        command.args(["-hide_banner", "-loglevel", "error", "-y"]);
-        for (_, path) in &joined {
+        command.args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-progress",
+            "pipe:1",
+            "-y",
+        ]);
+        let effective_start = clip_start.unwrap_or(0.0).max(0.0);
+        let known_total_duration = joined
+            .iter()
+            .filter_map(|(_, _, _, _, dur)| *dur)
+            .reduce(f64::min);
+        let effective_end = clip_end.map(|e| match known_total_duration {
+            Some(total) => e.min(total),
+            None => e,
+        });
+        let clip_duration = effective_end.map(|e| (e - effective_start).max(0.001));
+        let expected_duration_secs = if clip_range.is_some() {
+            clip_duration.or(effective_end)
+        } else {
+            known_total_duration
+        };
+        let common_first_start = joined.first().map(|(_, _, _, s, _)| *s).unwrap_or(0.0);
+        let shared_segment_origin = joined
+            .iter()
+            .all(|(_, _, _, s, _)| (*s - common_first_start).abs() <= 0.001);
+        let use_output_seek = clip_range.is_some()
+            && (clip_accurate || output_format == OutputFormat::Mp3)
+            && shared_segment_origin;
+
+        // Fetch & merge requested HLS WebVTT subtitle tracks (skipped for audio-only outputs).
+        let mut prepared_subs: Vec<(String, String, PathBuf)> = Vec::new();
+        if effective_sub_mode.is_active() && !subtitle_candidates.is_empty() {
+            let sub_shift_start = if effective_sub_mode == SubtitleMode::EmbedMp4 && use_output_seek {
+                common_first_start
+            } else {
+                effective_start
+            };
+            let sub_clip_end = if effective_sub_mode == SubtitleMode::EmbedMp4 && use_output_seek {
+                None
+            } else {
+                effective_end
+            };
+            for (sub_idx, (rendition, sub_playlist_url)) in subtitle_candidates.iter().enumerate() {
+                if let Some(err) = stop_error(cancelled, paused) {
+                    return Err(err);
+                }
+                let sub_text = fetch_text(sync_client, sub_playlist_url, browser_headers)?;
+                let sub_base = reqwest::Url::parse(sub_playlist_url)
+                    .map_err(|error| HlsError::Network(error.to_string()))?;
+                let Inspection::Media(sub_media) = parse_playlist(&sub_text)? else {
+                    continue;
+                };
+                if sub_media.segments.is_empty() {
+                    continue;
+                }
+                let sub_kept = prune_media_segments(&sub_media.segments, clip_start, clip_end)
+                    .map(|p| p.kept_indices)
+                    .unwrap_or_else(|_| (0..sub_media.segments.len()).collect());
+                let mut seg_texts = Vec::with_capacity(sub_kept.len());
+                for seg_idx in sub_kept {
+                    if let Some(err) = stop_error(cancelled, paused) {
+                        return Err(err);
+                    }
+                    let seg_url = resolve_url(&sub_base, &sub_media.segments[seg_idx].uri)?;
+                    let raw_bytes = fetch_bytes(sync_client, &seg_url)?;
+                    seg_texts.push(String::from_utf8_lossy(&raw_bytes).into_owned());
+                }
+                let seg_refs: Vec<&str> = seg_texts.iter().map(String::as_str).collect();
+                let merged = merge_webvtt_segments(&seg_refs, sub_shift_start, sub_clip_end);
+                let lang = rendition.effective_lang();
+                let safe_lang: String = lang
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                let safe_lang = if safe_lang.is_empty() { "und".to_owned() } else { safe_lang };
+                let vtt_path = work_dir.join(format!("sub-{sub_idx}-{safe_lang}.vtt"));
+                fs::write(&vtt_path, merged.as_bytes()).map_err(io_error)?;
+                prepared_subs.push((safe_lang, rendition.display_label(), vtt_path));
+            }
+        }
+
+        for (_, path, track_format, first_kept_start, _) in &joined {
+            if clip_range.is_some() && !use_output_seek {
+                let rel_start = (effective_start - *first_kept_start).max(0.0);
+                if rel_start > 0.001 {
+                    command.arg("-ss").arg(format!("{rel_start:.3}"));
+                }
+            }
+            if *track_format == SegmentFormat::MpegTs {
+                command.args(["-f", "mpegts"]);
+            }
             command.arg("-i").arg(path);
         }
+        let embed_subs = effective_sub_mode == SubtitleMode::EmbedMp4
+            && output_format == OutputFormat::Mp4
+            && !prepared_subs.is_empty();
+        let sub_input_base = joined.len();
+        if embed_subs {
+            for (_, _, vtt_path) in &prepared_subs {
+                command.arg("-i").arg(vtt_path);
+            }
+        }
         let has_separate_audio =
-            joined.iter().any(|(name, _)| *name == "video")
-                && joined.iter().any(|(name, _)| *name == "audio");
+            joined.iter().any(|(name, _, _, _, _)| *name == "video")
+                && joined.iter().any(|(name, _, _, _, _)| *name == "audio");
+        if use_output_seek {
+            let rel_start = (effective_start - common_first_start).max(0.0);
+            if rel_start > 0.001 {
+                command.arg("-ss").arg(format!("{rel_start:.3}"));
+            }
+            if let Some(e) = effective_end {
+                let rel_end = (e - common_first_start).max(rel_start + 0.001);
+                command.arg("-to").arg(format!("{rel_end:.3}"));
+            }
+        }
         match output_format {
             OutputFormat::Mp4 => {
-                command.args(["-map", "0:v:0?"]);
+                command.args(["-map", "0:V:0?"]);
                 if has_separate_audio {
                     command.args(["-map", "1:a:0?"]);
                 } else {
                     command.args(["-map", "0:a:0?"]);
                 }
-                command.args(["-c", "copy", "-movflags", "+faststart"]);
+                if embed_subs {
+                    for i in 0..prepared_subs.len() {
+                        command.args(["-map", &format!("{}:0", sub_input_base + i)]);
+                    }
+                }
+                if clip_range.is_some() && clip_accurate {
+                    command.args([
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "veryfast",
+                        "-crf",
+                        "20",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "192k",
+                        "-movflags",
+                        "+faststart",
+                    ]);
+                } else if clip_range.is_some() {
+                    command.args(["-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart"]);
+                } else {
+                    command.args(["-c", "copy", "-movflags", "+faststart"]);
+                }
+                if embed_subs {
+                    command.args(["-c:s", "mov_text"]);
+                    for (k, (lang, label, _)) in prepared_subs.iter().enumerate() {
+                        let iso = to_iso639_2_language(lang);
+                        command.args([format!("-metadata:s:s:{k}"), format!("language={iso}")]);
+                        command.args([format!("-metadata:s:s:{k}"), format!("title={label}")]);
+                    }
+                }
             }
             OutputFormat::M4a => {
                 let audio_map = if has_separate_audio { "1:a:0" } else { "0:a:0" };
-                command.args(["-vn", "-map", audio_map, "-c:a", "copy", "-movflags", "+faststart"]);
+                if clip_range.is_some() && clip_accurate {
+                    command.args(["-vn", "-map", audio_map, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]);
+                } else if clip_range.is_some() {
+                    command.args(["-vn", "-map", audio_map, "-c:a", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart"]);
+                } else {
+                    command.args(["-vn", "-map", audio_map, "-c:a", "copy", "-movflags", "+faststart"]);
+                }
             }
             OutputFormat::Mp3 => {
                 let audio_map = if has_separate_audio { "1:a:0" } else { "0:a:0" };
                 command.args(["-vn", "-map", audio_map, "-c:a", "libmp3lame", "-q:a", "2"]);
             }
         }
+        if clip_range.is_some() && !use_output_seek {
+            if let Some(dur) = clip_duration {
+                command.arg("-to").arg(format!("{dur:.3}"));
+            }
+        }
         command.arg(&temporary_output);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        on_phase(HlsPhase::Remuxing, 95);
         let output_result = (|| {
-            let result = command
-                .output()
+            let mut child = command
+                .spawn()
                 .map_err(|error| HlsError::Ffmpeg(ffmpeg_start_message(error)))?;
-            if !result.status.success() {
-                let stderr = String::from_utf8_lossy(&result.stderr);
+            let stderr_handle = child.stderr.take().map(|stderr| {
+                std::thread::spawn(move || {
+                    let mut buf = String::new();
+                    let _ = stderr.take(64 * 1024).read_to_string(&mut buf);
+                    buf
+                })
+            });
+            let stdout_handle = child.stdout.take().map(|stdout| {
+                let on_phase = Arc::clone(&on_phase);
+                std::thread::spawn(move || {
+                    let mut last_pct = 95u8;
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let trimmed = line.trim();
+                        if trimmed == "progress=end" {
+                            if last_pct < 99 {
+                                last_pct = 99;
+                                on_phase(HlsPhase::Remuxing, 99);
+                            }
+                        } else if let Some(us) = parse_ffmpeg_progress_micros(trimmed) {
+                            if let Some(total) = expected_duration_secs.filter(|d| *d > 0.0) {
+                                let ratio = (us as f64 / 1_000_000.0 / total).clamp(0.0, 1.0);
+                                let pct = (95.0 + ratio * 4.0).round().clamp(95.0, 99.0) as u8;
+                                if pct > last_pct {
+                                    last_pct = pct;
+                                    on_phase(HlsPhase::Remuxing, pct);
+                                }
+                            }
+                        }
+                    }
+                })
+            });
+            let status = loop {
+                if let Some(err) = stop_error(cancelled, paused) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(err);
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(h) = stdout_handle {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stderr_handle {
+                            let _ = h.join();
+                        }
+                        return Err(io_error(error));
+                    }
+                }
+            };
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            let stderr = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            if !status.success() {
                 let detail = if !stderr.trim().is_empty() {
                     tail_chars(&stderr, 1200)
                 } else {
-                    let stdout = String::from_utf8_lossy(&result.stdout);
-                    if !stdout.trim().is_empty() {
-                        tail_chars(&stdout, 1200)
-                    } else {
-                        format!("exit code {:?}", result.status.code())
-                    }
+                    format!("exit code {:?}", status.code())
                 };
                 return Err(HlsError::Ffmpeg(format!("FFmpeg gagal: {detail}")));
             }
-            if cancelled.load(Ordering::Relaxed) {
-                return Err(HlsError::Cancelled);
+            if let Some(err) = stop_error(cancelled, paused) {
+                return Err(err);
             }
             fs::rename(&temporary_output, &output_path).map_err(io_error)?;
             Ok(())
@@ -590,9 +1326,77 @@ impl HlsAdapter {
             return Err(error);
         }
         let size_bytes = fs::metadata(&output_path).map_err(io_error)?.len();
+        let mut subtitle_files = Vec::new();
+        let mut subtitle_languages = Vec::new();
+        if !prepared_subs.is_empty() {
+            let output_stem = output_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file_name.clone());
+            match effective_sub_mode {
+                SubtitleMode::SidecarVtt => {
+                    for (lang, _label, vtt_path) in &prepared_subs {
+                        let target = request
+                            .output_dir
+                            .join(format!("{output_stem}.{lang}.vtt"));
+                        let tmp = request
+                            .output_dir
+                            .join(format!(".{output_stem}.{lang}.{nonce}.tmp.vtt"));
+                        fs::copy(vtt_path, &tmp).map_err(io_error)?;
+                        if let Err(err) = fs::rename(&tmp, &target) {
+                            let _ = fs::remove_file(&tmp);
+                            return Err(io_error(err));
+                        }
+                        subtitle_files.push(target);
+                        subtitle_languages.push(lang.clone());
+                    }
+                }
+                SubtitleMode::SidecarSrt => {
+                    for (lang, _label, vtt_path) in &prepared_subs {
+                        let target = request
+                            .output_dir
+                            .join(format!("{output_stem}.{lang}.srt"));
+                        let tmp = request
+                            .output_dir
+                            .join(format!(".{output_stem}.{lang}.{nonce}.tmp.srt"));
+                        let mut conv = Command::new(ffmpeg);
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            conv.creation_flags(0x08000000);
+                        }
+                        let conv_res = conv
+                            .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
+                            .arg(vtt_path)
+                            .args(["-f", "srt"])
+                            .arg(&tmp)
+                            .output()
+                            .map_err(|error| HlsError::Ffmpeg(ffmpeg_start_message(error)))?;
+                        if !conv_res.status.success() {
+                            let _ = fs::remove_file(&tmp);
+                            let stderr = String::from_utf8_lossy(&conv_res.stderr);
+                            return Err(HlsError::Ffmpeg(format!(
+                                "FFmpeg subtitle conversion failed: {}",
+                                tail_chars(stderr.trim(), 500)
+                            )));
+                        }
+                        if let Err(err) = fs::rename(&tmp, &target) {
+                            let _ = fs::remove_file(&tmp);
+                            return Err(io_error(err));
+                        }
+                        subtitle_files.push(target);
+                        subtitle_languages.push(lang.clone());
+                    }
+                }
+                SubtitleMode::EmbedMp4 => {
+                    subtitle_languages = prepared_subs.iter().map(|(lang, _, _)| lang.clone()).collect();
+                }
+                SubtitleMode::None => {}
+            }
+        }
         progress(
-            task_count,
-            task_count,
+            task_count as u64,
+            task_count as u64,
             transferred_bytes.load(Ordering::Relaxed),
         );
         Ok(DownloadResult {
@@ -600,6 +1404,8 @@ impl HlsAdapter {
             size_bytes,
             downloaded_bytes: downloaded_bytes.load(Ordering::Relaxed),
             selected_quality_label: quality_label,
+            subtitle_files,
+            subtitle_languages,
         })
     }
     pub fn preview_with_ffmpeg(
@@ -630,8 +1436,17 @@ impl HlsAdapter {
         let segment = media.segments.first().ok_or(HlsError::MissingSegmentUri)?;
         let mut sample = fetch_bytes(&client, &resolve_url(&media_url, &segment.uri)?)?;
         let is_fmp4 = media.init_segment.is_some();
+        let (sample_offset, sample_format) =
+            detect_segment_payload_offset(&sample, sample.len() as u64, is_fmp4);
+        if sample_offset > 0 {
+            sample = sample.split_off(sample_offset);
+        }
         if let Some(init_uri) = media.init_segment {
-            let init = fetch_bytes(&client, &resolve_url(&media_url, &init_uri)?)?;
+            let mut init = fetch_bytes(&client, &resolve_url(&media_url, &init_uri)?)?;
+            let (init_offset, _) = detect_segment_payload_offset(&init, init.len() as u64, true);
+            if init_offset > 0 {
+                init = init.split_off(init_offset);
+            }
             let mut combined = init;
             combined.append(&mut sample);
             sample = combined;
@@ -655,8 +1470,12 @@ impl HlsAdapter {
                 use std::os::windows::process::CommandExt;
                 command.creation_flags(0x08000000);
             }
+            command.args(["-hide_banner", "-loglevel", "error"]);
+            if !is_fmp4 && sample_format == SegmentFormat::MpegTs {
+                command.args(["-f", "mpegts"]);
+            }
             let output = command
-                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg("-i")
                 .arg(&sample_path)
                 .arg("-ss")
                 .arg(seek.to_string())
@@ -699,6 +1518,266 @@ impl HlsAdapter {
         let _ = fs::remove_dir_all(&work_dir);
         result
     }
+}
+
+const SEGMENT_PROBE_SCAN_LIMIT: usize = 512 * 1024;
+const SEGMENT_PROBE_BUF_SIZE: usize = SEGMENT_PROBE_SCAN_LIMIT + 188 * 5;
+const SEGMENT_COPY_BUF_SIZE: usize = 4 * 1024 * 1024;
+
+fn parse_ffmpeg_progress_micros(line: &str) -> Option<u64> {
+    let raw = line
+        .strip_prefix("out_time_us=")
+        .or_else(|| line.strip_prefix("out_time_ms="))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "N/A" {
+        return None;
+    }
+    trimmed.parse::<i64>().ok().filter(|v| *v >= 0).map(|v| v as u64)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentFormat {
+    MpegTs,
+    Fmp4,
+    Other,
+}
+
+fn is_valid_ts_packet_header(slice: &[u8]) -> bool {
+    slice.len() >= 4
+        && slice[0] == 0x47
+        && (slice[1] & 0x80) == 0
+        && (slice[3] & 0x30) != 0
+}
+
+fn is_m2ts_at_zero(data: &[u8]) -> bool {
+    data.len() >= 192 * 3
+        && is_valid_ts_packet_header(&data[4..])
+        && is_valid_ts_packet_header(&data[196..])
+        && is_valid_ts_packet_header(&data[388..])
+}
+
+fn matches_mpegts_at(data: &[u8], offset: usize, min_packets: usize) -> bool {
+    let mut matched = 0usize;
+    for i in 0..5 {
+        let pos = offset + i * 188;
+        if pos + 4 > data.len() {
+            break;
+        }
+        if !is_valid_ts_packet_header(&data[pos..]) {
+            return false;
+        }
+        matched += 1;
+    }
+    matched >= min_packets
+}
+
+fn has_known_image_magic(data: &[u8]) -> bool {
+    data.starts_with(b"BM")
+        || data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || data.starts_with(b"GIF87a")
+        || data.starts_with(b"GIF89a")
+        || data.starts_with(&[0xFF, 0xD8, 0xFF])
+        || (data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP")
+        || data.starts_with(&[0x00, 0x00, 0x01, 0x00])
+}
+
+fn iso_bmff_box_type_at(data: &[u8], offset: usize, total_len: u64) -> Option<[u8; 4]> {
+    if offset + 8 > data.len() {
+        return None;
+    }
+    let size32 = u32::from_be_bytes([
+        data[offset],
+        data[offset + 1],
+        data[offset + 2],
+        data[offset + 3],
+    ]);
+    let box_type = [
+        data[offset + 4],
+        data[offset + 5],
+        data[offset + 6],
+        data[offset + 7],
+    ];
+    let box_size = if size32 == 0 {
+        total_len.checked_sub(offset as u64)?
+    } else if size32 == 1 {
+        if offset + 16 > data.len() {
+            return None;
+        }
+        let size64 = u64::from_be_bytes([
+            data[offset + 8],
+            data[offset + 9],
+            data[offset + 10],
+            data[offset + 11],
+            data[offset + 12],
+            data[offset + 13],
+            data[offset + 14],
+            data[offset + 15],
+        ]);
+        if size64 < 16 {
+            return None;
+        }
+        size64
+    } else if size32 >= 8 {
+        size32 as u64
+    } else {
+        return None;
+    };
+    if (offset as u64).checked_add(box_size)? > total_len {
+        return None;
+    }
+    Some(box_type)
+}
+
+fn is_iso_bmff_box_at(data: &[u8], offset: usize, total_len: u64) -> bool {
+    let Some(box_type) = iso_bmff_box_type_at(data, offset, total_len) else {
+        return false;
+    };
+    matches!(
+        &box_type,
+        b"ftyp"
+            | b"styp"
+            | b"moof"
+            | b"moov"
+            | b"sidx"
+            | b"emsg"
+            | b"prft"
+            | b"free"
+            | b"skip"
+            | b"mdat"
+            | b"uuid"
+    )
+}
+
+fn is_top_level_iso_bmff_box_at(data: &[u8], offset: usize, total_len: u64) -> bool {
+    let Some(box_type) = iso_bmff_box_type_at(data, offset, total_len) else {
+        return false;
+    };
+    matches!(
+        &box_type,
+        b"ftyp" | b"styp" | b"moof" | b"moov" | b"sidx" | b"emsg" | b"prft"
+    )
+}
+
+fn is_packed_audio_at_zero(data: &[u8]) -> bool {
+    if data.len() >= 10
+        && &data[0..3] == b"ID3"
+        && data[3] < 0xFF
+        && data[4] < 0xFF
+        && (data[6] & 0x80) == 0
+        && (data[7] & 0x80) == 0
+        && (data[8] & 0x80) == 0
+        && (data[9] & 0x80) == 0
+    {
+        return true;
+    }
+    if data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xF6) == 0xF0 {
+        return true;
+    }
+    if data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0 && (data[1] & 0x06) != 0 {
+        return true;
+    }
+    data.len() >= 2 && data[0] == 0x0B && data[1] == 0x77
+}
+
+fn detect_segment_payload_offset(
+    data: &[u8],
+    total_len: u64,
+    expect_fmp4: bool,
+) -> (usize, SegmentFormat) {
+    if expect_fmp4 {
+        if is_iso_bmff_box_at(data, 0, total_len) {
+            return (0, SegmentFormat::Fmp4);
+        }
+        if has_known_image_magic(data) {
+            let scan_end = data.len().min(SEGMENT_PROBE_SCAN_LIMIT).saturating_sub(8);
+            for off in 1..scan_end {
+                if is_top_level_iso_bmff_box_at(data, off, total_len) {
+                    return (off, SegmentFormat::Fmp4);
+                }
+            }
+        }
+        return (0, SegmentFormat::Fmp4);
+    }
+
+    if matches_mpegts_at(data, 0, 3)
+        || (data.len() >= 188
+            && data.len() < 564
+            && is_valid_ts_packet_header(data)
+            && (data.len() < 376 || is_valid_ts_packet_header(&data[188..])))
+    {
+        return (0, SegmentFormat::MpegTs);
+    }
+    if is_m2ts_at_zero(data) {
+        return (0, SegmentFormat::MpegTs);
+    }
+    if is_iso_bmff_box_at(data, 0, total_len) {
+        return (0, SegmentFormat::Fmp4);
+    }
+    if is_packed_audio_at_zero(data) {
+        return (0, SegmentFormat::Other);
+    }
+
+    let is_image = has_known_image_magic(data);
+    let scan_end = data.len().min(SEGMENT_PROBE_SCAN_LIMIT);
+    for offset in 1..scan_end {
+        if data[offset] != 0x47 {
+            continue;
+        }
+        if matches_mpegts_at(data, offset, 3) {
+            return (offset, SegmentFormat::MpegTs);
+        }
+        if is_image
+            && matches_mpegts_at(data, offset, 2)
+            && total_len.saturating_sub(offset as u64) % 188 == 0
+        {
+            return (offset, SegmentFormat::MpegTs);
+        }
+    }
+
+    if is_image {
+        let bmff_scan_end = scan_end.saturating_sub(8);
+        for off in 1..bmff_scan_end {
+            if is_top_level_iso_bmff_box_at(data, off, total_len) {
+                return (off, SegmentFormat::Fmp4);
+            }
+        }
+    }
+
+    (0, SegmentFormat::Other)
+}
+
+fn read_up_to(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = file.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
+fn append_normalized_segment(
+    path: &Path,
+    output: &mut BufWriter<File>,
+    probe_buf: &mut [u8],
+    copy_buf: &mut [u8],
+    expect_fmp4: bool,
+) -> Result<SegmentFormat, HlsError> {
+    let mut file = File::open(path).map_err(io_error)?;
+    let total_len = file.metadata().map_err(io_error)?.len();
+    let n = read_up_to(&mut file, probe_buf).map_err(io_error)?;
+    let (offset, format) = detect_segment_payload_offset(&probe_buf[..n], total_len, expect_fmp4);
+    output.write_all(&probe_buf[offset..n]).map_err(io_error)?;
+    loop {
+        let read = file.read(copy_buf).map_err(io_error)?;
+        if read == 0 {
+            break;
+        }
+        output.write_all(&copy_buf[..read]).map_err(io_error)?;
+    }
+    Ok(format)
 }
 
 fn make_client(context: &OperationContext) -> Result<Client, HlsError> {
@@ -864,25 +1943,254 @@ impl TokenBucket {
         }
     }
 
-    async fn acquire(&self, bytes: usize, cancelled: &AtomicBool) -> Result<(), String> {
-        if cancelled.load(Ordering::Relaxed) {
-            return Err("download cancelled".to_owned());
+    async fn acquire(
+        &self,
+        bytes: usize,
+        cancelled: &AtomicBool,
+        paused: &AtomicBool,
+    ) -> Result<(), String> {
+        if let Some(msg) = stop_message(cancelled, paused) {
+            return Err(msg.to_owned());
         }
         let wait = self.reserve(bytes);
         if wait.is_zero() {
             return Ok(());
         }
         tokio::select! {
-            _ = wait_for_cancel(cancelled) => Err("download cancelled".to_owned()),
+            msg = wait_for_stop(cancelled, paused) => Err(msg.to_owned()),
             _ = tokio::time::sleep(wait) => {
-                if cancelled.load(Ordering::Relaxed) {
-                    Err("download cancelled".to_owned())
+                if let Some(msg) = stop_message(cancelled, paused) {
+                    Err(msg.to_owned())
                 } else {
                     Ok(())
                 }
             }
         }
     }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn stop_error(cancelled: &AtomicBool, paused: &AtomicBool) -> Option<HlsError> {
+    if cancelled.load(Ordering::Relaxed) {
+        Some(HlsError::Cancelled)
+    } else if paused.load(Ordering::Relaxed) {
+        Some(HlsError::Paused)
+    } else {
+        None
+    }
+}
+
+fn stop_message(cancelled: &AtomicBool, paused: &AtomicBool) -> Option<&'static str> {
+    if cancelled.load(Ordering::Relaxed) {
+        Some("download cancelled")
+    } else if paused.load(Ordering::Relaxed) {
+        Some("download paused")
+    } else {
+        None
+    }
+}
+
+fn checkpoint_path(work_dir: &Path) -> PathBuf {
+    work_dir.join("checkpoint.json")
+}
+
+fn load_checkpoint(work_dir: &Path) -> Option<HlsCheckpoint> {
+    let raw = fs::read(checkpoint_path(work_dir)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn save_checkpoint(work_dir: &Path, checkpoint: &HlsCheckpoint) -> io::Result<()> {
+    let target = checkpoint_path(work_dir);
+    let tmp = work_dir.join("checkpoint.json.tmp");
+    let bytes = serde_json::to_vec(checkpoint)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    fs::write(&tmp, bytes)?;
+    replace_file_atomic(&tmp, &target)
+}
+
+fn replace_file_atomic(tmp: &Path, target: &Path) -> io::Result<()> {
+    match fs::rename(tmp, target) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if target.exists() {
+                fs::remove_file(target)?;
+                fs::rename(tmp, target)
+            } else {
+                let _ = fs::remove_file(tmp);
+                Err(first)
+            }
+        }
+    }
+}
+
+fn cleanup_partial_scratch(work_dir: &Path) {
+    let Ok(entries) = fs::read_dir(work_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".tmp") || (name.starts_with("joined-") && name.ends_with(".media")) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn clear_stale_partial_files(work_dir: &Path) {
+    let Ok(entries) = fs::read_dir(work_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".segment")
+            || name.ends_with(".tmp")
+            || name.ends_with(".media")
+            || name == "checkpoint.json"
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn compute_manifest_checksum(
+    output_format: &str,
+    selected_quality_id: Option<&str>,
+    clip_range: Option<ClipRange>,
+    subtitle_mode: SubtitleMode,
+    subtitle_languages: &[String],
+    video: Option<&(MediaPlaylist, reqwest::Url)>,
+    audio: Option<&(MediaPlaylist, reqwest::Url)>,
+) -> String {
+    let mut material = String::new();
+    material.push_str("v1|fmt=");
+    material.push_str(output_format);
+    material.push_str("|q=");
+    material.push_str(selected_quality_id.unwrap_or(""));
+    material.push_str("|cs=");
+    if let Some(s) = clip_range.and_then(|c| c.start_seconds) {
+        material.push_str(&format!("{s:.3}"));
+    }
+    material.push_str("|ce=");
+    if let Some(e) = clip_range.and_then(|c| c.end_seconds) {
+        material.push_str(&format!("{e:.3}"));
+    }
+    material.push_str(if clip_range.is_some_and(|c| c.accurate) {
+        "|ca=1"
+    } else {
+        "|ca=0"
+    });
+    material.push_str("|sm=");
+    material.push_str(subtitle_mode.as_str());
+    if !subtitle_languages.is_empty() {
+        material.push_str("|sl=");
+        material.push_str(&subtitle_languages.join(","));
+    }
+    for (name, track) in [("video", video), ("audio", audio)] {
+        if let Some((playlist, _base_url)) = track {
+            material.push_str("|track=");
+            material.push_str(name);
+            material.push_str("|init=");
+            material.push_str(playlist.init_segment.as_deref().unwrap_or(""));
+            material.push_str(&format!("|n={}", playlist.segments.len()));
+            for seg in &playlist.segments {
+                material.push('|');
+                material.push_str(&seg.uri);
+                material.push('@');
+                if let Some(d) = seg.duration_seconds {
+                    material.push_str(&format!("{d:.6}"));
+                }
+            }
+        }
+    }
+    sha256_hex(material.as_bytes())
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for word in h {
+        for byte in word.to_be_bytes() {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -892,36 +2200,40 @@ async fn download_with_retry(
     path: &Path,
     headers: HeaderMap,
     cancelled: &AtomicBool,
+    paused: &AtomicBool,
     transferred_bytes: Arc<AtomicU64>,
     transfer_progress: Arc<dyn Fn(u64) + Send + Sync>,
     limiter: Option<Arc<TokenBucket>>,
 ) -> Result<u64, String> {
+    let tmp_path = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("seg")
+    ));
     let mut last_error = String::new();
     for attempt in 0..3 {
-        if cancelled.load(Ordering::Relaxed) {
-            return Err("download cancelled".into());
+        if let Some(msg) = stop_message(cancelled, paused) {
+            return Err(msg.into());
         }
         let result = async {
             let send = client.get(url).headers(headers.clone()).send();
             tokio::pin!(send);
             let response = tokio::select! {
-                _ = wait_for_cancel(cancelled) => return Err("download cancelled".to_owned()),
+                msg = wait_for_stop(cancelled, paused) => return Err(msg.to_owned()),
                 result = &mut send => result.map_err(normalize_network_error)?,
             };
             let mut response = response
                 .error_for_status()
                 .map_err(normalize_network_error)?;
-            let mut file = File::create(path).map_err(|error| error.to_string())?;
+            let mut file = File::create(&tmp_path).map_err(|error| error.to_string())?;
             let mut downloaded = 0u64;
             loop {
                 let next_chunk = response.chunk();
                 tokio::pin!(next_chunk);
                 let chunk = tokio::select! {
-                    _ = wait_for_cancel(cancelled) => return Err("download cancelled".to_owned()),
+                    msg = wait_for_stop(cancelled, paused) => return Err(msg.to_owned()),
                     result = &mut next_chunk => result.map_err(normalize_network_error)?,
                 };
                 let Some(chunk) = chunk else { break };
-                use std::io::Write;
                 file.write_all(&chunk).map_err(|error| error.to_string())?;
                 downloaded += chunk.len() as u64;
                 let total_received = transferred_bytes
@@ -929,12 +2241,15 @@ async fn download_with_retry(
                     + chunk.len() as u64;
                 transfer_progress(total_received);
                 if let Some(limiter) = limiter.as_deref() {
-                    limiter.acquire(chunk.len(), cancelled).await?;
+                    limiter.acquire(chunk.len(), cancelled, paused).await?;
                 }
             }
             if downloaded == 0 {
                 return Err("Segmen kosong.".to_owned());
             }
+            file.flush().map_err(|error| error.to_string())?;
+            drop(file);
+            replace_file_atomic(&tmp_path, path).map_err(|error| error.to_string())?;
             Ok(downloaded)
         }
         .await;
@@ -942,14 +2257,17 @@ async fn download_with_retry(
             Ok(bytes) => return Ok(bytes),
             Err(error) => {
                 last_error = error;
-                let _ = fs::remove_file(path);
-                if cancelled.load(Ordering::Relaxed) || last_error == "download cancelled" {
-                    return Err("download cancelled".into());
+                let _ = fs::remove_file(&tmp_path);
+                if let Some(msg) = stop_message(cancelled, paused) {
+                    return Err(msg.into());
+                }
+                if last_error == "download cancelled" || last_error == "download paused" {
+                    return Err(last_error);
                 }
                 if attempt < 2 {
                     let backoff = Duration::from_millis(150 * (attempt + 1));
                     tokio::select! {
-                        _ = wait_for_cancel(cancelled) => return Err("download cancelled".into()),
+                        msg = wait_for_stop(cancelled, paused) => return Err(msg.into()),
                         _ = tokio::time::sleep(backoff) => {}
                     }
                 }
@@ -959,8 +2277,14 @@ async fn download_with_retry(
     Err(format!("Segmen gagal setelah 3 percobaan: {last_error}"))
 }
 
-async fn wait_for_cancel(cancelled: &AtomicBool) {
-    while !cancelled.load(Ordering::Relaxed) {
+async fn wait_for_stop(cancelled: &AtomicBool, paused: &AtomicBool) -> &'static str {
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return "download cancelled";
+        }
+        if paused.load(Ordering::Relaxed) {
+            return "download paused";
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -1070,6 +2394,7 @@ impl SourceAdapter for HlsAdapter {
             Inspection::Master {
                 qualities,
                 audio_renditions,
+                ..
             } => {
                 let selected_quality = if let Some(id) = selected_quality_id {
                     Some(
@@ -1133,6 +2458,7 @@ fn parse_playlist(playlist: &str) -> Result<Inspection, HlsError> {
 
     let mut qualities = Vec::new();
     let mut audio_renditions = Vec::new();
+    let mut subtitle_renditions = Vec::new();
     let mut pending_variant: Option<(String, String)> = None;
     let mut pending_duration = None;
     let mut init_segment = None;
@@ -1143,13 +2469,27 @@ fn parse_playlist(playlist: &str) -> Result<Inspection, HlsError> {
     for (line_index, line) in lines.iter().copied().enumerate().skip(1) {
         if line.starts_with("#EXT-X-MEDIA:") {
             let attrs = parse_attributes(line.trim_start_matches("#EXT-X-MEDIA:"));
-            if attrs.get("TYPE").is_some_and(|value| value == "AUDIO") {
-                audio_renditions.push(AudioRendition {
-                    group_id: attrs.get("GROUP-ID").cloned(),
-                    uri: attrs.get("URI").filter(|uri| !uri.is_empty()).cloned(),
-                    is_default: attrs.get("DEFAULT").is_some_and(|value| value == "YES"),
-                    autoselect: attrs.get("AUTOSELECT").is_some_and(|value| value == "YES"),
-                });
+            match attrs.get("TYPE").map(String::as_str) {
+                Some("AUDIO") => {
+                    audio_renditions.push(AudioRendition {
+                        group_id: attrs.get("GROUP-ID").cloned(),
+                        uri: attrs.get("URI").filter(|uri| !uri.is_empty()).cloned(),
+                        is_default: attrs.get("DEFAULT").is_some_and(|value| value == "YES"),
+                        autoselect: attrs.get("AUTOSELECT").is_some_and(|value| value == "YES"),
+                    });
+                }
+                Some("SUBTITLES") => {
+                    subtitle_renditions.push(SubtitleRendition {
+                        group_id: attrs.get("GROUP-ID").cloned(),
+                        language: attrs.get("LANGUAGE").filter(|v| !v.is_empty()).cloned(),
+                        name: attrs.get("NAME").filter(|v| !v.is_empty()).cloned(),
+                        uri: attrs.get("URI").filter(|uri| !uri.is_empty()).cloned(),
+                        is_default: attrs.get("DEFAULT").is_some_and(|value| value == "YES"),
+                        autoselect: attrs.get("AUTOSELECT").is_some_and(|value| value == "YES"),
+                        forced: attrs.get("FORCED").is_some_and(|value| value == "YES"),
+                    });
+                }
+                _ => {}
             }
         } else if line.starts_with("#EXT-X-STREAM-INF:") {
             if pending_variant.is_some() {
@@ -1197,6 +2537,7 @@ fn parse_playlist(playlist: &str) -> Result<Inspection, HlsError> {
                 height,
                 codecs: attrs.get("CODECS").cloned(),
                 audio_group_id: attrs.get("AUDIO").cloned(),
+                subtitles_group_id: attrs.get("SUBTITLES").cloned(),
             });
         } else if pending_variant.is_some() {
             // EXT-X-STREAM-INF applies to the next non-comment URI.
@@ -1246,6 +2587,7 @@ fn parse_playlist(playlist: &str) -> Result<Inspection, HlsError> {
         return Ok(Inspection::Master {
             qualities,
             audio_renditions,
+            subtitle_renditions,
         });
     }
     if segments.is_empty() {
@@ -1307,6 +2649,165 @@ fn parse_attributes(input: &str) -> std::collections::BTreeMap<String, String> {
     attrs
 }
 
+pub fn select_subtitle_renditions(
+    renditions: &[SubtitleRendition],
+    preferred_group: Option<&str>,
+    requested_langs: &[String],
+) -> Vec<SubtitleRendition> {
+    let mut selected = Vec::new();
+    let mut seen_langs = HashSet::new();
+    for raw_lang in requested_langs {
+        let want = raw_lang.trim().to_ascii_lowercase();
+        if want.is_empty() || !seen_langs.insert(want.clone()) {
+            continue;
+        }
+        let matching = |r: &&SubtitleRendition| {
+            r.uri.is_some() && r.effective_lang().to_ascii_lowercase() == want
+        };
+        let found = preferred_group
+            .and_then(|group| {
+                renditions
+                    .iter()
+                    .find(|r| matching(r) && r.group_id.as_deref() == Some(group))
+            })
+            .or_else(|| renditions.iter().find(matching));
+        if let Some(sub) = found {
+            selected.push(sub.clone());
+        }
+    }
+    selected
+}
+
+fn parse_vtt_timestamp(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    let (h, m, s) = match parts.as_slice() {
+        [mm, ss] => (0u64, mm.parse::<u64>().ok()?, ss.parse::<f64>().ok()?),
+        [hh, mm, ss] => (
+            hh.parse::<u64>().ok()?,
+            mm.parse::<u64>().ok()?,
+            ss.parse::<f64>().ok()?,
+        ),
+        _ => return None,
+    };
+    if !s.is_finite() || s < 0.0 || s >= 60.0 || m >= 60 {
+        return None;
+    }
+    Some((h * 3600 + m * 60) as f64 + s)
+}
+
+fn format_vtt_timestamp(secs: f64) -> String {
+    let total_ms = (secs.max(0.0) * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let s = total_s % 60;
+    let m = (total_s / 60) % 60;
+    let h = total_s / 3600;
+    format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+pub fn merge_webvtt_segments(
+    segments: &[&str],
+    shift_start_secs: f64,
+    clip_end_secs: Option<f64>,
+) -> String {
+    let shift = shift_start_secs.max(0.0);
+    let mut seen_cues: HashSet<(u64, u64, String)> = HashSet::new();
+    let mut out = String::from("WEBVTT\n\n");
+
+    for raw in segments {
+        let cleaned = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+        let blocks: Vec<&str> = cleaned.split("\n\n").collect();
+        for block in blocks {
+            let lines: Vec<&str> = block
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            if lines.is_empty() {
+                continue;
+            }
+            let first = lines[0].trim();
+            if first.starts_with("WEBVTT")
+                || first.starts_with("NOTE")
+                || first.starts_with("STYLE")
+                || first.starts_with("REGION")
+            {
+                continue;
+            }
+            // Strip any leading X-TIMESTAMP-MAP lines inside a block.
+            let mut idx = 0usize;
+            while idx < lines.len() && lines[idx].trim().starts_with("X-TIMESTAMP-MAP") {
+                idx += 1;
+            }
+            if idx >= lines.len() {
+                continue;
+            }
+            let ts_idx = if lines[idx].contains("-->") {
+                idx
+            } else if idx + 1 < lines.len() && lines[idx + 1].contains("-->") {
+                idx + 1
+            } else {
+                continue;
+            };
+            let ts_line = lines[ts_idx].trim();
+            let Some((left, right)) = ts_line.split_once("-->") else {
+                continue;
+            };
+            let mut right_parts = right.trim().split_whitespace();
+            let Some(end_token) = right_parts.next() else {
+                continue;
+            };
+            let settings: Vec<&str> = right_parts.collect();
+            let (Some(mut start), Some(mut end)) =
+                (parse_vtt_timestamp(left), parse_vtt_timestamp(end_token))
+            else {
+                continue;
+            };
+            if end <= start {
+                continue;
+            }
+            let payload_lines = &lines[ts_idx + 1..];
+            if payload_lines.is_empty() {
+                continue;
+            }
+            let payload = payload_lines.join("\n");
+            let start_ms = (start * 1000.0).round() as u64;
+            let end_ms = (end * 1000.0).round() as u64;
+            if !seen_cues.insert((start_ms, end_ms, payload.clone())) {
+                continue;
+            }
+            if shift > 0.0 || clip_end_secs.is_some() {
+                if end <= shift {
+                    continue;
+                }
+                if let Some(limit) = clip_end_secs {
+                    if start >= limit {
+                        continue;
+                    }
+                    end = end.min(limit);
+                }
+                start = (start - shift).max(0.0);
+                end = (end - shift).max(0.0);
+                if end <= start {
+                    continue;
+                }
+            }
+            out.push_str(&format_vtt_timestamp(start));
+            out.push_str(" --> ");
+            out.push_str(&format_vtt_timestamp(end));
+            if !settings.is_empty() {
+                out.push(' ');
+                out.push_str(&settings.join(" "));
+            }
+            out.push('\n');
+            out.push_str(&payload);
+            out.push_str("\n\n");
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1328,6 +2829,7 @@ mod tests {
         let Inspection::Master {
             qualities,
             audio_renditions,
+            ..
         } = HlsAdapter.inspect(input, &context()).unwrap()
         else {
             panic!("expected master playlist");
@@ -1563,6 +3065,12 @@ mod tests {
                 selected_quality_id: None,
                 ffmpeg_path: None,
                 speed_limit_kbps: 0,
+                partial_dir: None,
+                clip_start_seconds: None,
+                clip_end_seconds: None,
+                clip_accurate: false,
+                subtitle_mode: SubtitleMode::None,
+                subtitle_languages: Vec::new(),
             };
             assert_eq!(
                 HlsAdapter.download_to(
@@ -1623,8 +3131,9 @@ mod tests {
         // requires ~200ms wait.
         let bucket = TokenBucket::new(10 * 1024);
         let cancelled = AtomicBool::new(false);
+        let paused = AtomicBool::new(false);
         let start = Instant::now();
-        rt.block_on(bucket.acquire(4560, &cancelled)).unwrap();
+        rt.block_on(bucket.acquire(4560, &cancelled, &paused)).unwrap();
         assert!(start.elapsed() >= Duration::from_millis(120));
 
         // Cancellation check: requesting 100 KiB at 1 KiB/s would wait ~100s,
@@ -1637,8 +3146,295 @@ mod tests {
             cancel_trigger.store(true, Ordering::Relaxed);
         });
         let cancel_start = Instant::now();
-        let res = rt.block_on(slow_bucket.acquire(100 * 1024, &cancel_flag));
+        let res = rt.block_on(slow_bucket.acquire(100 * 1024, &cancel_flag, &paused));
         assert_eq!(res, Err("download cancelled".to_owned()));
         assert!(cancel_start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn sha256_hex_matches_standard_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn prune_media_segments_selects_only_overlapping_indices() {
+        let segs = vec![
+            MediaSegment { uri: "0.ts".into(), duration_seconds: Some(2.0) },
+            MediaSegment { uri: "1.ts".into(), duration_seconds: Some(2.0) },
+            MediaSegment { uri: "2.ts".into(), duration_seconds: Some(2.0) },
+            MediaSegment { uri: "3.ts".into(), duration_seconds: Some(2.0) },
+        ];
+
+        // Full range when no clip specified.
+        let full = prune_media_segments(&segs, None, None).unwrap();
+        assert_eq!(full.kept_indices, vec![0, 1, 2, 3]);
+        assert_eq!(full.first_kept_start_seconds, 0.0);
+        assert_eq!(full.total_duration_seconds, Some(8.0));
+
+        // Middle range [2.5, 5.5] overlaps segs 1 ([2,4]) and 2 ([4,6]).
+        let mid = prune_media_segments(&segs, Some(2.5), Some(5.5)).unwrap();
+        assert_eq!(mid.kept_indices, vec![1, 2]);
+        assert_eq!(mid.first_kept_start_seconds, 2.0);
+
+        // Exact boundary [2.0, 6.0] keeps segs 1 and 2 only.
+        let exact = prune_media_segments(&segs, Some(2.0), Some(6.0)).unwrap();
+        assert_eq!(exact.kept_indices, vec![1, 2]);
+        assert_eq!(exact.first_kept_start_seconds, 2.0);
+
+        // Start-only [4.5, None] keeps segs 2 and 3.
+        let tail = prune_media_segments(&segs, Some(4.5), None).unwrap();
+        assert_eq!(tail.kept_indices, vec![2, 3]);
+        assert_eq!(tail.first_kept_start_seconds, 4.0);
+
+        // End-only [None, 3.0] keeps segs 0 and 1.
+        let head = prune_media_segments(&segs, None, Some(3.0)).unwrap();
+        assert_eq!(head.kept_indices, vec![0, 1]);
+        assert_eq!(head.first_kept_start_seconds, 0.0);
+
+        // End beyond duration clamps safely.
+        let clamped = prune_media_segments(&segs, Some(6.0), Some(99.0)).unwrap();
+        assert_eq!(clamped.kept_indices, vec![3]);
+        assert_eq!(clamped.first_kept_start_seconds, 6.0);
+
+        // Start beyond duration rejects cleanly.
+        assert!(matches!(
+            prune_media_segments(&segs, Some(8.0), None),
+            Err(HlsError::InvalidClipRange(_))
+        ));
+
+        // Missing EXTINF duration falls back safely to keeping all segments.
+        let no_dur = vec![
+            MediaSegment { uri: "0.ts".into(), duration_seconds: None },
+            MediaSegment { uri: "1.ts".into(), duration_seconds: Some(2.0) },
+        ];
+        let fallback = prune_media_segments(&no_dur, Some(1.0), Some(2.0)).unwrap();
+        assert_eq!(fallback.kept_indices, vec![0, 1]);
+        assert_eq!(fallback.first_kept_start_seconds, 0.0);
+        assert_eq!(fallback.total_duration_seconds, None);
+    }
+
+    #[test]
+    fn manifest_checksum_changes_with_clip_range_and_accurate_flag() {
+        let base_url = reqwest::Url::parse("https://example.test/media.m3u8").unwrap();
+        let track = (
+            MediaPlaylist {
+                segments: vec![MediaSegment { uri: "0.ts".into(), duration_seconds: Some(2.0) }],
+                init_segment: None,
+                has_end_list: true,
+            },
+            base_url,
+        );
+        let c_none = compute_manifest_checksum("mp4", None, None, SubtitleMode::None, &[], Some(&track), None);
+        let c_fast = compute_manifest_checksum(
+            "mp4",
+            None,
+            Some(ClipRange { start_seconds: Some(0.5), end_seconds: Some(1.5), accurate: false }),
+            SubtitleMode::None,
+            &[],
+            Some(&track),
+            None,
+        );
+        let c_acc = compute_manifest_checksum(
+            "mp4",
+            None,
+            Some(ClipRange { start_seconds: Some(0.5), end_seconds: Some(1.5), accurate: true }),
+            SubtitleMode::None,
+            &[],
+            Some(&track),
+            None,
+        );
+        let c_sub = compute_manifest_checksum(
+            "mp4",
+            None,
+            None,
+            SubtitleMode::EmbedMp4,
+            &["en".into()],
+            Some(&track),
+            None,
+        );
+        assert_ne!(c_none, c_fast);
+        assert_ne!(c_fast, c_acc);
+        assert_ne!(c_none, c_sub);
+    }
+
+    #[test]
+    fn parses_master_subtitle_renditions_and_group_selection() {
+        let m3u8 = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE=\"en\",URI=\"sub-en.m3u8\"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Indonesian\",DEFAULT=NO,AUTOSELECT=YES,FORCED=YES,LANGUAGE=\"id\",URI=\"sub-id.m3u8\"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"other\",NAME=\"English Alt\",LANGUAGE=\"en\",URI=\"sub-en-alt.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,SUBTITLES=\"subs\"
+video.m3u8
+";
+        let Inspection::Master {
+            qualities,
+            subtitle_renditions,
+            ..
+        } = HlsAdapter.inspect(m3u8, &context()).unwrap()
+        else {
+            panic!("expected master playlist");
+        };
+        assert_eq!(qualities[0].subtitles_group_id.as_deref(), Some("subs"));
+        assert_eq!(subtitle_renditions.len(), 3);
+        assert!(subtitle_renditions[0].is_default);
+        assert!(subtitle_renditions[1].forced);
+
+        let chosen = select_subtitle_renditions(
+            &subtitle_renditions,
+            qualities[0].subtitles_group_id.as_deref(),
+            &["en".into(), "id".into(), "EN".into()],
+        );
+        assert_eq!(chosen.len(), 2);
+        assert_eq!(chosen[0].uri.as_deref(), Some("sub-en.m3u8"));
+        assert_eq!(chosen[1].uri.as_deref(), Some("sub-id.m3u8"));
+    }
+
+    #[test]
+    fn merge_webvtt_segments_deduplicates_headers_and_cues_and_shifts_clips() {
+        let seg1 = "\u{feff}WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\nNOTE ignore me\n\n00:00:00.000 --> 00:00:02.000\nHello world\n\n00:00:02.000 --> 00:00:04.000\nOverlap line\n";
+        let seg2 = "WEBVTT\n\n00:00:02.000 --> 00:00:04.000\nOverlap line\n\n00:04.000 --> 00:06.000 align:center\nSecond line\n";
+        let merged = merge_webvtt_segments(&[seg1, seg2], 0.0, None);
+        assert_eq!(merged.matches("WEBVTT").count(), 1);
+        assert!(!merged.contains("X-TIMESTAMP-MAP"));
+        assert!(!merged.contains("NOTE ignore me"));
+        assert_eq!(merged.matches("Overlap line").count(), 1);
+        assert!(merged.contains("00:00:04.000 --> 00:00:06.000 align:center\nSecond line"));
+
+        let clipped = merge_webvtt_segments(&[seg1, seg2], 1.5, Some(5.0));
+        assert!(clipped.contains("00:00:00.000 --> 00:00:00.500\nHello world"));
+        assert!(clipped.contains("00:00:00.500 --> 00:00:02.500\nOverlap line"));
+        assert!(clipped.contains("00:00:02.500 --> 00:00:03.500 align:center\nSecond line"));
+    }
+
+    fn make_ts_packets(count: usize) -> Vec<u8> {
+        let mut out = vec![0u8; count * 188];
+        for i in 0..count {
+            let base = i * 188;
+            out[base] = 0x47;
+            out[base + 1] = 0x40;
+            out[base + 2] = 0x11;
+            out[base + 3] = 0x10 | ((i as u8) & 0x0F);
+        }
+        out
+    }
+
+    fn make_ftyp_box() -> Vec<u8> {
+        let mut out = Vec::with_capacity(24);
+        out.extend_from_slice(&24u32.to_be_bytes());
+        out.extend_from_slice(b"ftyp");
+        out.extend_from_slice(b"isom");
+        out.extend_from_slice(&512u32.to_be_bytes());
+        out.extend_from_slice(b"isommp41");
+        out
+    }
+
+    #[test]
+    fn detect_segment_payload_offset_strips_image_disguised_mpegts_and_fmp4() {
+        let ts = make_ts_packets(4);
+        let mut bmp = b"BM".to_vec();
+        bmp.resize(54, 0);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(64, 1);
+        let mut gif = b"GIF89a".to_vec();
+        gif.resize(32, 2);
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.resize(48, 3);
+        let mut webp = b"RIFF\x20\x00\x00\x00WEBP".to_vec();
+        webp.resize(40, 4);
+        let arbitrary = vec![0xAA; 17];
+
+        for prefix in [bmp.as_slice(), png.as_slice(), gif.as_slice(), jpeg.as_slice(), webp.as_slice(), arbitrary.as_slice()] {
+            let mut disguised = prefix.to_vec();
+            disguised.extend_from_slice(&ts);
+            let res = detect_segment_payload_offset(&disguised, disguised.len() as u64, false);
+            assert_eq!(res, (prefix.len(), SegmentFormat::MpegTs));
+        }
+
+        // 2-packet BMP-disguised MPEG-TS (exact 188-byte remainder)
+        let mut two_pkt = bmp.clone();
+        two_pkt.extend_from_slice(&make_ts_packets(2));
+        assert_eq!(
+            detect_segment_payload_offset(&two_pkt, two_pkt.len() as u64, false),
+            (bmp.len(), SegmentFormat::MpegTs)
+        );
+
+        // BMP prefix before fMP4 ftyp box
+        let mut disguised_fmp4 = bmp.clone();
+        disguised_fmp4.extend_from_slice(&make_ftyp_box());
+        assert_eq!(
+            detect_segment_payload_offset(&disguised_fmp4, disguised_fmp4.len() as u64, true),
+            (bmp.len(), SegmentFormat::Fmp4)
+        );
+        assert_eq!(
+            detect_segment_payload_offset(&disguised_fmp4, disguised_fmp4.len() as u64, false),
+            (bmp.len(), SegmentFormat::Fmp4)
+        );
+    }
+
+    #[test]
+    fn detect_segment_payload_offset_preserves_valid_ts_m2ts_fmp4_and_packed_audio() {
+        let ts = make_ts_packets(4);
+        assert_eq!(
+            detect_segment_payload_offset(&ts, ts.len() as u64, false),
+            (0, SegmentFormat::MpegTs)
+        );
+
+        let mut m2ts = vec![0u8; 192 * 3];
+        for i in 0..3 {
+            let base = i * 192 + 4;
+            m2ts[base] = 0x47;
+            m2ts[base + 1] = 0x40;
+            m2ts[base + 2] = 0x11;
+            m2ts[base + 3] = 0x10;
+        }
+        assert_eq!(
+            detect_segment_payload_offset(&m2ts, m2ts.len() as u64, false),
+            (0, SegmentFormat::MpegTs)
+        );
+
+        let fmp4 = make_ftyp_box();
+        assert_eq!(
+            detect_segment_payload_offset(&fmp4, fmp4.len() as u64, true),
+            (0, SegmentFormat::Fmp4)
+        );
+        assert_eq!(
+            detect_segment_payload_offset(&fmp4, fmp4.len() as u64, false),
+            (0, SegmentFormat::Fmp4)
+        );
+
+        let id3 = b"ID3\x04\x00\x00\x00\x00\x00\x10extra-audio-bytes";
+        assert_eq!(
+            detect_segment_payload_offset(id3, id3.len() as u64, false),
+            (0, SegmentFormat::Other)
+        );
+
+        let adts = &[0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC, 0x00];
+        assert_eq!(
+            detect_segment_payload_offset(adts, adts.len() as u64, false),
+            (0, SegmentFormat::Other)
+        );
+
+        let mp3 = &[0xFF, 0xFB, 0x90, 0x64, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(
+            detect_segment_payload_offset(mp3, mp3.len() as u64, false),
+            (0, SegmentFormat::Other)
+        );
+    }
+
+    #[test]
+    fn parse_ffmpeg_progress_micros_handles_valid_and_na_values() {
+        assert_eq!(parse_ffmpeg_progress_micros("out_time_us=1250000"), Some(1_250_000));
+        assert_eq!(parse_ffmpeg_progress_micros("out_time_ms=2500000"), Some(2_500_000));
+        assert_eq!(parse_ffmpeg_progress_micros("out_time_us=N/A"), None);
+        assert_eq!(parse_ffmpeg_progress_micros("out_time_us=-50"), None);
+        assert_eq!(parse_ffmpeg_progress_micros("frame=120"), None);
     }
 }

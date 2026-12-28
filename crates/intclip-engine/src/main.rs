@@ -1,10 +1,11 @@
 mod web;
 
 use intclip_core::{
-    CoreError, DEFAULT_FILENAME_TEMPLATE, DEFAULT_MAX_CONCURRENT_JOBS, DEFAULT_SPEED_LIMIT_KBPS,
-    FifoQueue, MAX_MAX_CONCURRENT_JOBS, MAX_SPEED_LIMIT_KBPS, MIN_MAX_CONCURRENT_JOBS,
-    NetworkRoute, OperationContext, OutputFormat, RoutingConfig, SourceAdapter,
-    is_valid_filename_template, render_filename_template, sanitize_filename_stem,
+    ClipRange, CoreError, DEFAULT_FILENAME_TEMPLATE, DEFAULT_MAX_CONCURRENT_JOBS,
+    DEFAULT_SPEED_LIMIT_KBPS, FifoQueue, MAX_MAX_CONCURRENT_JOBS, MAX_SPEED_LIMIT_KBPS,
+    MIN_MAX_CONCURRENT_JOBS, NetworkRoute, OperationContext, OutputFormat, RoutingConfig,
+    SourceAdapter, SubtitleMode, SubtitleOptions, is_valid_filename_template,
+    normalize_subtitle_languages, render_filename_template_with_clip, sanitize_filename_stem,
     unique_output_path,
 };
 use intclip_hls::{DownloadRequest, HlsAdapter};
@@ -25,7 +26,23 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const ENGINE_NAME: &str = "IntClip Rust Engine";
 const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 type Jobs = Arc<Mutex<HashMap<String, Value>>>;
-type Cancels = Arc<Mutex<HashMap<String, (u64, Arc<AtomicBool>)>>>;
+
+#[derive(Clone)]
+struct RunControl {
+    cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+}
+
+impl RunControl {
+    fn new() -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            pause: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+type Controls = Arc<Mutex<HashMap<String, (u64, RunControl)>>>;
 type SessionHeaders = HashMap<String, HeaderMap>;
 
 fn default_max_concurrent_jobs() -> usize {
@@ -47,6 +64,8 @@ struct StoredEngineConfig {
     speed_limit_kbps: u64,
     #[serde(default = "default_filename_template")]
     filename_template: String,
+    #[serde(default)]
+    proxy_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +75,119 @@ struct EngineSettings {
     max_concurrent_jobs: usize,
     speed_limit_kbps: u64,
     filename_template: String,
+    proxy_url: Option<String>,
+}
+
+#[derive(Clone)]
+struct ProxyAuth {
+    username: String,
+    password: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProxyStatus {
+    configured: bool,
+    source: &'static str,
+    env_override: Option<String>,
+}
+
+fn validate_saved_proxy_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Proxy URL cannot be empty.".to_owned());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "Proxy URL is invalid. Use http://, https://, socks5://, or socks5h:// with host:port.".to_owned())?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
+        return Err(
+            "Unsupported proxy scheme. Use http://, https://, socks5://, or socks5h://.".to_owned(),
+        );
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "Proxy URL in settings cannot contain embedded credentials. Store credentials in Windows Credential Manager instead."
+                .to_owned(),
+        );
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err("Proxy URL must include a hostname or IP address.".to_owned());
+    };
+    let Some(port) = parsed.port_or_known_default().filter(|p| *p > 0) else {
+        return Err("Proxy URL must include a valid port (1-65535).".to_owned());
+    };
+    if (!parsed.path().is_empty() && parsed.path() != "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("Proxy URL must not include a path, query string, or fragment.".to_owned());
+    }
+    Ok(format!("{scheme}://{host}:{port}"))
+}
+
+fn redact_proxy_url(raw: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
+        return None;
+    }
+    let host = parsed.host_str().filter(|h| !h.is_empty())?;
+    let port = parsed.port_or_known_default().filter(|p| *p > 0)?;
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+fn resolve_proxy_with(
+    env_var: Option<&str>,
+    saved_url: Option<&str>,
+    auth: Option<&ProxyAuth>,
+) -> Result<(Option<String>, ProxyStatus), String> {
+    if let Some(env_raw) = env_var.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = reqwest::Url::parse(env_raw)
+            .map_err(|_| "Invalid proxy URL in HLS_PROXY_URL environment variable.".to_owned())?;
+        if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h")
+            || parsed.host_str().is_none_or(str::is_empty)
+            || parsed.port_or_known_default().is_none_or(|p| p == 0)
+        {
+            return Err("Invalid proxy URL in HLS_PROXY_URL environment variable.".to_owned());
+        }
+        return Ok((
+            Some(env_raw.to_owned()),
+            ProxyStatus {
+                configured: true,
+                source: "env",
+                env_override: redact_proxy_url(env_raw),
+            },
+        ));
+    }
+
+    if let Some(saved_raw) = saved_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = validate_saved_proxy_url(saved_raw)?;
+        let mut parsed = reqwest::Url::parse(&normalized)
+            .map_err(|_| "Saved proxy URL is invalid.".to_owned())?;
+        if let Some(creds) = auth {
+            if !creds.username.is_empty() {
+                let _ = parsed.set_username(&creds.username);
+                let _ = parsed.set_password(Some(&creds.password));
+            }
+        }
+        return Ok((
+            Some(parsed.to_string()),
+            ProxyStatus {
+                configured: true,
+                source: "settings",
+                env_override: None,
+            },
+        ));
+    }
+
+    Ok((
+        None,
+        ProxyStatus {
+            configured: false,
+            source: "unconfigured",
+            env_override: None,
+        },
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -68,13 +200,16 @@ struct DownloadParams {
     file_name: String,
     output_dir: Option<PathBuf>,
     browser_headers: SessionHeaders,
+    prior_elapsed_ms: u64,
+    clip: Option<ClipRange>,
+    subtitles: Option<SubtitleOptions>,
 }
 
 struct PendingTask {
     job_id: String,
     run_id: u64,
     params: DownloadParams,
-    cancel: Arc<AtomicBool>,
+    control: RunControl,
 }
 
 struct SchedulerState {
@@ -130,7 +265,7 @@ impl EventHub {
 
 struct App {
     jobs: Jobs,
-    cancels: Cancels,
+    controls: Controls,
     scheduler: Mutex<SchedulerState>,
     next_run_id: AtomicU64,
     job_run_ids: Mutex<HashMap<String, u64>>,
@@ -141,6 +276,7 @@ struct App {
     job_dir: PathBuf,
     default_output_dir: PathBuf,
     settings: RwLock<EngineSettings>,
+    proxy_auth: RwLock<Option<ProxyAuth>>,
     events: EventHub,
     api_token: String,
     require_token: bool,
@@ -329,6 +465,13 @@ fn authorize_request<'a>(
     if method == "GET" && path == "/health" {
         return Ok(cors_origin);
     }
+    if path == "/proxy-auth" {
+        return if has_valid_token {
+            Ok(cors_origin)
+        } else {
+            Err((401, "Authentication required."))
+        };
+    }
     let authorized = if require_token {
         has_valid_token
     } else {
@@ -348,14 +491,57 @@ impl App {
         self.settings.read().unwrap().output_dir.clone()
     }
 
+    fn proxy_status(&self) -> ProxyStatus {
+        let env_var = std::env::var("HLS_PROXY_URL").ok();
+        let saved = self.settings.read().unwrap().proxy_url.clone();
+        match resolve_proxy_with(env_var.as_deref(), saved.as_deref(), None) {
+            Ok((_, status)) => status,
+            Err(_) => {
+                let source = if env_var.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    "env"
+                } else if saved.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    "settings"
+                } else {
+                    "unconfigured"
+                };
+                ProxyStatus {
+                    configured: false,
+                    source,
+                    env_override: env_var.as_deref().and_then(redact_proxy_url),
+                }
+            }
+        }
+    }
+
+    fn effective_proxy_url(&self) -> Result<Option<String>, String> {
+        let env_var = std::env::var("HLS_PROXY_URL").ok();
+        let saved = self.settings.read().unwrap().proxy_url.clone();
+        let auth = self.proxy_auth.read().unwrap().clone();
+        let (url, _) = resolve_proxy_with(env_var.as_deref(), saved.as_deref(), auth.as_ref())?;
+        Ok(url)
+    }
+
+    fn has_proxy_auth(&self) -> bool {
+        self.proxy_auth.read().unwrap().is_some()
+    }
+
     fn settings_snapshot(&self) -> Value {
-        let s = self.settings.read().unwrap();
+        let s = self.settings.read().unwrap().clone();
+        let status = self.proxy_status();
+        let (partial_bytes, partial_count, _) = partial_cache_stats(self);
         json!({
             "outputDir": s.output_dir.to_string_lossy(),
             "defaultOutputDir": self.default_output_dir.to_string_lossy(),
             "maxConcurrentJobs": s.max_concurrent_jobs,
             "speedLimitKBps": s.speed_limit_kbps,
-            "filenameTemplate": s.filename_template
+            "filenameTemplate": s.filename_template,
+            "partialCacheBytes": partial_bytes,
+            "partialCacheCount": partial_count,
+            "proxyUrl": s.proxy_url,
+            "proxyConfigured": status.configured,
+            "proxySource": status.source,
+            "proxyEnvOverride": status.env_override,
+            "proxyAuthConfigured": self.has_proxy_auth()
         })
     }
 
@@ -416,20 +602,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &legacy_dir,
     )?);
     if std::env::var("INTCLIP_WATCH_PARENT_STDIN").is_ok_and(|v| v == "1") {
-        let cancels = Arc::clone(&app.cancels);
+        let controls = Arc::clone(&app.controls);
         std::thread::spawn(move || {
             let mut stdin = std::io::stdin();
             let mut buf = [0u8; 64];
             loop {
                 match stdin.read(&mut buf) {
                     Ok(0) | Err(_) => {
-                        eprintln!("[engine] parent desktop exited; shutting down");
-                        if let Ok(map) = cancels.lock() {
-                            for (_, flag) in map.values() {
-                                flag.store(true, Ordering::Relaxed);
+                        eprintln!("[engine] parent desktop exited; pausing active runs and shutting down");
+                        if let Ok(map) = controls.lock() {
+                            for (_, ctrl) in map.values() {
+                                ctrl.pause.store(true, Ordering::Relaxed);
                             }
                         }
-                        std::thread::sleep(Duration::from_millis(150));
+                        std::thread::sleep(Duration::from_millis(250));
                         std::process::exit(0);
                     }
                     Ok(_) => continue,
@@ -478,6 +664,160 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn partial_root(data_dir: &Path) -> PathBuf {
+    data_dir.join(".partial")
+}
+
+fn job_partial_dir(data_dir: &Path, job_id: &str) -> PathBuf {
+    partial_root(data_dir).join(job_id)
+}
+
+fn has_partial_files(data_dir: &Path, job_id: &str) -> bool {
+    if !valid_id(job_id) {
+        return false;
+    }
+    let dir = job_partial_dir(data_dir, job_id);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| entry.path().is_file())
+}
+
+fn cleanup_job_partial_dir(data_dir: &Path, job_id: &str) {
+    if !valid_id(job_id) {
+        return;
+    }
+    let dir = job_partial_dir(data_dir, job_id);
+    if dir.exists() {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            }
+        }
+    }
+    total
+}
+
+fn partial_cache_stats(app: &App) -> (u64, usize, usize) {
+    let root = partial_root(&app.data_dir);
+    let Ok(entries) = fs::read_dir(root) else {
+        return (0, 0, 0);
+    };
+    let active_ids: HashSet<String> = app
+        .jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, job)| {
+            !matches!(
+                job["status"].as_str(),
+                Some("completed" | "error" | "cancelled" | "paused")
+            )
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut total_bytes = 0u64;
+    let mut count = 0usize;
+    let mut active_count = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if active_ids.contains(&id) {
+            active_count += 1;
+        }
+        let size = dir_size_bytes(&path);
+        total_bytes = total_bytes.saturating_add(size);
+        count += 1;
+    }
+    (total_bytes, count, active_count)
+}
+
+fn clear_partial_cache(app: &Arc<App>) -> Value {
+    let root = partial_root(&app.data_dir);
+    let active_ids: HashSet<String> = app
+        .jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, job)| {
+            !matches!(
+                job["status"].as_str(),
+                Some("completed" | "error" | "cancelled" | "paused")
+            )
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut removed_entries = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut removed_ids = Vec::new();
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if active_ids.contains(&id) {
+                continue;
+            }
+            let size = dir_size_bytes(&path);
+            if fs::remove_dir_all(&path).is_ok() {
+                removed_entries += 1;
+                freed_bytes = freed_bytes.saturating_add(size);
+                removed_ids.push(id);
+            }
+        }
+    }
+    if !removed_ids.is_empty() {
+        let mut jobs = app.jobs.lock().unwrap();
+        let mut changed = false;
+        let now_ts = now();
+        for id in &removed_ids {
+            if let Some(job) = jobs.get_mut(id) {
+                if job["status"] == "paused" {
+                    job["progress"] = json!(0);
+                    job["downloadedBytes"] = json!(0);
+                    job["completedSegments"] = json!(0);
+                    job["totalSegments"] = json!(0);
+                    job["speedBytesPerSec"] = json!(0);
+                    job["elapsedMs"] = json!(0);
+                    job["updatedAt"] = json!(now_ts);
+                    let _ = persist(&app.job_dir, job);
+                    changed = true;
+                }
+            }
+        }
+        drop(jobs);
+        if changed {
+            app.notify_jobs();
+        }
+    }
+    let (partial_bytes, partial_count, _) = partial_cache_stats(app);
+    json!({
+        "ok": true,
+        "removedEntries": removed_entries,
+        "freedBytes": freed_bytes,
+        "partialCacheBytes": partial_bytes,
+        "partialCacheCount": partial_count
+    })
+}
+
 fn load_app(
     data_dir: PathBuf,
     job_dir: PathBuf,
@@ -486,11 +826,27 @@ fn load_app(
     legacy_dir: &Path,
 ) -> Result<App, Box<dyn std::error::Error>> {
     let mut jobs = HashMap::new();
-    restore_records(&job_dir, legacy_dir, &mut jobs)?;
+    restore_records(&data_dir, &job_dir, legacy_dir, &mut jobs)?;
+    let mut reserved_outputs = HashSet::new();
+    for job in jobs.values() {
+        if job["status"] == "paused" {
+            if let Some(key) = job["reservationKey"].as_str().filter(|s| !s.is_empty()) {
+                reserved_outputs.insert(key.to_owned());
+            } else if let Some(file_name) = job["fileName"].as_str().filter(|s| !s.is_empty()) {
+                let dir = job["outputDir"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| settings.output_dir.clone());
+                reserved_outputs.insert(reservation_key(&dir, file_name));
+            }
+        }
+    }
     let max_concurrent = settings.max_concurrent_jobs;
     Ok(App {
         jobs: Arc::new(Mutex::new(jobs)),
-        cancels: Arc::new(Mutex::new(HashMap::new())),
+        controls: Arc::new(Mutex::new(HashMap::new())),
         scheduler: Mutex::new(SchedulerState {
             queue: FifoQueue::new(max_concurrent),
             pending_tasks: HashMap::new(),
@@ -498,12 +854,13 @@ fn load_app(
         next_run_id: AtomicU64::new(1),
         job_run_ids: Mutex::new(HashMap::new()),
         session_headers: Mutex::new(HashMap::new()),
-        reserved_outputs: Mutex::new(HashSet::new()),
+        reserved_outputs: Mutex::new(reserved_outputs),
         thumbnails: Mutex::new(HashMap::new()),
         data_dir,
         job_dir,
         default_output_dir,
         settings: RwLock::new(settings),
+        proxy_auth: RwLock::new(None),
         events: EventHub::new(),
         api_token: generate_session_token(),
         require_token: std::env::var("INTCLIP_REQUIRE_TOKEN").is_ok_and(|v| v == "1"),
@@ -542,6 +899,10 @@ fn load_engine_config(data_dir: &Path, default_output_dir: &Path) -> EngineSetti
                 } else {
                     DEFAULT_FILENAME_TEMPLATE.to_owned()
                 },
+                proxy_url: cfg
+                    .proxy_url
+                    .as_deref()
+                    .and_then(|raw| validate_saved_proxy_url(raw).ok()),
             }
         }
         None => EngineSettings {
@@ -550,6 +911,7 @@ fn load_engine_config(data_dir: &Path, default_output_dir: &Path) -> EngineSetti
             max_concurrent_jobs: DEFAULT_MAX_CONCURRENT_JOBS,
             speed_limit_kbps: DEFAULT_SPEED_LIMIT_KBPS,
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
+            proxy_url: None,
         },
     }
 }
@@ -570,6 +932,10 @@ fn save_engine_config(data_dir: &Path, settings: &EngineSettings) -> std::io::Re
         } else {
             DEFAULT_FILENAME_TEMPLATE.to_owned()
         },
+        proxy_url: settings
+            .proxy_url
+            .as_deref()
+            .and_then(|raw| validate_saved_proxy_url(raw).ok()),
     };
     let payload = serde_json::to_string(&stored)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
@@ -591,6 +957,7 @@ fn save_engine_config(data_dir: &Path, settings: &EngineSettings) -> std::io::Re
 }
 
 fn restore_records(
+    data_dir: &Path,
     job_dir: &Path,
     legacy_dir: &Path,
     jobs: &mut HashMap<String, Value>,
@@ -647,21 +1014,44 @@ fn restore_records(
                     job["output"] = json!({"path":candidate.to_string_lossy(),"sizeBytes":size});
                 }
             }
-            if let Some(status) = job["status"].as_str() {
-                if !matches!(status, "completed" | "error" | "cancelled") {
-                    job["status"] = json!("error");
-                    job["phase"] = json!("error");
-                    job["error"] = json!("Engine restarted; this download could not be resumed.");
-                    job["finishedAt"] = json!(now());
-                    job["updatedAt"] = json!(now());
+            let mut needs_persist = legacy;
+            if let Some(status) = job["status"].as_str().map(str::to_owned) {
+                match status.as_str() {
+                    "completed" | "cancelled" => {
+                        cleanup_job_partial_dir(data_dir, &id);
+                    }
+                    "error" => {}
+                    "paused" => {
+                        job["phase"] = json!("paused");
+                        job["speedBytesPerSec"] = json!(0);
+                        job["error"] = Value::Null;
+                        job["finishedAt"] = Value::Null;
+                    }
+                    _ => {
+                        let has_source = job["sourceUrl"]
+                            .as_str()
+                            .is_some_and(|u| !u.trim().is_empty());
+                        if has_source && has_partial_files(data_dir, &id) {
+                            job["status"] = json!("paused");
+                            job["phase"] = json!("paused");
+                            job["speedBytesPerSec"] = json!(0);
+                            job["error"] = Value::Null;
+                            job["finishedAt"] = Value::Null;
+                            job["updatedAt"] = json!(now());
+                            needs_persist = true;
+                        } else {
+                            job["status"] = json!("error");
+                            job["phase"] = json!("error");
+                            job["error"] = json!("Engine restarted; this download could not be resumed.");
+                            job["finishedAt"] = json!(now());
+                            job["updatedAt"] = json!(now());
+                            needs_persist = true;
+                        }
+                    }
                 }
             }
-            if legacy {
-                // Persist the validated copy; source JSON and media remain available for rollback.
-                persist(job_dir, &job)?;
-            } else if job["status"] == "error"
-                && job["error"] == "Engine restarted; this download could not be resumed."
-            {
+            if needs_persist {
+                // Persist validated/migrated copy; source JSON and media remain available.
                 persist(job_dir, &job)?;
             }
             jobs.insert(id, job);
@@ -758,6 +1148,7 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
     }
     if method == "GET" && path == "/health" {
         let ffmpeg = web::resolve_ffmpeg();
+        let proxy_status = app.proxy_status();
         return response(
             &mut stream,
             200,
@@ -767,7 +1158,8 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
                 "runtime": "rust",
                 "engine": ENGINE_NAME,
                 "version": ENGINE_VERSION,
-                "proxyConfigured": std::env::var("HLS_PROXY_URL").is_ok(),
+                "proxyConfigured": proxy_status.configured,
+                "proxySource": proxy_status.source,
                 "ytdlpAvailable": web::find_ytdlp().is_some(),
                 "ffmpegAvailable": ffmpeg.is_some(),
                 "ffmpegSource": ffmpeg.as_ref().map_or(web::ToolSource::Missing, |t| t.source).as_str(),
@@ -785,6 +1177,13 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
     if method == "POST" && path == "/settings" {
         return update_settings(&mut stream, &payload, &app);
     }
+    if method == "POST" && path == "/proxy-auth" {
+        return update_proxy_auth(&mut stream, &payload, &app);
+    }
+    if method == "POST" && path == "/partial-cache/clear" {
+        let result = clear_partial_cache(&app);
+        return response(&mut stream, 200, result);
+    }
     if method == "GET" && path == "/events" {
         return serve_events(stream, &app);
     }
@@ -798,13 +1197,16 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
             .unwrap_or("")
             .split('&')
             .any(|part| part == "proxy=1");
-        return ip_check(&mut stream, use_proxy);
+        return ip_check(&mut stream, use_proxy, &app);
     }
     if method == "POST" && path == "/qualities" {
-        return qualities(&mut stream, &payload);
+        return qualities(&mut stream, &payload, &app);
+    }
+    if method == "POST" && path == "/playlist" {
+        return playlist(&mut stream, &payload, &app);
     }
     if method == "POST" && path == "/thumbnail" {
-        return thumbnail(&mut stream, &payload);
+        return thumbnail(&mut stream, &payload, &app);
     }
     if method == "POST" && path == "/download" {
         return start_download(&mut stream, &payload, &app);
@@ -812,6 +1214,16 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
     if let Some(id) = path.strip_prefix("/jobs/") {
         if !valid_id(id.split('/').next().unwrap_or("")) {
             return response(&mut stream, 404, json!({"error":"Job tidak ditemukan."}));
+        }
+        if let Some(id) = id.strip_suffix("/pause") {
+            if method == "POST" {
+                return pause_job(&mut stream, id, &app);
+            }
+        }
+        if let Some(id) = id.strip_suffix("/resume") {
+            if method == "POST" {
+                return resume_job(&mut stream, id, &payload, &app);
+            }
         }
         if let Some(id) = id.strip_suffix("/cancel") {
             if method == "POST" {
@@ -869,9 +1281,9 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
     response(&mut stream, 404, json!({"error":"Not found"}))
 }
 
-fn context(use_proxy: bool, concurrency: usize) -> Result<OperationContext, String> {
+fn context(app: &App, use_proxy: bool, concurrency: usize) -> Result<OperationContext, String> {
     let proxy_url = if use_proxy {
-        Some(std::env::var("HLS_PROXY_URL").unwrap_or_default())
+        Some(app.effective_proxy_url()?.unwrap_or_default())
     } else {
         None
     };
@@ -933,14 +1345,15 @@ fn browser_headers(p: &Value) -> HashMap<String, HeaderMap> {
     }
     result
 }
-fn request_client(use_proxy: bool, timeout: u64) -> Result<Client, String> {
+fn request_client(app: &App, use_proxy: bool, timeout: u64) -> Result<Client, String> {
     let mut b = Client::builder()
         .timeout(Duration::from_secs(timeout))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::limited(10));
     if use_proxy {
-        let p = std::env::var("HLS_PROXY_URL")
-            .map_err(|_| "Proxy mode dipilih, tetapi HLS_PROXY_URL belum dikonfigurasi.")?;
+        let p = app
+            .effective_proxy_url()?
+            .ok_or("Proxy mode dipilih, tetapi HLS_PROXY_URL belum dikonfigurasi.")?;
         b = b.proxy(reqwest::Proxy::all(p).map_err(|_| "Proxy URL tidak valid.")?);
     }
     b.build()
@@ -950,9 +1363,10 @@ fn fetch_playlist(
     url: &str,
     use_proxy: bool,
     browser_headers: &HashMap<String, HeaderMap>,
+    app: &App,
 ) -> Result<(String, String), String> {
     validate_url(url)?;
-    let client = request_client(use_proxy, 30)?;
+    let client = request_client(app, use_proxy, 30)?;
     let res = client
         .get(url)
         .headers(
@@ -996,28 +1410,78 @@ fn network_error(e: &reqwest::Error) -> String {
         "Network request failed.".into()
     }
 }
-fn inspect_hls_text(text: &str, use_proxy: bool) -> Result<(Vec<Value>, String), String> {
-    let ctx = context(use_proxy, 8)?;
-    let mut qualities = match HlsAdapter.inspect(text, &ctx).map_err(|e| e.message())? {
-        intclip_hls::Inspection::Master { qualities, .. } => qualities
-            .into_iter()
-            .map(|q| {
-                json!({
-                    "id": q.id,
-                    "label": q.label,
-                    "bandwidth": q.bandwidth.unwrap_or(0),
-                    "width": q.width.unwrap_or(0),
-                    "height": q.height.unwrap_or(0)
+fn inspect_hls_text(
+    text: &str,
+    base_url: &str,
+    use_proxy: bool,
+    headers: &HashMap<String, HeaderMap>,
+    app: &App,
+) -> Result<(Vec<Value>, String, Option<f64>, Vec<Value>), String> {
+    let ctx = context(app, use_proxy, 8)?;
+    let parsed = HlsAdapter.inspect(text, &ctx).map_err(|e| e.message())?;
+    let mut duration_secs: Option<f64> = None;
+    let mut subtitles: Vec<Value> = Vec::new();
+    let mut qualities = match parsed {
+        intclip_hls::Inspection::Master {
+            qualities,
+            subtitle_renditions,
+            ..
+        } => {
+            if let Some(first) = qualities.first() {
+                if let Ok(base) = reqwest::Url::parse(base_url) {
+                    if let Ok(variant_url) = base.join(&first.uri) {
+                        if let Ok((variant_text, _)) =
+                            fetch_playlist(variant_url.as_str(), use_proxy, headers, app)
+                        {
+                            if let Ok(intclip_hls::Inspection::Media(media)) =
+                                HlsAdapter.inspect(&variant_text, &ctx)
+                            {
+                                duration_secs = media.total_duration_seconds();
+                            }
+                        }
+                    }
+                }
+            }
+            let mut seen_sub_langs = HashSet::new();
+            for sub in subtitle_renditions {
+                if sub.uri.is_none() {
+                    continue;
+                }
+                let lang = sub.effective_lang();
+                if !seen_sub_langs.insert(lang.to_ascii_lowercase()) {
+                    continue;
+                }
+                subtitles.push(json!({
+                    "lang": lang,
+                    "label": sub.display_label(),
+                    "source": "hls",
+                    "isDefault": sub.is_default,
+                    "forced": sub.forced
+                }));
+            }
+            qualities
+                .into_iter()
+                .map(|q| {
+                    json!({
+                        "id": q.id,
+                        "label": q.label,
+                        "bandwidth": q.bandwidth.unwrap_or(0),
+                        "width": q.width.unwrap_or(0),
+                        "height": q.height.unwrap_or(0)
+                    })
                 })
-            })
-            .collect::<Vec<_>>(),
-        intclip_hls::Inspection::Media(_) => vec![json!({
-            "id": "source",
-            "label": "Source playlist quality",
-            "bandwidth": 0,
-            "width": 0,
-            "height": 0
-        })],
+                .collect::<Vec<_>>()
+        }
+        intclip_hls::Inspection::Media(media) => {
+            duration_secs = media.total_duration_seconds();
+            vec![json!({
+                "id": "source",
+                "label": "Source playlist quality",
+                "bandwidth": 0,
+                "width": 0,
+                "height": 0
+            })]
+        }
     };
     let selected = qualities
         .first()
@@ -1040,10 +1504,10 @@ fn inspect_hls_text(text: &str, use_proxy: bool) -> Result<(Vec<Value>, String),
         "height": 0,
         "format": "mp3"
     }));
-    Ok((qualities, selected))
+    Ok((qualities, selected, duration_secs, subtitles))
 }
 
-fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
+fn qualities(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()> {
     let Some(url) = p["url"].as_str() else {
         return response(
             stream,
@@ -1056,39 +1520,53 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
     }
     let use_proxy = p["useProxy"].as_bool().unwrap_or(false);
     let headers = browser_headers(p);
-    let proxy_url = std::env::var("HLS_PROXY_URL").ok();
+    let proxy_url = if use_proxy {
+        match app.effective_proxy_url() {
+            Ok(val) => val,
+            Err(e) => return response(stream, 400, json!({"error": e})),
+        }
+    } else {
+        None
+    };
 
     let result: Result<Value, String> = (|| {
         if web::is_m3u8_url(url) {
-            let (text, final_url) = fetch_playlist(url, use_proxy, &headers)?;
-            let (q, selected) = inspect_hls_text(&text, use_proxy)?;
+            let (text, final_url) = fetch_playlist(url, use_proxy, &headers, app)?;
+            let (q, selected, duration_secs, subtitles) =
+                inspect_hls_text(&text, &final_url, use_proxy, &headers, app)?;
             return Ok(json!({
                 "sourceType": "hls",
                 "resolvedUrl": final_url,
+                "durationSecs": duration_secs,
                 "qualities": q,
-                "selectedId": selected
+                "selectedId": selected,
+                "subtitles": subtitles
             }));
         }
 
         let try_html_or_hls = |fallback_err: Option<String>| -> Result<Value, String> {
-            let (text, final_url) = match fetch_playlist(url, use_proxy, &headers) {
+            let (text, final_url) = match fetch_playlist(url, use_proxy, &headers, app) {
                 Ok(v) => v,
                 Err(e) => return Err(fallback_err.unwrap_or(e)),
             };
             if web::is_hls_body(&text) {
-                let (q, selected) = inspect_hls_text(&text, use_proxy)?;
+                let (q, selected, duration_secs, subtitles) =
+                    inspect_hls_text(&text, &final_url, use_proxy, &headers, app)?;
                 return Ok(json!({
                     "sourceType": "hls",
                     "resolvedUrl": final_url,
+                    "durationSecs": duration_secs,
                     "qualities": q,
-                    "selectedId": selected
+                    "selectedId": selected,
+                    "subtitles": subtitles
                 }));
             }
             if let Some(found) = web::extract_hls_from_html(&text, &final_url) {
-                let (hls_text, resolved) = fetch_playlist(&found.m3u8_url, use_proxy, &headers)?;
-                let (q, selected) = inspect_hls_text(&hls_text, use_proxy)?;
+                let (hls_text, resolved) = fetch_playlist(&found.m3u8_url, use_proxy, &headers, app)?;
+                let (q, selected, duration_secs, subtitles) =
+                    inspect_hls_text(&hls_text, &resolved, use_proxy, &headers, app)?;
                 let thumbnail = found.poster_url.as_deref().and_then(|poster| {
-                    let client = request_client(use_proxy, 10).ok()?;
+                    let client = request_client(app, use_proxy, 10).ok()?;
                     web::fetch_thumbnail_data_url(&client, poster)
                 });
                 return Ok(json!({
@@ -1096,8 +1574,10 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
                     "resolvedUrl": resolved,
                     "title": found.title,
                     "thumbnail": thumbnail,
+                    "durationSecs": duration_secs,
                     "qualities": q,
-                    "selectedId": selected
+                    "selectedId": selected,
+                    "subtitles": subtitles
                 }));
             }
             Err(fallback_err.unwrap_or_else(|| {
@@ -1106,7 +1586,7 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
         };
 
         if web::find_ytdlp().is_some() {
-            let client = request_client(use_proxy, 15)?;
+            let client = request_client(app, use_proxy, 15)?;
             match web::inspect_ytdlp(url, use_proxy, proxy_url.as_deref(), &client) {
                 Ok(info) => {
                     return Ok(json!({
@@ -1117,7 +1597,8 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
                         "extractor": info.extractor,
                         "durationSecs": info.duration_secs,
                         "qualities": info.qualities,
-                        "selectedId": info.selected_id
+                        "selectedId": info.selected_id,
+                        "subtitles": info.subtitles
                     }));
                 }
                 Err(ytdlp_err) => try_html_or_hls(Some(ytdlp_err)),
@@ -1132,7 +1613,73 @@ fn qualities(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
         Err(e) => response(stream, 400, json!({"error":e})),
     }
 }
-fn thumbnail(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
+fn resolve_playlist_request(p: &Value, app: &App) -> Result<Value, String> {
+    let url = p["url"]
+        .as_str()
+        .ok_or("URL sumber harus HTTP/HTTPS tanpa kredensial tertanam.")?;
+    validate_url(url)?;
+    let use_proxy = p["useProxy"].as_bool().unwrap_or(false);
+    let _ = context(app, use_proxy, 1)?;
+    let offset = p["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = p["limit"]
+        .as_u64()
+        .map(|v| v as usize)
+        .unwrap_or(web::DEFAULT_PLAYLIST_LIMIT)
+        .clamp(1, web::MAX_PLAYLIST_LIMIT);
+    let proxy_url = if use_proxy {
+        app.effective_proxy_url()?
+    } else {
+        None
+    };
+    let inspected =
+        web::inspect_ytdlp_playlist(url, offset, limit, use_proxy, proxy_url.as_deref())?;
+    let entries: Vec<Value> = inspected
+        .entries
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "index": entry.index,
+                "title": entry.title,
+                "url": entry.url,
+                "durationSeconds": entry.duration_secs,
+                "thumbnailUrl": entry.thumbnail_url
+            })
+        })
+        .collect();
+    Ok(json!({
+        "title": inspected.title,
+        "extractor": inspected.extractor,
+        "totalCount": inspected.total_count,
+        "offset": inspected.offset,
+        "limit": inspected.limit,
+        "nextOffset": inspected.next_offset,
+        "hasMore": inspected.has_more,
+        "skippedCount": inspected.skipped_count,
+        "entries": entries
+    }))
+}
+
+fn playlist(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()> {
+    match resolve_playlist_request(p, app) {
+        Ok(payload) => response(stream, 200, payload),
+        Err(e) => response(stream, 400, json!({ "error": e })),
+    }
+}
+
+fn thumbnail(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()> {
+    let proxy = p["useProxy"].as_bool().unwrap_or(false);
+    if let Some(image_url) = p["imageUrl"].as_str() {
+        if let Err(e) = validate_url(image_url) {
+            return response(stream, 400, json!({"error": e}));
+        }
+        let result = context(app, proxy, 1)
+            .and_then(|_| request_client(app, proxy, 8))
+            .map(|client| web::fetch_thumbnail_data_url(&client, image_url));
+        return match result {
+            Ok(t) => response(stream, 200, json!({"thumbnail": t})),
+            Err(e) => response(stream, 400, json!({"error": e})),
+        };
+    }
     let Some(url) = p["url"].as_str() else {
         return response(
             stream,
@@ -1140,8 +1687,7 @@ fn thumbnail(stream: &mut TcpStream, p: &Value) -> std::io::Result<()> {
             json!({"error":"URL sumber harus HTTP/HTTPS tanpa kredensial tertanam."}),
         );
     };
-    let proxy = p["useProxy"].as_bool().unwrap_or(false);
-    let result = context(proxy, 8)
+    let result = context(app, proxy, 8)
         .map_err(|e| e)
         .and_then(|ctx| {
             HlsAdapter
@@ -1167,9 +1713,9 @@ fn is_current_run(app: &App, job_id: &str, run_id: u64) -> bool {
 fn enqueue_task(app: &Arc<App>, task: PendingTask) {
     let job_id = task.job_id.clone();
     let run_id = task.run_id;
-    let cancel = Arc::clone(&task.cancel);
+    let control = task.control.clone();
     app.job_run_ids.lock().unwrap().insert(job_id.clone(), run_id);
-    app.cancels.lock().unwrap().insert(job_id.clone(), (run_id, cancel));
+    app.controls.lock().unwrap().insert(job_id.clone(), (run_id, control));
     {
         let mut sched = app.scheduler.lock().unwrap();
         sched.pending_tasks.insert(run_id, task);
@@ -1196,7 +1742,9 @@ fn dispatch_queued_with(
                 sched.queue.finish(run_id);
                 continue;
             };
-            if task.cancel.load(Ordering::Relaxed) {
+            if task.control.cancel.load(Ordering::Relaxed)
+                || task.control.pause.load(Ordering::Relaxed)
+            {
                 sched.queue.finish(run_id);
                 continue;
             }
@@ -1204,7 +1752,8 @@ fn dispatch_queued_with(
         }
     }
     for task in to_launch {
-        let started_at = now();
+        let now_ts = now();
+        let started_at = now_ts.saturating_sub(task.params.prior_elapsed_ms);
         let mut notified = false;
         {
             let mut jobs = app.jobs.lock().unwrap();
@@ -1212,12 +1761,12 @@ fn dispatch_queued_with(
                 if let Some(job) = jobs.get_mut(&task.job_id) {
                     if !matches!(
                         job["status"].as_str(),
-                        Some("completed" | "error" | "cancelled")
+                        Some("completed" | "error" | "cancelled" | "paused")
                     ) {
                         job["status"] = json!("downloading_playlist");
                         job["phase"] = json!("downloading_playlist");
                         job["startedAt"] = json!(started_at);
-                        job["updatedAt"] = json!(started_at);
+                        job["updatedAt"] = json!(now_ts);
                         let _ = persist(&app.job_dir, job);
                         notified = true;
                     }
@@ -1240,15 +1789,23 @@ fn finish_run(app: &Arc<App>, job_id: &str, run_id: u64) {
         sched.pending_tasks.remove(&run_id);
     }
     {
-        let mut cancels = app.cancels.lock().unwrap();
-        if cancels
+        let mut controls = app.controls.lock().unwrap();
+        if controls
             .get(job_id)
             .is_some_and(|(active_run_id, _)| *active_run_id == run_id)
         {
-            cancels.remove(job_id);
+            controls.remove(job_id);
         }
     }
-    release_job_reservation(app, job_id);
+    let is_paused = app
+        .jobs
+        .lock()
+        .unwrap()
+        .get(job_id)
+        .is_some_and(|j| j["status"] == "paused");
+    if !is_paused {
+        release_job_reservation(app, job_id);
+    }
     dispatch_queued(app);
 }
 
@@ -1334,6 +1891,89 @@ fn release_job_reservation(app: &App, job_id: &str) {
     }
 }
 
+fn parse_optional_seconds(value: Option<&Value>, label: &str) -> Result<Option<f64>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(num)) => num
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("{label} must be a finite number.")),
+        Some(_) => Err(format!("{label} must be a number or null.")),
+    }
+}
+
+fn parse_clip_range_from_payload(p: &Value) -> Result<Option<ClipRange>, String> {
+    let start_seconds = parse_optional_seconds(p.get("clipStartSeconds"), "clipStartSeconds")?;
+    let end_seconds = parse_optional_seconds(p.get("clipEndSeconds"), "clipEndSeconds")?;
+    let accurate = p.get("clipAccurate").and_then(Value::as_bool).unwrap_or(false);
+    let duration_secs = parse_optional_seconds(p.get("durationSecs"), "durationSecs")
+        .ok()
+        .flatten();
+    ClipRange {
+        start_seconds,
+        end_seconds,
+        accurate,
+    }
+    .validate(duration_secs)
+}
+
+fn clip_range_from_job(job: &Value) -> Option<ClipRange> {
+    let start_seconds = job["clipStartSeconds"].as_f64();
+    let end_seconds = job["clipEndSeconds"].as_f64();
+    let accurate = job["clipAccurate"].as_bool().unwrap_or(false);
+    ClipRange {
+        start_seconds,
+        end_seconds,
+        accurate,
+    }
+    .validate(None)
+    .ok()
+    .flatten()
+}
+
+fn parse_subtitle_options_from_payload(p: &Value) -> Result<Option<SubtitleOptions>, String> {
+    let mode = match p.get("subtitleMode") {
+        None | Some(Value::Null) => SubtitleMode::None,
+        Some(Value::String(raw)) => SubtitleMode::parse(raw)?,
+        Some(_) => return Err("subtitleMode must be a string.".into()),
+    };
+    let raw_langs: Vec<String> = match p.get("subtitleLanguages") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Some(_) => return Err("subtitleLanguages must be an array of strings.".into()),
+    };
+    let languages = normalize_subtitle_languages(&raw_langs)?;
+    let opts = SubtitleOptions { mode, languages };
+    if opts.is_active() {
+        Ok(Some(opts))
+    } else {
+        Ok(None)
+    }
+}
+
+fn subtitle_options_from_job(job: &Value) -> Option<SubtitleOptions> {
+    let mode = job["subtitleMode"]
+        .as_str()
+        .and_then(|s| SubtitleMode::parse(s).ok())?;
+    let raw_langs: Vec<String> = job["subtitleLanguages"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let languages = normalize_subtitle_languages(&raw_langs).ok()?;
+    let opts = SubtitleOptions { mode, languages };
+    opts.is_active().then_some(opts)
+}
+
 fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io::Result<()> {
     let Some(url) = p["url"].as_str() else {
         return response(
@@ -1344,6 +1984,17 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
     };
     if let Err(e) = validate_url(url) {
         return response(stream, 400, json!({"error":e}));
+    }
+    let clip = match parse_clip_range_from_payload(p) {
+        Ok(c) => c,
+        Err(e) => return response(stream, 400, json!({"error": e})),
+    };
+    if clip.is_some() && web::find_ffmpeg().is_none() {
+        return response(
+            stream,
+            400,
+            json!({"error":"FFmpeg is required for clip trimming. Open Settings -> Engine & Tools to install FFmpeg, or add it to PATH."}),
+        );
     }
     let id = format!("{}-{}", now_nanos(), std::process::id());
     let raw_output_name = sanitize_filename_stem(p["outputName"].as_str().unwrap_or("hls-video"));
@@ -1361,6 +2012,18 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let output_format = OutputFormat::from_quality_id(quality_id.as_deref());
+    let raw_subtitles = match parse_subtitle_options_from_payload(p) {
+        Ok(s) => s,
+        Err(e) => return response(stream, 400, json!({"error": e})),
+    };
+    let subtitles = raw_subtitles.and_then(|s| s.effective_for(output_format));
+    if subtitles.as_ref().is_some_and(|s| s.mode.requires_ffmpeg()) && web::find_ffmpeg().is_none() {
+        return response(
+            stream,
+            400,
+            json!({"error":"FFmpeg is required for SRT conversion or embedding subtitles into MP4. Open Settings -> Engine & Tools to install FFmpeg, or add it to PATH."}),
+        );
+    }
     let output_dir = p["outputDir"]
         .as_str()
         .map(str::trim)
@@ -1370,11 +2033,14 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
     let template = app.settings.read().unwrap().filename_template.clone();
     let quality_token = compact_quality_token(quality_id.as_deref(), quality_label.as_deref());
     let date_token = utc_date_iso();
-    let templated_stem = render_filename_template(
+    let clip_token = clip.and_then(|c| c.filename_token());
+    let clip_label = clip.and_then(|c| c.display_label());
+    let templated_stem = render_filename_template_with_clip(
         &template,
         &raw_output_name,
         quality_token.as_deref(),
         Some(&date_token),
+        clip_token.as_deref(),
     );
     let (file_name, res_key) =
         reserve_unique_file_name(app, &effective_dir, &templated_stem, output_format.extension());
@@ -1386,6 +2052,7 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         "hls".to_owned()
     };
     let parsed_headers = browser_headers(p);
+    let requires_browser_session = !parsed_headers.is_empty();
     let job = json!({
         "id": id,
         "schemaVersion": 1,
@@ -1405,6 +2072,15 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         "outputName": raw_output_name,
         "outputDir": output_dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
         "reservationKey": res_key,
+        "requiresBrowserSession": requires_browser_session,
+        "clipStartSeconds": clip.and_then(|c| c.start_seconds),
+        "clipEndSeconds": clip.and_then(|c| c.end_seconds),
+        "clipAccurate": clip.is_some_and(|c| c.accurate),
+        "clipLabel": clip_label,
+        "subtitleMode": subtitles.as_ref().map_or("none", |s| s.mode.as_str()),
+        "subtitleLanguages": subtitles.as_ref().map(|s| s.languages.clone()).unwrap_or_default(),
+        "subtitleLabel": subtitles.as_ref().and_then(SubtitleOptions::display_label),
+        "subtitleFiles": [],
         "createdAt": now_ts,
         "updatedAt": now_ts,
         "startedAt": null,
@@ -1422,7 +2098,7 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
     });
     persist(&app.job_dir, &job).map_err(|_| std::io::Error::other("job persistence failed"))?;
     app.jobs.lock().unwrap().insert(id.clone(), job);
-    if !parsed_headers.is_empty() {
+    if requires_browser_session {
         // Strictly memory-only; never persisted to disk.
         app.session_headers
             .lock()
@@ -1445,8 +2121,11 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
             file_name,
             output_dir,
             browser_headers: parsed_headers,
+            prior_elapsed_ms: 0,
+            clip,
+            subtitles,
         },
-        cancel: Arc::new(AtomicBool::new(false)),
+        control: RunControl::new(),
     };
     enqueue_task(app, task);
     response(stream, 202, json!({"id": id}))
@@ -1502,11 +2181,15 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
     let template = app.settings.read().unwrap().filename_template.clone();
     let quality_token = compact_quality_token(quality_id.as_deref(), quality_label.as_deref());
     let date_token = utc_date_iso();
-    let templated_stem = render_filename_template(
+    let clip = clip_range_from_job(job);
+    let subtitles = subtitle_options_from_job(job).and_then(|s| s.effective_for(output_format));
+    let clip_token = clip.and_then(|c| c.filename_token());
+    let templated_stem = render_filename_template_with_clip(
         &template,
         &output_name,
         quality_token.as_deref(),
         Some(&date_token),
+        clip_token.as_deref(),
     );
     drop(jobs);
     let (file_name, res_key) =
@@ -1552,6 +2235,7 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
 
     persist(&app.job_dir, job)
         .map_err(|_| (500, "Failed saving retry job state.".into()))?;
+    cleanup_job_partial_dir(&app.data_dir, id);
     let payload = public_job(job, &app.output_dir());
     let run_id = app.alloc_run_id();
     let task = PendingTask {
@@ -1566,8 +2250,11 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
             file_name,
             output_dir,
             browser_headers: headers,
+            prior_elapsed_ms: 0,
+            clip,
+            subtitles,
         },
-        cancel: Arc::new(AtomicBool::new(false)),
+        control: RunControl::new(),
     };
     Ok((task, payload))
 }
@@ -1591,6 +2278,212 @@ fn retry_job(stream: &mut TcpStream, id: &str, app: &Arc<App>) -> std::io::Resul
     response(stream, 202, payload)
 }
 
+fn pause_job_state(app: &Arc<App>, id: &str) -> Result<Value, (u16, String)> {
+    let mut jobs = app.jobs.lock().unwrap();
+    let Some(j) = jobs.get_mut(id) else {
+        return Err((404, "Job tidak ditemukan.".into()));
+    };
+    let status = j["status"].as_str().unwrap_or("");
+    if matches!(status, "paused" | "completed" | "error" | "cancelled") {
+        return Err((409, "Only active or queued downloads can be paused.".into()));
+    }
+    if let Some((_, ctrl)) = app.controls.lock().unwrap().get(id) {
+        ctrl.pause.store(true, Ordering::Relaxed);
+    }
+    let removed_runs = {
+        let mut sched = app.scheduler.lock().unwrap();
+        let runs = sched.queue.cancel_queued(id);
+        for run_id in &runs {
+            sched.pending_tasks.remove(run_id);
+        }
+        runs
+    };
+    j["status"] = json!("paused");
+    j["phase"] = json!("paused");
+    j["speedBytesPerSec"] = json!(0);
+    j["error"] = Value::Null;
+    j["finishedAt"] = Value::Null;
+    j["updatedAt"] = json!(now());
+    persist(&app.job_dir, j).ok();
+    let payload = public_job(j, &app.output_dir());
+    drop(jobs);
+    if !removed_runs.is_empty() {
+        let mut controls = app.controls.lock().unwrap();
+        if controls
+            .get(id)
+            .is_some_and(|(run_id, _)| removed_runs.contains(run_id))
+        {
+            controls.remove(id);
+        }
+    }
+    app.notify_jobs();
+    Ok(payload)
+}
+
+fn pause_job(s: &mut TcpStream, id: &str, app: &Arc<App>) -> std::io::Result<()> {
+    match pause_job_state(app, id) {
+        Ok(payload) => {
+            println!("[job {id}] pause requested");
+            response(s, 200, payload)
+        }
+        Err((status, msg)) => response(s, status, json!({"error": msg})),
+    }
+}
+
+fn prepare_resume_task(
+    app: &App,
+    id: &str,
+    payload: &Value,
+) -> Result<(PendingTask, Value), (u16, String)> {
+    let incoming_headers = browser_headers(payload);
+    let stored_headers = app
+        .session_headers
+        .lock()
+        .unwrap()
+        .get(id)
+        .cloned()
+        .unwrap_or_default();
+    let resolved_headers = if !incoming_headers.is_empty() {
+        incoming_headers
+    } else {
+        stored_headers
+    };
+
+    let mut jobs = app.jobs.lock().unwrap();
+    let Some(job) = jobs.get_mut(id) else {
+        return Err((404, "Job tidak ditemukan.".into()));
+    };
+    if job["status"].as_str() != Some("paused") {
+        return Err((409, "Only paused downloads can be resumed.".into()));
+    }
+    let Some(url) = job["sourceUrl"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return Err((400, "Resume unavailable: source URL was not stored for this job.".into()));
+    };
+    if let Err(err) = validate_url(&url) {
+        return Err((400, err));
+    }
+    let requires_headers = job["requiresBrowserSession"].as_bool().unwrap_or(false);
+    if requires_headers && resolved_headers.is_empty() {
+        return Err((
+            409,
+            "Cannot resume after restart: this download used temporary browser-session headers that are kept in memory only. Re-capture the stream from the browser extension to download it again.".into(),
+        ));
+    }
+
+    let quality_id = job["selectedQualityId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let output_format = OutputFormat::from_quality_id(quality_id.as_deref());
+    let source_type = match job["sourceType"].as_str() {
+        Some("web") => "web".to_owned(),
+        Some("hls") => "hls".to_owned(),
+        _ if quality_id.as_deref().is_some_and(|q| q.starts_with("web-")) => "web".to_owned(),
+        _ => "hls".to_owned(),
+    };
+    let concurrency = (job["concurrency"].as_u64().unwrap_or(8) as usize).clamp(1, 32);
+    let use_proxy = job["useProxy"].as_bool().unwrap_or(false);
+    let output_dir = job["outputDir"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let effective_dir = output_dir.clone().unwrap_or_else(|| app.output_dir());
+    let file_name = job["fileName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("download.{}", output_format.extension()));
+    let res_key = job["reservationKey"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| reservation_key(&effective_dir, &file_name));
+    app.reserved_outputs.lock().unwrap().insert(res_key.clone());
+
+    let clip = clip_range_from_job(job);
+    let subtitles = subtitle_options_from_job(job).and_then(|s| s.effective_for(output_format));
+    let prior_elapsed_ms = job["elapsedMs"].as_u64().unwrap_or(0);
+    job["status"] = json!("queued");
+    job["phase"] = json!("queued");
+    job["speedBytesPerSec"] = json!(0);
+    job["error"] = Value::Null;
+    job["finishedAt"] = Value::Null;
+    job["updatedAt"] = json!(now());
+    job["reservationKey"] = json!(res_key);
+    job["fileName"] = json!(file_name);
+    persist(&app.job_dir, job)
+        .map_err(|_| (500, "Failed saving resumed job state.".into()))?;
+    let pub_payload = public_job(job, &app.output_dir());
+    drop(jobs);
+
+    if !resolved_headers.is_empty() {
+        app.session_headers
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), resolved_headers.clone());
+    }
+
+    let run_id = app.alloc_run_id();
+    let task = PendingTask {
+        job_id: id.to_owned(),
+        run_id,
+        params: DownloadParams {
+            url,
+            source_type,
+            quality_id,
+            concurrency,
+            use_proxy,
+            file_name,
+            output_dir,
+            browser_headers: resolved_headers,
+            prior_elapsed_ms,
+            clip,
+            subtitles,
+        },
+        control: RunControl::new(),
+    };
+    Ok((task, pub_payload))
+}
+
+fn resume_job(
+    stream: &mut TcpStream,
+    id: &str,
+    payload: &Value,
+    app: &Arc<App>,
+) -> std::io::Result<()> {
+    let (task, mut pub_payload) = match prepare_resume_task(app, id, payload) {
+        Ok(res) => res,
+        Err((status, msg)) => return response(stream, status, json!({"error": msg})),
+    };
+    let route = if task.params.use_proxy {
+        "proxy"
+    } else {
+        "direct"
+    };
+    println!("[job {id}] resume queued (route={route})");
+    app.notify_jobs();
+    enqueue_task(app, task);
+    if let Some(latest) = app.jobs.lock().unwrap().get(id) {
+        pub_payload = public_job(latest, &app.output_dir());
+    }
+    response(stream, 202, pub_payload)
+}
+
+enum RunOutcome {
+    Completed(intclip_hls::DownloadResult),
+    Cancelled,
+    Paused,
+    Failed(String),
+}
+
 fn run_download(task: PendingTask, app: Arc<App>) {
     let _slot_guard = SlotGuard {
         app: Arc::clone(&app),
@@ -1600,25 +2493,32 @@ fn run_download(task: PendingTask, app: Arc<App>) {
     let id = task.job_id;
     let run_id = task.run_id;
     let params = task.params;
-    let cancel = task.cancel;
+    let control = task.control;
+    let cancel = control.cancel;
+    let pause = control.pause;
 
-    if cancel.load(Ordering::Relaxed) || !is_current_run(&app, &id, run_id) {
+    if cancel.load(Ordering::Relaxed)
+        || pause.load(Ordering::Relaxed)
+        || !is_current_run(&app, &id, run_id)
+    {
         return;
     }
 
     let started = std::time::Instant::now();
+    let prior_elapsed_ms = params.prior_elapsed_ms;
     let proxy = params.use_proxy;
     let speed_limit_kbps = app.settings.read().unwrap().speed_limit_kbps;
     let browser_headers = params.browser_headers;
-    let result = (|| -> Result<intclip_hls::DownloadResult, String> {
-        let ctx = context(proxy, params.concurrency)?;
-        let client = request_client(proxy, 15)?;
+    let partial_dir = job_partial_dir(&app.data_dir, &id);
+    let outcome: RunOutcome = match (|| -> Result<intclip_hls::DownloadResult, RunOutcome> {
+        let ctx = context(&app, proxy, params.concurrency).map_err(RunOutcome::Failed)?;
+        let client = request_client(&app, proxy, 15).map_err(RunOutcome::Failed)?;
         let ip = client
             .get("https://api.ipify.org")
             .send()
-            .map_err(|e| network_error(&e))?
+            .map_err(|e| RunOutcome::Failed(network_error(&e)))?
             .text()
-            .map_err(|e| network_error(&e))?
+            .map_err(|e| RunOutcome::Failed(network_error(&e)))?
             .trim()
             .to_owned();
         if ip.is_empty()
@@ -1626,16 +2526,28 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                 .chars()
                 .all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':'))
         {
-            return Err("Layanan pemeriksaan IP mengembalikan respons yang tidak valid.".into());
+            return Err(RunOutcome::Failed(
+                "Layanan pemeriksaan IP mengembalikan respons yang tidak valid.".into(),
+            ));
         }
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Download cancelled.".into());
+        if cancel.load(Ordering::Relaxed) || !is_current_run(&app, &id, run_id) {
+            return Err(RunOutcome::Cancelled);
         }
-        if !is_current_run(&app, &id, run_id) {
-            return Err("Download cancelled.".into());
+        if pause.load(Ordering::Relaxed) {
+            return Err(RunOutcome::Paused);
         }
         let mut j = app.jobs.lock().unwrap();
         if let Some(job) = j.get_mut(&id) {
+            if matches!(
+                job["status"].as_str(),
+                Some("cancelled" | "paused" | "error" | "completed")
+            ) {
+                return Err(if job["status"] == "paused" {
+                    RunOutcome::Paused
+                } else {
+                    RunOutcome::Cancelled
+                });
+            }
             job["egressIp"] = json!(ip);
             job["status"] = json!("downloading_playlist");
             job["phase"] = json!("downloading_playlist");
@@ -1651,7 +2563,11 @@ fn run_download(task: PendingTask, app: Arc<App>) {
         let _ = fs::create_dir_all(&target_output_dir);
         let out = target_output_dir.join(&params.file_name);
         if params.source_type == "web" {
-            let proxy_url = std::env::var("HLS_PROXY_URL").ok();
+            let proxy_url = if proxy {
+                app.effective_proxy_url().map_err(RunOutcome::Failed)?
+            } else {
+                None
+            };
             let last_persist = Arc::new(Mutex::new(std::time::Instant::now()));
             let last_emit = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(1)));
             let out_res = web::download_ytdlp(
@@ -1662,7 +2578,11 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                 speed_limit_kbps,
                 proxy,
                 proxy_url.as_deref(),
+                Some(&partial_dir),
+                params.clip.as_ref(),
+                params.subtitles.as_ref(),
                 &cancel,
+                &pause,
                 {
                     let app = Arc::clone(&app);
                     let id = id.clone();
@@ -1693,7 +2613,7 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                         if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
                             if matches!(
                                 j["status"].as_str(),
-                                Some("cancelled" | "error" | "completed")
+                                Some("cancelled" | "error" | "completed" | "paused")
                             ) {
                                 return;
                             }
@@ -1709,7 +2629,8 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                             if wp.speed_bytes_per_sec > 0 {
                                 j["speedBytesPerSec"] = json!(wp.speed_bytes_per_sec);
                             }
-                            j["elapsedMs"] = json!(started.elapsed().as_millis() as u64);
+                            j["elapsedMs"] =
+                                json!(prior_elapsed_ms.saturating_add(started.elapsed().as_millis() as u64));
                             j["updatedAt"] = json!(now());
                             if persist_now {
                                 let _ = persist(&app.job_dir, j);
@@ -1721,12 +2642,23 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                         }
                     }
                 },
-            )?;
+            )
+            .map_err(|err| match err {
+                web::WebDownloadError::Cancelled => RunOutcome::Cancelled,
+                web::WebDownloadError::Paused => RunOutcome::Paused,
+                web::WebDownloadError::Failed(msg) => RunOutcome::Failed(msg),
+            })?;
             return Ok(intclip_hls::DownloadResult {
                 path: out_res.path,
                 size_bytes: out_res.size_bytes,
                 downloaded_bytes: out_res.downloaded_bytes,
                 selected_quality_label: Some(out_res.quality_label),
+                subtitle_files: out_res.subtitle_files,
+                subtitle_languages: params
+                    .subtitles
+                    .as_ref()
+                    .map(|s| s.languages.clone())
+                    .unwrap_or_default(),
             });
         }
         let req = DownloadRequest {
@@ -1736,12 +2668,30 @@ fn run_download(task: PendingTask, app: Arc<App>) {
             selected_quality_id: params.quality_id.clone(),
             ffmpeg_path: web::find_ffmpeg(),
             speed_limit_kbps,
+            partial_dir: Some(partial_dir.clone()),
+            clip_start_seconds: params.clip.and_then(|c| c.start_seconds),
+            clip_end_seconds: params.clip.and_then(|c| c.end_seconds),
+            clip_accurate: params.clip.is_some_and(|c| c.accurate),
+            subtitle_mode: params
+                .subtitles
+                .as_ref()
+                .map_or(SubtitleMode::None, |s| s.mode),
+            subtitle_languages: params
+                .subtitles
+                .as_ref()
+                .map(|s| s.languages.clone())
+                .unwrap_or_default(),
         };
+        let session_base_bytes = Arc::new(Mutex::new(None::<u64>));
+        let last_phase_persist = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(5)));
+        let last_phase_emit = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(1)));
+        let last_phase_log = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(10)));
         HlsAdapter
-            .download_to_with_browser_headers(
+            .download_to_resumable_with_phase(
                 &req,
                 &ctx,
                 &cancel,
+                &pause,
                 &browser_headers,
                 Arc::new({
                     let app = Arc::clone(&app);
@@ -1749,10 +2699,16 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                     let last_persist = Arc::new(Mutex::new(std::time::Instant::now()));
                     let last_emit = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(1)));
                     let last_log = Arc::new(Mutex::new(std::time::Instant::now()));
+                    let session_base_bytes = Arc::clone(&session_base_bytes);
                     move |done, total, bytes| {
                         if !is_current_run(&app, &id, run_id) {
                             return;
                         }
+                        let base_bytes = {
+                            let mut base = session_base_bytes.lock().unwrap();
+                            *base.get_or_insert(bytes)
+                        };
+                        let session_bytes = bytes.saturating_sub(base_bytes);
                         let now_instant = std::time::Instant::now();
                         let persist_now = {
                             let mut last = last_persist.lock().unwrap();
@@ -1779,7 +2735,7 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                         if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
                             if matches!(
                                 j["status"].as_str(),
-                                Some("cancelled" | "error" | "completed")
+                                Some("cancelled" | "error" | "completed" | "paused" | "merging" | "remuxing")
                             ) {
                                 return;
                             }
@@ -1794,12 +2750,13 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                             });
                             j["downloadedBytes"] = json!(bytes);
                             j["speedBytesPerSec"] =
-                                json!(bytes / started.elapsed().as_secs().max(1));
-                            j["elapsedMs"] = json!(started.elapsed().as_millis() as u64);
+                                json!(session_bytes / started.elapsed().as_secs().max(1));
+                            j["elapsedMs"] =
+                                json!(prior_elapsed_ms.saturating_add(started.elapsed().as_millis() as u64));
                             j["updatedAt"] = json!(now());
                             if persist_now { let _ = persist(&app.job_dir, j); }
                             if log_now {
-                                println!("[job {id}] downloading {done}/{total} segments ({:.0}%) · {} · {}", if total == 0 { 0.0 } else { done as f64 * 100.0 / total as f64 }, format_size(bytes), format_rate(bytes, started.elapsed()));
+                                println!("[job {id}] downloading {done}/{total} segments ({:.0}%) · {} · {}", if total == 0 { 0.0 } else { done as f64 * 100.0 / total as f64 }, format_size(bytes), format_rate(session_bytes, started.elapsed()));
                             }
                             changed = true;
                         }
@@ -1808,20 +2765,99 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                         }
                     }
                 }),
+                Arc::new({
+                    let app = Arc::clone(&app);
+                    let id = id.clone();
+                    move |phase, pct| {
+                        if !is_current_run(&app, &id, run_id) {
+                            return;
+                        }
+                        let phase_str = match phase {
+                            intclip_hls::HlsPhase::DownloadingSegments => "downloading_segments",
+                            intclip_hls::HlsPhase::Merging => "merging",
+                            intclip_hls::HlsPhase::Remuxing => "remuxing",
+                        };
+                        let clamped = pct.clamp(90, 99);
+                        let now_instant = std::time::Instant::now();
+                        let mut phase_changed = false;
+                        let mut updated = false;
+                        if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
+                            if matches!(
+                                j["status"].as_str(),
+                                Some("cancelled" | "error" | "completed" | "paused")
+                            ) {
+                                return;
+                            }
+                            phase_changed = j["status"].as_str() != Some(phase_str);
+                            let prev_pct = j["progress"].as_u64().unwrap_or(0) as u8;
+                            let next_pct = clamped.max(prev_pct);
+                            j["status"] = json!(phase_str);
+                            j["phase"] = json!(phase_str);
+                            j["progress"] = json!(next_pct);
+                            j["speedBytesPerSec"] = json!(0);
+                            j["elapsedMs"] =
+                                json!(prior_elapsed_ms.saturating_add(started.elapsed().as_millis() as u64));
+                            j["updatedAt"] = json!(now());
+                            let persist_now = {
+                                let mut last = last_phase_persist.lock().unwrap();
+                                if phase_changed || now_instant.duration_since(*last) >= Duration::from_secs(2) {
+                                    *last = now_instant;
+                                    true
+                                } else { false }
+                            };
+                            let log_now = {
+                                let mut last = last_phase_log.lock().unwrap();
+                                if phase_changed || now_instant.duration_since(*last) >= Duration::from_secs(5) {
+                                    *last = now_instant;
+                                    true
+                                } else { false }
+                            };
+                            if persist_now {
+                                let _ = persist(&app.job_dir, j);
+                            }
+                            if log_now {
+                                let verb = if phase_str == "merging" { "merging segments" } else { "remuxing output" };
+                                println!("[job {id}] {verb} ({next_pct}%)");
+                            }
+                            updated = true;
+                        }
+                        if updated {
+                            let emit_now = {
+                                let mut last = last_phase_emit.lock().unwrap();
+                                if phase_changed || now_instant.duration_since(*last) >= Duration::from_millis(250) {
+                                    *last = now_instant;
+                                    true
+                                } else { false }
+                            };
+                            if emit_now {
+                                app.notify_jobs();
+                            }
+                        }
+                    }
+                }),
             )
-            .map_err(|e| e.message())
-    })();
+            .map_err(|e| match e {
+                intclip_hls::HlsError::Cancelled => RunOutcome::Cancelled,
+                intclip_hls::HlsError::Paused => RunOutcome::Paused,
+                other => RunOutcome::Failed(other.message()),
+            })
+    })() {
+        Ok(r) => RunOutcome::Completed(r),
+        Err(other) => other,
+    };
 
     if !is_current_run(&app, &id, run_id) {
         return;
     }
 
-    let mut completed_ok = false;
+    let mut clear_session_and_partial = false;
+    let total_elapsed_ms = prior_elapsed_ms.saturating_add(started.elapsed().as_millis() as u64);
     let mut jobs = app.jobs.lock().unwrap();
     if let Some(job) = jobs.get_mut(&id) {
-        match result {
-            Ok(r) => {
-                completed_ok = true;
+        let current_status = job["status"].as_str().unwrap_or("");
+        match outcome {
+            RunOutcome::Completed(r) => {
+                clear_session_and_partial = true;
                 job["status"] = json!("completed");
                 job["phase"] = json!("completed");
                 job["progress"] = json!(100);
@@ -1830,38 +2866,83 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                 job["downloadedBytes"] = json!(r.downloaded_bytes);
                 job["speedBytesPerSec"] =
                     json!(r.downloaded_bytes / started.elapsed().as_secs().max(1));
-                job["elapsedMs"] = json!(started.elapsed().as_millis() as u64);
+                job["elapsedMs"] = json!(total_elapsed_ms);
                 job["output"] = json!({"path":r.path,"sizeBytes":r.size_bytes});
                 job["qualityLabel"] = json!(r.selected_quality_label);
+                job["subtitleFiles"] = json!(r.subtitle_files);
+                if !r.subtitle_languages.is_empty() {
+                    job["subtitleLanguages"] = json!(r.subtitle_languages);
+                }
+                job["error"] = Value::Null;
+                job["finishedAt"] = json!(now());
                 println!(
                     "[job {id}] completed · {} · {}",
                     format_size(r.size_bytes),
                     r.path.display()
                 );
             }
-            Err(e) => {
-                if cancel.load(Ordering::Relaxed) {
+            RunOutcome::Cancelled => {
+                clear_session_and_partial = true;
+                job["status"] = json!("cancelled");
+                job["phase"] = json!("cancelled");
+                job["speedBytesPerSec"] = json!(0);
+                job["error"] = json!("Download cancelled.");
+                job["finishedAt"] = json!(now());
+                println!("[job {id}] cancelled");
+            }
+            RunOutcome::Paused => {
+                if current_status == "cancelled" || cancel.load(Ordering::Relaxed) {
+                    clear_session_and_partial = true;
                     job["status"] = json!("cancelled");
                     job["phase"] = json!("cancelled");
+                    job["speedBytesPerSec"] = json!(0);
+                    job["error"] = json!("Download cancelled.");
+                    job["finishedAt"] = json!(now());
+                    println!("[job {id}] cancelled");
+                } else {
+                    job["status"] = json!("paused");
+                    job["phase"] = json!("paused");
+                    job["speedBytesPerSec"] = json!(0);
+                    job["error"] = Value::Null;
+                    job["finishedAt"] = Value::Null;
+                    job["elapsedMs"] = json!(total_elapsed_ms);
+                    println!("[job {id}] paused");
+                }
+            }
+            RunOutcome::Failed(e) => {
+                if cancel.load(Ordering::Relaxed) || current_status == "cancelled" {
+                    clear_session_and_partial = true;
+                    job["status"] = json!("cancelled");
+                    job["phase"] = json!("cancelled");
+                    job["speedBytesPerSec"] = json!(0);
+                    job["error"] = json!("Download cancelled.");
+                    job["finishedAt"] = json!(now());
+                    println!("[job {id}] cancelled");
+                } else if pause.load(Ordering::Relaxed) || current_status == "paused" {
+                    job["status"] = json!("paused");
+                    job["phase"] = json!("paused");
+                    job["speedBytesPerSec"] = json!(0);
+                    job["error"] = Value::Null;
+                    job["finishedAt"] = Value::Null;
+                    job["elapsedMs"] = json!(total_elapsed_ms);
+                    println!("[job {id}] paused");
                 } else {
                     job["status"] = json!("error");
                     job["phase"] = json!("error");
-                }
-                job["error"] = json!(e.clone());
-                if cancel.load(Ordering::Relaxed) {
-                    println!("[job {id}] cancelled");
-                } else {
+                    job["speedBytesPerSec"] = json!(0);
+                    job["error"] = json!(e.clone());
+                    job["finishedAt"] = json!(now());
                     eprintln!("[job {id}] failed: {e}");
                 }
             }
         }
-        job["finishedAt"] = json!(now());
         job["updatedAt"] = json!(now());
         let _ = persist(&app.job_dir, job);
     }
     drop(jobs);
-    if completed_ok {
+    if clear_session_and_partial {
         app.session_headers.lock().unwrap().remove(&id);
+        cleanup_job_partial_dir(&app.data_dir, &id);
     }
     app.notify_jobs();
 }
@@ -1877,8 +2958,8 @@ fn cancel_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     ) {
         return response(s, 409, json!({"error":"Job sudah selesai."}));
     }
-    if let Some((_, c)) = a.cancels.lock().unwrap().get(id) {
-        c.store(true, Ordering::Relaxed);
+    if let Some((_, ctrl)) = a.controls.lock().unwrap().get(id) {
+        ctrl.cancel.store(true, Ordering::Relaxed);
     }
     {
         let mut sched = a.scheduler.lock().unwrap();
@@ -1889,12 +2970,15 @@ fn cancel_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     }
     j["status"] = json!("cancelled");
     j["phase"] = json!("cancelled");
+    j["speedBytesPerSec"] = json!(0);
     j["error"] = json!("Download cancelled.");
     j["finishedAt"] = json!(now());
     j["updatedAt"] = json!(now());
     persist(&a.job_dir, j).ok();
     let payload = public_job(j, &a.output_dir());
     drop(jobs);
+    a.session_headers.lock().unwrap().remove(id);
+    cleanup_job_partial_dir(&a.data_dir, id);
     a.notify_jobs();
     release_job_reservation(a, id);
     println!("[job {id}] cancellation requested");
@@ -2012,6 +3096,27 @@ fn apply_settings_update(a: &Arc<App>, p: &Value) -> Result<Value, (u16, String)
         next.filename_template = parsed;
     }
 
+    if let Some(raw_proxy) = obj.get("proxyUrl") {
+        let parsed = match raw_proxy {
+            Value::Null => None,
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    match validate_saved_proxy_url(trimmed) {
+                        Ok(normalized) => Some(normalized),
+                        Err(msg) => return Err((400, msg)),
+                    }
+                }
+            }
+            _ => {
+                return Err((400, "proxyUrl must be a string or null.".into()));
+            }
+        };
+        next.proxy_url = parsed;
+    }
+
     save_engine_config(&a.data_dir, &next)
         .map_err(|err| (500, format!("Failed saving engine settings: {err}")))?;
     let next_max = next.max_concurrent_jobs;
@@ -2033,6 +3138,32 @@ fn update_settings(s: &mut TcpStream, p: &Value, a: &Arc<App>) -> std::io::Resul
         Err((status, msg)) => response(s, status, json!({"error": msg})),
     }
 }
+
+fn update_proxy_auth(s: &mut TcpStream, p: &Value, a: &Arc<App>) -> std::io::Result<()> {
+    let clear = p["clear"].as_bool().unwrap_or(false);
+    if clear {
+        *a.proxy_auth.write().unwrap() = None;
+        return response(s, 200, json!({ "ok": true, "proxyAuthConfigured": false }));
+    }
+    let username = p["username"].as_str().unwrap_or("").trim();
+    let password = p["password"].as_str().unwrap_or("");
+    if username.is_empty() && password.is_empty() {
+        *a.proxy_auth.write().unwrap() = None;
+        return response(s, 200, json!({ "ok": true, "proxyAuthConfigured": false }));
+    }
+    if username.is_empty() || password.is_empty() {
+        return response(
+            s,
+            400,
+            json!({ "error": "Both proxy username and password are required." }),
+        );
+    }
+    *a.proxy_auth.write().unwrap() = Some(ProxyAuth {
+        username: username.to_owned(),
+        password: password.to_owned(),
+    });
+    response(s, 200, json!({ "ok": true, "proxyAuthConfigured": true }))
+}
 fn delete_job(s: &mut TcpStream, id: &str, a: &App, delete_file: bool) -> std::io::Result<()> {
     let mut jobs = a.jobs.lock().unwrap();
     let Some(j) = jobs.get(id) else {
@@ -2040,7 +3171,7 @@ fn delete_job(s: &mut TcpStream, id: &str, a: &App, delete_file: bool) -> std::i
     };
     if !matches!(
         j["status"].as_str(),
-        Some("completed" | "error" | "cancelled")
+        Some("completed" | "error" | "cancelled" | "paused")
     ) {
         return response(
             s,
@@ -2062,11 +3193,19 @@ fn delete_job(s: &mut TcpStream, id: &str, a: &App, delete_file: bool) -> std::i
             }
         }
     }
+    let res_key = j["reservationKey"].as_str().map(str::to_owned);
     jobs.remove(id);
     drop(jobs);
+    if let Some((_, ctrl)) = a.controls.lock().unwrap().remove(id) {
+        ctrl.cancel.store(true, Ordering::Relaxed);
+    }
+    if let Some(key) = res_key {
+        a.reserved_outputs.lock().unwrap().remove(&key);
+    }
     a.job_run_ids.lock().unwrap().remove(id);
     a.session_headers.lock().unwrap().remove(id);
     a.thumbnails.lock().unwrap().remove(id);
+    cleanup_job_partial_dir(&a.data_dir, id);
     let _ = fs::remove_file(a.job_dir.join(format!("{id}.json")));
     a.notify_jobs();
     println!("[job {id}] history removed (file_deleted={should_delete_file})");
@@ -2115,15 +3254,32 @@ fn play_job(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     }
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn format_windows_explorer_select_arg(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    let clean = stripped.replace('/', r"\").replace('"', "");
+    format!("/select,\"{clean}\"")
+}
+
 fn open_job_folder(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     let path = match resolve_completed_file(id, a) {
         Ok(path) => path,
         Err((status, msg)) => return response(s, status, json!({"error": msg})),
     };
     #[cfg(windows)]
-    let spawned = std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{}", path.display()))
-        .spawn();
+    let spawned = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format_windows_explorer_select_arg(&path))
+            .spawn()
+    };
     #[cfg(target_os = "macos")]
     let spawned = std::process::Command::new("open")
         .arg("-R")
@@ -2241,8 +3397,8 @@ fn serve_file(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
     )?;
     std::io::copy(&mut f, s).map(|_| ())
 }
-fn ip_check(s: &mut TcpStream, proxy: bool) -> std::io::Result<()> {
-    match request_client(proxy, 15).and_then(|c| {
+fn ip_check(s: &mut TcpStream, proxy: bool, app: &App) -> std::io::Result<()> {
+    match request_client(app, proxy, 15).and_then(|c| {
         c.get("https://api.ipify.org")
             .send()
             .map_err(|e| network_error(&e))
@@ -2261,16 +3417,24 @@ fn public_job(job: &Value, output_dir: &Path) -> Value {
     let has_source_url = job["sourceUrl"]
         .as_str()
         .is_some_and(|u| !u.trim().is_empty());
-    let can_retry =
-        has_source_url && matches!(job["status"].as_str(), Some("error" | "cancelled"));
+    let status = job["status"].as_str().unwrap_or("");
+    let can_pause = matches!(
+        status,
+        "queued" | "downloading_playlist" | "downloading_segments" | "merging" | "remuxing"
+    );
+    let can_resume = has_source_url && status == "paused";
+    let can_retry = has_source_url && matches!(status, "error" | "cancelled");
     if let Some(o) = v.as_object_mut() {
         o.remove("sourceUrl");
         o.remove("browserHeadersByOrigin");
         o.remove("reservationKey");
+        o.remove("requiresBrowserSession");
     }
     let available = job["status"] == "completed"
         && job_output_path(job, output_dir).is_some_and(|p| p.is_file());
     v["fileAvailable"] = json!(available);
+    v["canPause"] = json!(can_pause);
+    v["canResume"] = json!(can_resume);
     v["canRetry"] = json!(can_retry);
     v
 }
@@ -2633,6 +3797,7 @@ mod tests {
             max_concurrent_jobs,
             speed_limit_kbps: 0,
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
+            proxy_url: None,
         };
         Arc::new(load_app(data_dir, job_dir, default_output_dir, settings, &root.join("legacy")).unwrap())
     }
@@ -2729,8 +3894,11 @@ mod tests {
                     file_name: format!("{job_id}.mp4"),
                     output_dir: None,
                     browser_headers: HashMap::new(),
+                    prior_elapsed_ms: 0,
+                    clip: None,
+                    subtitles: None,
                 },
-                cancel: Arc::new(AtomicBool::new(false)),
+                control: RunControl::new(),
             }
         };
 
@@ -2743,10 +3911,10 @@ mod tests {
             let job_id = t.job_id.clone();
             let run_id = t.run_id;
             app.job_run_ids.lock().unwrap().insert(job_id.clone(), run_id);
-            app.cancels
+            app.controls
                 .lock()
                 .unwrap()
-                .insert(job_id.clone(), (run_id, Arc::clone(&t.cancel)));
+                .insert(job_id.clone(), (run_id, t.control.clone()));
             let mut sched = app.scheduler.lock().unwrap();
             sched.pending_tasks.insert(run_id, t);
             sched.queue.enqueue(job_id, run_id);
@@ -2908,5 +4076,672 @@ mod tests {
         assert_eq!(f5, "clip (3).mp4");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pause_and_resume_across_restart_preserves_checkpoint_and_hides_source_url() {
+        let root = temp_engine_dir("pause-restart");
+        let data_dir = root.join("data");
+        let job_dir = data_dir.join(".jobs");
+        let default_output_dir = root.join("downloads");
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::create_dir_all(&default_output_dir).unwrap();
+
+        let job_id = "22345-678";
+        let secret_url = "https://example.test/private/stream.m3u8?token=secret";
+        let partial_dir = job_partial_dir(&data_dir, job_id);
+        fs::create_dir_all(&partial_dir).unwrap();
+        fs::write(partial_dir.join("checkpoint.json"), b"{\"schemaVersion\":1}").unwrap();
+        fs::write(partial_dir.join("video-00000000.segment"), b"segment-data").unwrap();
+
+        // Simulate a job that was actively downloading when the engine exited.
+        let persisted_active = json!({
+            "id": job_id,
+            "schemaVersion": 1,
+            "sourceType": "hls",
+            "status": "downloading_segments",
+            "phase": "downloading_segments",
+            "progress": 45,
+            "downloadedBytes": 4096,
+            "completedSegments": 2,
+            "totalSegments": 4,
+            "speedBytesPerSec": 1024,
+            "elapsedMs": 3200,
+            "fileName": "demo.mp4",
+            "outputName": "demo",
+            "reservationKey": reservation_key(&default_output_dir, "demo.mp4"),
+            "requiresBrowserSession": false,
+            "createdAt": 1000,
+            "updatedAt": 1000,
+            "sourceUrl": secret_url,
+            "selectedQualityId": "3",
+            "concurrency": 4,
+            "useProxy": false
+        });
+        persist(&job_dir, &persisted_active).unwrap();
+
+        let settings = load_engine_config(&data_dir, &default_output_dir);
+        let restarted = Arc::new(
+            load_app(
+                data_dir.clone(),
+                job_dir,
+                default_output_dir.clone(),
+                settings,
+                &root.join("legacy"),
+            )
+            .unwrap(),
+        );
+
+        let public = {
+            let jobs = restarted.jobs.lock().unwrap();
+            public_job(&jobs[job_id], &default_output_dir)
+        };
+        assert_eq!(public["status"], "paused");
+        assert_eq!(public["phase"], "paused");
+        assert_eq!(public["progress"], 45);
+        assert_eq!(public["completedSegments"], 2);
+        assert_eq!(public["totalSegments"], 4);
+        assert_eq!(public["speedBytesPerSec"], 0);
+        assert_eq!(public["canResume"], true);
+        assert_eq!(public["canPause"], false);
+        assert!(public.get("sourceUrl").is_none());
+        assert!(public.get("browserHeadersByOrigin").is_none());
+        assert!(public.get("requiresBrowserSession").is_none());
+        assert!(public.get("reservationKey").is_none());
+
+        // File name reservation must survive restart so new jobs do not collide.
+        let (other_name, _) =
+            reserve_unique_file_name(&restarted, &default_output_dir, "demo", "mp4");
+        assert_eq!(other_name, "demo (1).mp4");
+
+        // Checkpoint folder still exists after restart.
+        assert!(partial_dir.join("checkpoint.json").is_file());
+
+        // Resume preserves fileName, progress, and prior_elapsed_ms.
+        let (task, resumed_public) = prepare_resume_task(&restarted, job_id, &json!({})).unwrap();
+        assert_eq!(task.params.url, secret_url);
+        assert_eq!(task.params.file_name, "demo.mp4");
+        assert_eq!(task.params.prior_elapsed_ms, 3200);
+        assert_eq!(resumed_public["status"], "queued");
+        assert_eq!(resumed_public["progress"], 45);
+        assert_eq!(resumed_public["canPause"], true);
+        assert_eq!(resumed_public["canResume"], false);
+        assert!(resumed_public.get("sourceUrl").is_none());
+
+        // Cannot resume a queued job.
+        assert_eq!(
+            prepare_resume_task(&restarted, job_id, &json!({})).err().unwrap().0,
+            409
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_after_restart_rejects_browser_session_job_with_clear_error() {
+        let root = temp_engine_dir("pause-headers");
+        let data_dir = root.join("data");
+        let job_dir = data_dir.join(".jobs");
+        let default_output_dir = root.join("downloads");
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::create_dir_all(&default_output_dir).unwrap();
+
+        let job_id = "32345-678";
+        let persisted_job = json!({
+            "id": job_id,
+            "schemaVersion": 1,
+            "sourceType": "hls",
+            "status": "paused",
+            "phase": "paused",
+            "progress": 50,
+            "fileName": "protected.mp4",
+            "outputName": "protected",
+            "requiresBrowserSession": true,
+            "createdAt": 1000,
+            "updatedAt": 1000,
+            "sourceUrl": "https://example.test/protected/stream.m3u8",
+            "concurrency": 4,
+            "useProxy": false
+        });
+        persist(&job_dir, &persisted_job).unwrap();
+
+        let disk_raw = fs::read_to_string(job_dir.join(format!("{job_id}.json"))).unwrap();
+        assert!(!disk_raw.contains("browserHeadersByOrigin"));
+        assert!(!disk_raw.to_ascii_lowercase().contains("authorization"));
+        assert!(!disk_raw.to_ascii_lowercase().contains("cookie"));
+
+        let settings = load_engine_config(&data_dir, &default_output_dir);
+        let restarted = Arc::new(
+            load_app(
+                data_dir,
+                job_dir,
+                default_output_dir,
+                settings,
+                &root.join("legacy"),
+            )
+            .unwrap(),
+        );
+
+        let (code, msg) = prepare_resume_task(&restarted, job_id, &json!({})).err().unwrap();
+        assert_eq!(code, 409);
+        assert!(msg.contains("memory only"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pause_frees_fifo_slot_and_dispatches_next_queued_job() {
+        let root = temp_engine_dir("pause-fifo");
+        let app = test_app(&root, 1);
+
+        let mut launched = Vec::new();
+        let make_task = |job_id: &str| {
+            let job = json!({
+                "id": job_id,
+                "schemaVersion": 1,
+                "sourceType": "hls",
+                "status": "queued",
+                "phase": "queued",
+                "progress": 0,
+                "fileName": format!("{job_id}.mp4"),
+                "createdAt": now(),
+                "updatedAt": now(),
+                "sourceUrl": "https://example.test/media.m3u8"
+            });
+            persist(&app.job_dir, &job).unwrap();
+            app.jobs.lock().unwrap().insert(job_id.to_owned(), job);
+            let run_id = app.alloc_run_id();
+            let task = PendingTask {
+                job_id: job_id.to_owned(),
+                run_id,
+                params: DownloadParams {
+                    url: "https://example.test/media.m3u8".into(),
+                    source_type: "hls".into(),
+                    quality_id: None,
+                    concurrency: 4,
+                    use_proxy: false,
+                    file_name: format!("{job_id}.mp4"),
+                    output_dir: None,
+                    browser_headers: HashMap::new(),
+                    prior_elapsed_ms: 0,
+                    clip: None,
+                    subtitles: None,
+                },
+                control: RunControl::new(),
+            };
+            let ctrl = task.control.clone();
+            app.job_run_ids.lock().unwrap().insert(job_id.to_owned(), run_id);
+            app.controls.lock().unwrap().insert(job_id.to_owned(), (run_id, ctrl.clone()));
+            let mut sched = app.scheduler.lock().unwrap();
+            sched.pending_tasks.insert(run_id, task);
+            sched.queue.enqueue(job_id, run_id);
+            (run_id, ctrl)
+        };
+
+        let (r1, c1) = make_task("a1");
+        let (_r2, _c2) = make_task("a2");
+        let (_r3, _c3) = make_task("a3");
+
+        dispatch_queued_with(&app, |task, _state| {
+            launched.push((task.job_id, task.run_id));
+        });
+        assert_eq!(launched, vec![("a1".to_owned(), r1)]);
+
+        // Pause queued a2 before its slot opens.
+        let paused_a2 = pause_job_state(&app, "a2").unwrap();
+        assert_eq!(paused_a2["status"], "paused");
+
+        // Pause active a1: flag is set and finishing its run dispatches a3 (skipping paused a2).
+        let paused_a1 = pause_job_state(&app, "a1").unwrap();
+        assert_eq!(paused_a1["status"], "paused");
+        assert!(c1.pause.load(Ordering::Relaxed));
+        app.scheduler.lock().unwrap().queue.finish(r1);
+
+        dispatch_queued_with(&app, |task, _state| {
+            launched.push((task.job_id, task.run_id));
+        });
+        assert_eq!(launched.len(), 2);
+        assert_eq!(launched[1].0, "a3");
+        assert_eq!(app.jobs.lock().unwrap()["a3"]["status"], "downloading_playlist");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partial_dir_cleaned_on_cache_clear_and_respects_portable_layout() {
+        let root = temp_engine_dir("partial-portable");
+        let portable_data = root.join("portable").join("data");
+        let job_dir = portable_data.join(".jobs");
+        let downloads = root.join("portable").join("downloads");
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::create_dir_all(&downloads).unwrap();
+
+        let settings = EngineSettings {
+            output_dir: downloads.clone(),
+            custom_output_dir: None,
+            max_concurrent_jobs: 2,
+            speed_limit_kbps: 0,
+            filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
+            proxy_url: None,
+        };
+        let app = Arc::new(
+            load_app(portable_data.clone(), job_dir, downloads, settings, &root.join("legacy"))
+                .unwrap(),
+        );
+
+        let active_dir = job_partial_dir(&portable_data, "a1b2-1");
+        let paused_dir = job_partial_dir(&portable_data, "b2c3-1");
+        let orphan_dir = job_partial_dir(&portable_data, "c3d4-1");
+        assert_eq!(active_dir, portable_data.join(".partial").join("a1b2-1"));
+
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::create_dir_all(&paused_dir).unwrap();
+        fs::create_dir_all(&orphan_dir).unwrap();
+        fs::write(active_dir.join("seg.ts"), vec![1u8; 100]).unwrap();
+        fs::write(paused_dir.join("seg.ts"), vec![2u8; 250]).unwrap();
+        fs::write(orphan_dir.join("seg.ts"), vec![3u8; 150]).unwrap();
+
+        {
+            let mut jobs = app.jobs.lock().unwrap();
+            jobs.insert(
+                "a1b2-1".into(),
+                json!({"id":"a1b2-1","status":"downloading_segments","progress":20}),
+            );
+            jobs.insert(
+                "b2c3-1".into(),
+                json!({"id":"b2c3-1","status":"paused","progress":50,"downloadedBytes":250,"completedSegments":2,"totalSegments":4}),
+            );
+        }
+
+        let (bytes, count, active_count) = partial_cache_stats(&app);
+        assert_eq!(bytes, 500);
+        assert_eq!(count, 3);
+        assert_eq!(active_count, 1);
+
+        let res = clear_partial_cache(&app);
+        assert_eq!(res["removedEntries"], 2);
+        assert_eq!(res["freedBytes"], 400);
+        assert_eq!(res["partialCacheBytes"], 100);
+        assert_eq!(res["partialCacheCount"], 1);
+        assert!(active_dir.exists(), "active job partial dir must not be deleted");
+        assert!(!paused_dir.exists());
+        assert!(!orphan_dir.exists());
+        assert_eq!(app.jobs.lock().unwrap()["b2c3-1"]["progress"], 0);
+        assert_eq!(app.jobs.lock().unwrap()["b2c3-1"]["downloadedBytes"], 0);
+
+        cleanup_job_partial_dir(&portable_data, "a1b2-1");
+        assert!(!active_dir.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clip_range_payload_validation_and_filename_token_rendering() {
+        let valid = parse_clip_range_from_payload(&json!({
+            "clipStartSeconds": 70.0,
+            "clipEndSeconds": 165.0,
+            "clipAccurate": true,
+            "durationSecs": 300.0
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(valid.start_seconds, Some(70.0));
+        assert_eq!(valid.end_seconds, Some(165.0));
+        assert!(valid.accurate);
+        assert_eq!(valid.filename_token().as_deref(), Some("01m10s-02m45s"));
+
+        // Clamp end beyond durationSecs.
+        let clamped = parse_clip_range_from_payload(&json!({
+            "clipStartSeconds": 10.0,
+            "clipEndSeconds": 999.0,
+            "durationSecs": 120.0
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(clamped.end_seconds, Some(120.0));
+
+        // Reject invalid ranges.
+        assert!(parse_clip_range_from_payload(&json!({ "clipStartSeconds": -1 })).is_err());
+        assert!(parse_clip_range_from_payload(&json!({ "clipStartSeconds": 50, "clipEndSeconds": 50 })).is_err());
+        assert!(parse_clip_range_from_payload(&json!({ "clipStartSeconds": 200, "durationSecs": 120 })).is_err());
+        assert!(parse_clip_range_from_payload(&json!({ "clipStartSeconds": "bad" })).is_err());
+
+        // Filename template with {clip} token persists and validates.
+        let root = temp_engine_dir("clip-tpl");
+        let app = test_app(&root, 2);
+        let snap = apply_settings_update(&app, &json!({ "filenameTemplate": "{title} [{clip}]" })).unwrap();
+        assert_eq!(snap["filenameTemplate"], "{title} [{clip}]");
+        let rendered = render_filename_template_with_clip(
+            "{title} [{clip}]",
+            "My Video",
+            Some("1080p"),
+            None,
+            valid.filename_token().as_deref(),
+        );
+        assert_eq!(rendered, "My Video [01m10s-02m45s]");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retry_and_resume_preserve_clip_range_metadata() {
+        let root = temp_engine_dir("clip-retry-resume");
+        let data_dir = root.join("data");
+        let job_dir = data_dir.join(".jobs");
+        let default_output_dir = root.join("downloads");
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::create_dir_all(&default_output_dir).unwrap();
+
+        let job_id = "44556-778";
+        let persisted = json!({
+            "id": job_id,
+            "schemaVersion": 1,
+            "sourceType": "hls",
+            "status": "paused",
+            "phase": "paused",
+            "progress": 50,
+            "fileName": "demo [00m10s-00m30s].mp4",
+            "outputName": "demo",
+            "clipStartSeconds": 10.0,
+            "clipEndSeconds": 30.0,
+            "clipAccurate": true,
+            "clipLabel": "00:10 – 00:30",
+            "createdAt": 1000,
+            "updatedAt": 1000,
+            "sourceUrl": "https://example.test/vod/media.m3u8",
+            "concurrency": 4,
+            "useProxy": false
+        });
+        persist(&job_dir, &persisted).unwrap();
+
+        let settings = load_engine_config(&data_dir, &default_output_dir);
+        let restarted = Arc::new(
+            load_app(data_dir, job_dir, default_output_dir, settings, &root.join("legacy")).unwrap(),
+        );
+
+        let (resume_task, _) = prepare_resume_task(&restarted, job_id, &json!({})).unwrap();
+        assert_eq!(
+            resume_task.params.clip,
+            Some(ClipRange {
+                start_seconds: Some(10.0),
+                end_seconds: Some(30.0),
+                accurate: true,
+            })
+        );
+
+        restarted.jobs.lock().unwrap().get_mut(job_id).unwrap()["status"] = json!("error");
+        let (retry_task, _) = prepare_retry_task(&restarted, job_id).unwrap();
+        assert_eq!(
+            retry_task.params.clip,
+            Some(ClipRange {
+                start_seconds: Some(10.0),
+                end_seconds: Some(30.0),
+                accurate: true,
+            })
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn formats_windows_explorer_select_arg_without_quoting_switch() {
+        assert_eq!(
+            format_windows_explorer_select_arg(Path::new(
+                r"C:\Users\IchsanN\Downloads\IntClip\DLDSS-600_ A Mom—The Kids' Pool.mp4"
+            )),
+            r#"/select,"C:\Users\IchsanN\Downloads\IntClip\DLDSS-600_ A Mom—The Kids' Pool.mp4""#
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(Path::new(r"\\?\C:/Downloads/my video.mp4")),
+            r#"/select,"C:\Downloads\my video.mp4""#
+        );
+    }
+
+    #[test]
+    fn subtitle_payload_validation_audio_skip_and_retry_resume_preservation() {
+        let parsed = parse_subtitle_options_from_payload(&json!({
+            "subtitleMode": "embed-mp4",
+            "subtitleLanguages": ["en", "id", "EN"]
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.mode, SubtitleMode::EmbedMp4);
+        assert_eq!(parsed.languages, vec!["en", "id"]);
+        assert!(parsed.effective_for(OutputFormat::Mp4).is_some());
+        assert!(parsed.effective_for(OutputFormat::M4a).is_none());
+        assert!(parsed.effective_for(OutputFormat::Mp3).is_none());
+
+        assert!(parse_subtitle_options_from_payload(&json!({
+            "subtitleMode": "invalid-mode",
+            "subtitleLanguages": ["en"]
+        }))
+        .is_err());
+
+        let root = std::env::temp_dir().join(format!(
+            "intclip-sub-meta-{}",
+            now_nanos()
+        ));
+        let job_dir = root.join("jobs");
+        let out_dir = root.join("out");
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let job_id = "abcd-1234";
+        let job = json!({
+            "id": job_id,
+            "sourceType": "hls",
+            "status": "paused",
+            "phase": "paused",
+            "sourceUrl": "https://example.test/master.m3u8",
+            "selectedQualityId": "1080p",
+            "fileName": "video.mp4",
+            "outputName": "video",
+            "subtitleMode": "sidecar-srt",
+            "subtitleLanguages": ["en", "id"],
+            "subtitleLabel": "Sidecar SRT · en, id",
+            "concurrency": 4,
+            "useProxy": false,
+            "elapsedMs": 100
+        });
+        persist(&job_dir, &job).unwrap();
+
+        let app = load_app(
+            root.clone(),
+            job_dir,
+            out_dir.clone(),
+            EngineSettings {
+                output_dir: out_dir,
+                custom_output_dir: None,
+                max_concurrent_jobs: 2,
+                speed_limit_kbps: 0,
+                filename_template: DEFAULT_FILENAME_TEMPLATE.into(),
+                proxy_url: None,
+            },
+            &root,
+        )
+        .unwrap();
+        let (resume_task, _) = prepare_resume_task(&app, job_id, &json!({})).unwrap();
+        assert_eq!(
+            resume_task.params.subtitles,
+            Some(SubtitleOptions {
+                mode: SubtitleMode::SidecarSrt,
+                languages: vec!["en".into(), "id".into()],
+            })
+        );
+
+        app.jobs.lock().unwrap().get_mut(job_id).unwrap()["status"] = json!("error");
+        let (retry_task, _) = prepare_retry_task(&app, job_id).unwrap();
+        assert_eq!(
+            retry_task.params.subtitles,
+            Some(SubtitleOptions {
+                mode: SubtitleMode::SidecarSrt,
+                languages: vec!["en".into(), "id".into()],
+            })
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn playlist_endpoint_rejects_invalid_url_and_fails_closed_without_proxy() {
+        let root = temp_engine_dir("playlist-validation");
+        let app = test_app(&root, 2);
+        let missing = resolve_playlist_request(&json!({}), &app).unwrap_err();
+        assert!(missing.contains("HTTP/HTTPS"));
+
+        let bad_scheme =
+            resolve_playlist_request(&json!({ "url": "file:///C:/secret.txt" }), &app).unwrap_err();
+        assert!(bad_scheme.contains("HTTP/HTTPS"));
+
+        let creds =
+            resolve_playlist_request(&json!({ "url": "https://user:pass@example.test/list" }), &app)
+                .unwrap_err();
+        assert!(creds.contains("kredensial"));
+
+        let prev = std::env::var_os("HLS_PROXY_URL");
+        unsafe { std::env::remove_var("HLS_PROXY_URL") };
+        let proxy_err = resolve_playlist_request(&json!({
+            "url": "https://www.youtube.com/playlist?list=PL123",
+            "useProxy": true
+        }), &app)
+        .unwrap_err();
+        if let Some(val) = prev {
+            unsafe { std::env::set_var("HLS_PROXY_URL", val) };
+        }
+        assert!(proxy_err.contains("HLS_PROXY_URL"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proxy_settings_reject_embedded_credentials_and_never_leak_secrets() {
+        let root = temp_engine_dir("proxy-secrets");
+        let app = test_app(&root, 2);
+
+        let err = apply_settings_update(
+            &app,
+            &json!({ "proxyUrl": "http://alice:supersecret@127.0.0.1:8080" }),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 400);
+        assert!(err.1.contains("embedded credentials"));
+
+        let snapshot =
+            apply_settings_update(&app, &json!({ "proxyUrl": "socks5h://127.0.0.1:9050" }))
+                .unwrap();
+        assert_eq!(snapshot["proxyUrl"], "socks5h://127.0.0.1:9050");
+
+        *app.proxy_auth.write().unwrap() = Some(ProxyAuth {
+            username: "alice".into(),
+            password: "supersecret".into(),
+        });
+        let snap_with_auth = app.settings_snapshot();
+        assert_eq!(snap_with_auth["proxyAuthConfigured"], true);
+        let serialized_snap = snap_with_auth.to_string();
+        assert!(!serialized_snap.contains("alice"));
+        assert!(!serialized_snap.contains("supersecret"));
+
+        let disk_cfg = fs::read_to_string(config_path(&app.data_dir)).unwrap();
+        assert!(disk_cfg.contains("socks5h://127.0.0.1:9050"));
+        assert!(!disk_cfg.contains("alice"));
+        assert!(!disk_cfg.contains("supersecret"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proxy_precedence_prefers_env_over_settings_and_fails_closed_on_invalid() {
+        let auth = ProxyAuth {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+
+        let (none_url, none_status) = resolve_proxy_with(None, None, Some(&auth)).unwrap();
+        assert_eq!(none_url, None);
+        assert_eq!(none_status.source, "unconfigured");
+        assert!(!none_status.configured);
+
+        let (settings_url, settings_status) =
+            resolve_proxy_with(None, Some("http://127.0.0.1:8080"), Some(&auth)).unwrap();
+        assert_eq!(
+            settings_url.as_deref(),
+            Some("http://alice:secret@127.0.0.1:8080/")
+        );
+        assert_eq!(settings_status.source, "settings");
+        assert!(settings_status.configured);
+
+        let (env_url, env_status) = resolve_proxy_with(
+            Some("http://envuser:envpass@proxy.example:3128"),
+            Some("http://127.0.0.1:8080"),
+            Some(&auth),
+        )
+        .unwrap();
+        assert_eq!(
+            env_url.as_deref(),
+            Some("http://envuser:envpass@proxy.example:3128")
+        );
+        assert_eq!(env_status.source, "env");
+        assert_eq!(
+            env_status.env_override.as_deref(),
+            Some("http://proxy.example:3128")
+        );
+
+        assert!(validate_saved_proxy_url("ftp://127.0.0.1:8080").is_err());
+        assert!(validate_saved_proxy_url("socks4://127.0.0.1:1080").is_err());
+        assert!(validate_saved_proxy_url("socks5://127.0.0.1").is_err());
+        assert!(resolve_proxy_with(Some("ftp://bad:21"), None, None).is_err());
+    }
+
+    #[test]
+    fn proxy_auth_endpoint_requires_token_and_rejects_extension_origin() {
+        let token = "tok-secret";
+        let empty = vec![];
+        let req_ext = "POST /proxy-auth HTTP/1.1\r\nOrigin: chrome-extension://abcdef\r\n\r\n";
+        assert_eq!(
+            authorize_request(req_ext, "POST", "/proxy-auth", token, false, &empty),
+            Err((401, "Authentication required."))
+        );
+        let req_tok = "POST /proxy-auth HTTP/1.1\r\nX-IntClip-Token: tok-secret\r\n\r\n";
+        assert_eq!(
+            authorize_request(req_tok, "POST", "/proxy-auth", token, false, &empty),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn playlist_queue_respects_max_concurrent_and_collision_safe_filenames() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("intclip-playlist-dedup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut reserved = std::collections::HashSet::new();
+        let first = unique_output_path(&dir, "Episode 1", "mp4", &reserved);
+        reserved.insert(first.file_name().unwrap().to_string_lossy().to_ascii_lowercase());
+        fs::write(&first, b"x").unwrap();
+        let second = unique_output_path(&dir, "Episode 1", "mp4", &reserved);
+        reserved.insert(second.file_name().unwrap().to_string_lossy().to_ascii_lowercase());
+        fs::write(&second, b"y").unwrap();
+        let third = unique_output_path(&dir, "Episode 1", "mp4", &reserved);
+
+        assert_eq!(first.file_name().unwrap().to_string_lossy(), "Episode 1.mp4");
+        assert_eq!(
+            second.file_name().unwrap().to_string_lossy(),
+            "Episode 1 (1).mp4"
+        );
+        assert_eq!(
+            third.file_name().unwrap().to_string_lossy(),
+            "Episode 1 (2).mp4"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut queue = FifoQueue::new(2);
+        for i in 1..=4u64 {
+            queue.enqueue(format!("pl-job-{i}"), i);
+        }
+        let started1 = queue.next_dispatchable();
+        let started2 = queue.next_dispatchable();
+        let started3 = queue.next_dispatchable();
+        assert_eq!(started1.as_ref().map(|(id, _)| id.as_str()), Some("pl-job-1"));
+        assert_eq!(started2.as_ref().map(|(id, _)| id.as_str()), Some("pl-job-2"));
+        assert!(started3.is_none(), "scheduler must cap active jobs at max_concurrent_jobs=2");
     }
 }

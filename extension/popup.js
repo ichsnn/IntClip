@@ -12,6 +12,7 @@ const launching = new Set();
 let toastTimer = null;
 let streamRefreshPromise = null;
 let ytdlpAvailable = null;
+let ffmpegAvailable = null;
 let sseAbortController = null;
 let sseReconnectTimer = null;
 let sseConnected = false;
@@ -103,7 +104,7 @@ function refreshStreams(manual = false) {
   if (currentTabId == null) return Promise.resolve();
   const list = $("streamList");
   const refreshButton = $("refreshStreams");
-  if (!manual && list.contains(document.activeElement) && document.activeElement.matches(".quality-select")) {
+  if (!manual && list.contains(document.activeElement) && document.activeElement.matches(".quality-select, .clip-input, .clip-accurate, .clip-summary")) {
     return Promise.resolve();
   }
   if (streamRefreshPromise) {
@@ -190,7 +191,10 @@ function refreshStreams(manual = false) {
         select.disabled = ytdlpMissing || qualityState.loading || choices.length < 2;
         select.addEventListener("change", () => { qualityState.selected = select.value; });
         detail.append(title, meta);
-        if (!ytdlpMissing) detail.append(select);
+        if (!ytdlpMissing) {
+          detail.append(select);
+          detail.append(buildClipControls(qualityState));
+        }
         detail.append(url);
         const action = document.createElement("button"); action.className = "download-button";
         action.innerHTML = launching.has(item.url) ? "Starting…" : `${DL_ICON}<span>Download</span>`;
@@ -242,6 +246,9 @@ function loadQualityOptions(item) {
     state.qualities = data.qualities || [];
     state.selectedId = data.selectedId;
     if (data.sourceType) state.sourceType = data.sourceType;
+    if (Number.isFinite(Number(data.durationSecs)) && Number(data.durationSecs) > 0) {
+      state.durationSecs = Number(data.durationSecs);
+    }
     if (typeof data.title === "string" && data.title.trim()) state.title = data.title.trim();
     if (data.thumbnail && !thumbnailCache.has(url)) thumbnailCache.set(url, data.thumbnail);
   })().catch(error => {
@@ -354,6 +361,7 @@ async function checkEngine() {
     const data = await response.json();
     const prevYtdlp = ytdlpAvailable;
     ytdlpAvailable = typeof data.ytdlpAvailable === "boolean" ? data.ytdlpAvailable : null;
+    ffmpegAvailable = typeof data.ffmpegAvailable === "boolean" ? data.ffmpegAvailable : null;
     $("connection").textContent = data.proxyConfigured ? "● Connected · Proxy" : "● Connected";
     $("connection").title = data.proxyConfigured ? "Engine connected · Proxy ready" : "Engine connected · Proxy not configured";
     $("connection").classList.add("online");
@@ -380,30 +388,144 @@ async function checkIp() {
   } catch (error) { $("ip").textContent = `Check failed: ${error.message}`; }
 }
 
+function parseClipTimestamp(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return { value: null };
+  if (trimmed.startsWith("-")) return { error: "Timestamp must be non-negative." };
+  const parts = trimmed.split(":");
+  if (parts.length > 3) return { error: "Use SS, MM:SS, or HH:MM:SS." };
+  const parseNum = s => (/^\d+(?:\.\d+)?$/.test(s.trim()) ? Number(s.trim()) : NaN);
+  let secs = NaN;
+  if (parts.length === 1) {
+    secs = parseNum(parts[0]);
+  } else if (parts.length === 2) {
+    const m = /^\d+$/.test(parts[0].trim()) ? Number(parts[0].trim()) : NaN;
+    const s = parseNum(parts[1]);
+    if (Number.isFinite(m) && Number.isFinite(s) && s < 60) secs = m * 60 + s;
+  } else {
+    const h = /^\d+$/.test(parts[0].trim()) ? Number(parts[0].trim()) : NaN;
+    const m = /^\d+$/.test(parts[1].trim()) ? Number(parts[1].trim()) : NaN;
+    const s = parseNum(parts[2]);
+    if (Number.isFinite(h) && Number.isFinite(m) && Number.isFinite(s) && m < 60 && s < 60) secs = h * 3600 + m * 60 + s;
+  }
+  if (!Number.isFinite(secs) || secs < 0) return { error: "Invalid clip timestamp." };
+  return { value: secs };
+}
+
+function evaluateClipState(qualityState) {
+  const s = parseClipTimestamp(qualityState?.clipStart);
+  const e = parseClipTimestamp(qualityState?.clipEnd);
+  if (s.error || e.error) return { ok: false, active: true, error: s.error || e.error };
+  let start = s.value;
+  let end = e.value;
+  if (end !== null && end <= 0) return { ok: false, active: true, error: "End must be > 0." };
+  if (start !== null && end !== null && start >= end) return { ok: false, active: true, error: "Start must be < End." };
+  const dur = Number.isFinite(qualityState?.durationSecs) && qualityState.durationSecs > 0 ? qualityState.durationSecs : null;
+  if (dur !== null) {
+    if (start !== null && start >= dur) return { ok: false, active: true, error: "Start exceeds duration." };
+    if (end !== null && end > dur) end = dur;
+    if (start !== null && end !== null && start >= end) return { ok: false, active: true, error: "Start must be < End." };
+  }
+  const active = end !== null || (start !== null && start > 0);
+  if (!active) return { ok: true, active: false };
+  if (ffmpegAvailable === false) {
+    return { ok: false, active: true, error: "FFmpeg required for trimming (install in Desktop Settings)." };
+  }
+  const effStart = start ?? 0;
+  const effEnd = end ?? dur;
+  const label = effEnd !== null ? `${Math.round((effEnd - effStart) * 10) / 10}s clip` : "trimmed to end";
+  return { ok: true, active: true, startSeconds: start, endSeconds: end, accurate: qualityState?.clipAccurate === true, label };
+}
+
+function buildClipControls(qualityState) {
+  const box = document.createElement("details");
+  box.className = "clip-box";
+  box.open = Boolean(qualityState.clipOpen || qualityState.clipStart || qualityState.clipEnd);
+  box.addEventListener("toggle", () => { qualityState.clipOpen = box.open; });
+
+  const summary = document.createElement("summary");
+  summary.className = "clip-summary";
+  summary.textContent = "Clip range";
+  box.append(summary);
+
+  const row = document.createElement("div");
+  row.className = "clip-inputs";
+
+  const startInput = document.createElement("input");
+  startInput.className = "clip-input";
+  startInput.type = "text";
+  startInput.placeholder = "Start (0:00)";
+  startInput.value = qualityState.clipStart || "";
+  startInput.setAttribute("aria-label", "Clip start time");
+
+  const endInput = document.createElement("input");
+  endInput.className = "clip-input";
+  endInput.type = "text";
+  endInput.placeholder = "End";
+  endInput.value = qualityState.clipEnd || "";
+  endInput.setAttribute("aria-label", "Clip end time");
+
+  const exactLabel = document.createElement("label");
+  exactLabel.className = "clip-exact";
+  const exactCheck = document.createElement("input");
+  exactCheck.className = "clip-accurate";
+  exactCheck.type = "checkbox";
+  exactCheck.checked = qualityState.clipAccurate === true;
+  exactLabel.append(exactCheck, "Exact");
+
+  const note = document.createElement("span");
+  note.className = "clip-note";
+  const syncNote = () => {
+    const st = evaluateClipState(qualityState);
+    note.classList.toggle("error", !st.ok);
+    note.textContent = !st.ok ? st.error : st.active ? `${st.label}${st.accurate ? " · re-encode" : " · fast copy"}` : "";
+  };
+  startInput.addEventListener("input", () => { qualityState.clipStart = startInput.value; syncNote(); });
+  endInput.addEventListener("input", () => { qualityState.clipEnd = endInput.value; syncNote(); });
+  exactCheck.addEventListener("change", () => { qualityState.clipAccurate = exactCheck.checked; syncNote(); });
+  syncNote();
+
+  row.append(startInput, endInput, exactLabel);
+  box.append(row, note);
+  return box;
+}
+
 async function startDownload(item, button) {
   if (launching.has(item.url)) return;
-  if (requiresYtdlp(item, qualityCache.get(item.url)) && ytdlpAvailable === false) {
+  const qualityState = qualityCache.get(item.url);
+  if (requiresYtdlp(item, qualityState) && ytdlpAvailable === false) {
     $("footerStatus").textContent = "Requires yt-dlp: open IntClip Desktop → Settings → Engine & Tools → Install.";
+    return;
+  }
+  const clipState = evaluateClipState(qualityState);
+  if (!clipState.ok) {
+    $("footerStatus").textContent = clipState.error;
     return;
   }
   launching.add(item.url); button.disabled = true; button.textContent = "Starting…";
   try {
     const settings = await localGet(DEFAULTS);
-    const qualityState = qualityCache.get(item.url);
     const qualityId = qualityState?.selected ?? qualityState?.selectedId;
     const selectedChoice = (qualityState?.qualities || []).find(q => String(q.id ?? "") === String(qualityId ?? ""));
+    const payload = {
+      url: item.url,
+      sourceType: qualityState?.sourceType || item.sourceType,
+      concurrency: Number(settings.workerCount) || 8,
+      outputName: qualityState?.title || item.title || "HLS video",
+      qualityId,
+      qualityLabel: selectedChoice?.label || undefined,
+      useProxy: settings.networkRoute === "proxy",
+      browserHeadersByOrigin: settings.useBrowserSession ? item.browserHeadersByOrigin : undefined
+    };
+    if (clipState.active) {
+      if (clipState.startSeconds !== null) payload.clipStartSeconds = clipState.startSeconds;
+      if (clipState.endSeconds !== null) payload.clipEndSeconds = clipState.endSeconds;
+      payload.clipAccurate = clipState.accurate;
+      if (qualityState?.durationSecs) payload.durationSecs = qualityState.durationSecs;
+    }
     const response = await apiFetch("/download", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        url: item.url,
-        sourceType: qualityState?.sourceType || item.sourceType,
-        concurrency: Number(settings.workerCount) || 8,
-        outputName: qualityState?.title || item.title || "HLS video",
-        qualityId,
-        qualityLabel: selectedChoice?.label || undefined,
-        useProxy: settings.networkRoute === "proxy",
-        browserHeadersByOrigin: settings.useBrowserSession ? item.browserHeadersByOrigin : undefined
-      })
+      body: JSON.stringify(payload)
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Could not start download.");
@@ -425,7 +547,7 @@ async function startDownload(item, button) {
 }
 
 function isActiveJob(job) {
-  return !["completed", "error", "cancelled"].includes(job.status);
+  return !["completed", "error", "cancelled", "paused"].includes(job.status);
 }
 
 function formatElapsedMs(ms) {
@@ -464,6 +586,26 @@ async function cancelJob(jobId) {
     await apiFetch(`/jobs/${jobId}/cancel`, { method: "POST" });
     await refreshJobs();
   } catch { $("footerStatus").textContent = "Could not cancel download"; }
+}
+
+async function pauseJob(jobId) {
+  try {
+    const response = await apiFetch(`/jobs/${jobId}/pause`, { method: "POST" });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || "Could not pause download.");
+    $("footerStatus").textContent = "Download paused";
+    await refreshJobs();
+  } catch (error) { $("footerStatus").textContent = error.message || "Could not pause download"; }
+}
+
+async function resumeJob(jobId) {
+  try {
+    const response = await apiFetch(`/jobs/${jobId}/resume`, { method: "POST" });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || "Could not resume download.");
+    $("footerStatus").textContent = "Download resumed";
+    await refreshJobs();
+  } catch (error) { $("footerStatus").textContent = error.message || "Could not resume download"; }
 }
 
 async function retryJob(jobId) {
@@ -533,6 +675,7 @@ async function openJobAction(jobId, action, failMessage) {
 
 function makeJobCard(job, history = false) {
   const isQueued = !history && job.status === "queued";
+  const isPaused = !history && job.status === "paused";
   const row = document.createElement("article"); row.className = history ? "job-card history-card" : "job-card";
   row.dataset.status = history ? "completed" : job.status;
   const detail = document.createElement("div"); detail.className = "job-top";
@@ -544,17 +687,23 @@ function makeJobCard(job, history = false) {
   const stats = document.createElement("div"); stats.className = "job-stats";
   const progress = document.createElement("span");
   if (history) {
-    progress.textContent = job.qualityLabel || "MP4";
+    progress.textContent = [job.qualityLabel || "MP4", job.clipLabel ? `Clip ${job.clipLabel}` : ""].filter(Boolean).join(" · ");
   } else if (isQueued) {
-    progress.textContent = "Waiting in queue";
+    const pct = Number.isFinite(job.progress) ? job.progress : 0;
+    progress.textContent = pct > 0 ? `Waiting in queue · ${pct}% saved` : "Waiting in queue";
+  } else if (isPaused) {
+    const pct = Number.isFinite(job.progress) ? job.progress : 0;
+    const segmentsText = job.totalSegments > 0 ? ` · ${job.completedSegments || 0}/${job.totalSegments} segments` : "";
+    progress.textContent = `Paused · ${pct}%${segmentsText}`;
   } else {
     const pct = Number.isFinite(job.progress) ? job.progress : 0;
     const segmentsText = job.totalSegments > 0 ? ` · ${job.completedSegments || 0}/${job.totalSegments} segments` : "";
     progress.textContent = `${job.qualityLabel ? `${job.qualityLabel} · ` : ""}${pct}%${segmentsText}`;
   }
-  const speed = document.createElement("span"); speed.textContent = history ? (job.fileSize ? `${(job.fileSize / 1_000_000).toFixed(1)} MB` : "Complete") : (isQueued ? "" : speedText(job.speedBytesPerSec));
+  const isPostProcess = !history && ["merging", "remuxing"].includes(job.status);
+  const speed = document.createElement("span"); speed.textContent = history ? (job.fileSize ? `${(job.fileSize / 1_000_000).toFixed(1)} MB` : "Complete") : ((isQueued || isPaused || isPostProcess) ? "" : speedText(job.speedBytesPerSec));
   const elapsed = document.createElement("span"); elapsed.className = "elapsed-time"; elapsed.textContent = isQueued ? "" : `Elapsed ${elapsedText(job)}`;
-  if (!history && !isQueued && isActiveJob(job)) {
+  if (!history && !isQueued && !isPaused && isActiveJob(job)) {
     const startedAt = Number(job.startedAt || job.createdAt || 0);
     if (startedAt > 0) elapsed.dataset.startedAt = String(startedAt);
   }
@@ -595,8 +744,23 @@ function makeJobCard(job, history = false) {
     folder.addEventListener("click", () => openJobAction(job.id, "open-folder", "Could not open folder."));
     actions.append(play, folder);
   } else if (["queued", "downloading_playlist", "downloading_segments", "merging", "remuxing", "running"].includes(job.status)) {
+    const pause = document.createElement("button"); pause.className = "pause-button"; pause.textContent = "Pause";
+    pause.addEventListener("click", () => pauseJob(job.id));
     const cancel = document.createElement("button"); cancel.className = "cancel-button"; cancel.textContent = "Cancel";
-    cancel.addEventListener("click", () => cancelJob(job.id)); actions.append(cancel);
+    cancel.addEventListener("click", () => cancelJob(job.id));
+    actions.append(pause, cancel);
+  } else if (job.status === "paused") {
+    if (job.canResume !== false) {
+      const resume = document.createElement("button"); resume.className = "resume-button"; resume.textContent = "Resume";
+      resume.addEventListener("click", () => resumeJob(job.id));
+      actions.append(resume);
+    }
+    const cancel = document.createElement("button"); cancel.className = "cancel-button"; cancel.textContent = "Cancel";
+    cancel.addEventListener("click", () => cancelJob(job.id));
+    const remove = document.createElement("button"); remove.className = "remove-button"; remove.textContent = "Remove";
+    remove.title = "Remove this paused download and its partial checkpoint.";
+    remove.addEventListener("click", () => removeJob(job));
+    actions.append(cancel, remove);
   }
   if (["error", "cancelled"].includes(job.status) && job.canRetry !== false) {
     const retry = document.createElement("button"); retry.className = "retry-button"; retry.textContent = "Retry";
@@ -769,7 +933,7 @@ $("refreshStreams").addEventListener("click", () => {
 
 async function renderExtUpdateInfo(info) {
   extUpdateInfo = info || null;
-  const manifestVersion = chrome.runtime?.getManifest?.().version || "0.2.0";
+  const manifestVersion = chrome.runtime?.getManifest?.().version || "0.3.0";
   $("extUpdateVersion").textContent = `v${info?.currentVersion || manifestVersion}`;
   const pill = $("extUpdateStatus");
   const installBtn = $("installExtUpdate");
