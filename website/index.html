@@ -149,6 +149,7 @@
                           <option value="all">All statuses</option>
                           <option value="completed">Completed</option>
                           <option value="uncompleted">Uncompleted</option>
+                          <option value="paused">Paused</option>
                           <option value="failed">Failed</option>
                           <option value="other">Other</option>
                         </select>
@@ -605,15 +606,17 @@ https://example.com/course/lesson-03-workflow</textarea>
                           <span class="app-mini-btn">Browse…</span>
                           <span class="app-subtle-btn">Open</span>
                         </div>
+                        <div class="app-setting-row"><span>Partial download cache</span><span>12.4 MB (1 paused)</span></div>
                       </div>
                       <div class="app-settings-card">
                         <span class="app-card-label">Queue &amp; Speed</span>
                         <div class="app-setting-row"><span>Max concurrent downloads</span><span class="app-select compact">2</span></div>
                         <div class="app-setting-row"><span>Speed limit (per download)</span><span class="app-select compact">Unlimited</span></div>
-                        <div class="app-setting-row"><span>Filename template</span><span class="app-select compact">Title [quality]</span></div>
+                        <div class="app-setting-row"><span>Filename template</span><span class="app-select compact">Title [quality] [clip]</span></div>
                       </div>
                       <div class="app-settings-card">
                         <span class="app-card-label">Background &amp; Notifications</span>
+                        <div class="app-setting-check"><span class="app-check"></span><span>Watch clipboard for video/HLS URLs</span></div>
                         <div class="app-setting-check"><span class="app-check"></span><span>Minimize to tray on close</span></div>
                         <div class="app-setting-check"><span class="app-check"></span><span>Start with Windows</span></div>
                         <div class="app-setting-check"><span class="app-check checked"></span><span>Show Windows notifications when backgrounded</span></div>
@@ -632,7 +635,10 @@ https://example.com/course/lesson-03-workflow</textarea>
                       </div>
                       <div class="app-settings-card">
                         <span class="app-card-label">Proxy Configuration</span>
-                        <div class="app-setting-row"><span>Proxy (HLS_PROXY_URL)</span><span class="app-diag-pill">Not configured</span></div>
+                        <div class="app-setting-row"><span>Proxy status</span><span class="app-pill completed">Saved in settings</span></div>
+                        <div class="app-setting-row"><span>Proxy endpoint</span><code>socks5h://127.0.0.1:9050</code></div>
+                        <div class="app-setting-row"><span>Credentials</span><span class="app-diag-pill">Windows Credential Manager</span></div>
+                        <div class="app-setting-row"><span>Connectivity</span><span class="app-mini-btn">Test proxy &amp; Check IP</span></div>
                       </div>
                     </div>
 
@@ -701,19 +707,19 @@ https://example.com/course/lesson-03-workflow</textarea>
               <span class="mode-pill">Windows 10 &amp; 11 · Core App</span>
             </div>
             <h3>Desktop App</h3>
-            <p>Works completely on its own with everything built in. Paste a single link or a whole batch, organize your queue, and stay notified when files are ready.</p>
+            <p>Works completely on its own with everything built in. Grab single links, batches, or playlists, trim exact clips, pause across restarts, and stay notified.</p>
             <ul class="check-list">
               <li>
                 <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
-                <span>Single link or Batch URLs with shared quality</span>
+                <span>Single URL, Batch URLs &amp; Playlist picker with subtitles</span>
               </li>
               <li>
                 <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
-                <span>Automatic clean file naming &amp; duplicate numbering</span>
+                <span>Clip trimming (start/end range) &amp; cross-restart Pause / Resume</span>
               </li>
               <li>
                 <svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
-                <span>Runs quietly in your Windows system tray</span>
+                <span>Drag &amp; drop capture and lightweight tray mode (zero idle WebView2 RAM)</span>
               </li>
             </ul>
           </article>
@@ -797,8 +803,8 @@ https://example.com/course/lesson-03-workflow</textarea>
                   <path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>
                 </svg>
               </div>
-              <h3>Video or audio-only</h3>
-              <p>Keep sharp MP4 videos, or save just the sound as clean M4A or universal MP3 files for offline listening.</p>
+              <h3>Video, audio &amp; subtitles</h3>
+              <p>Keep sharp MP4 videos with embedded or sidecar subtitles (.srt / .vtt), or save just the sound as clean M4A or MP3 files.</p>
             </div>
             <div class="micro-formats" aria-hidden="true">
               <div class="chip-row">
@@ -808,11 +814,11 @@ https://example.com/course/lesson-03-workflow</textarea>
                 </span>
                 <span class="fmt-chip">
                   <svg class="icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
-                  <span>M4A Audio</span>
+                  <span>M4A / MP3</span>
                 </span>
                 <span class="fmt-chip">
-                  <svg class="icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
-                  <span>MP3 Audio</span>
+                  <svg class="icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M7 15h4M15 15h2M7 11h2M13 11h4"/></svg>
+                  <span>SRT / VTT</span>
                 </span>
               </div>
             </div>
@@ -826,8 +832,8 @@ https://example.com/course/lesson-03-workflow</textarea>
                   <line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>
                 </svg>
               </div>
-              <h3>Smart queue &amp; speed cap</h3>
-              <p>Line up as many links as you like, set a gentle speed cap, and retry interrupted items with a single click.</p>
+              <h3>Pause, clip &amp; playlist queue</h3>
+              <p>Pause and resume across restarts, trim exact start/end ranges, pick videos from playlists, and cap per-job speeds.</p>
             </div>
             <div class="micro-queue" aria-hidden="true">
               <div class="micro-queue-row">
@@ -835,11 +841,9 @@ https://example.com/course/lesson-03-workflow</textarea>
                 <span>2 downloading · 3 queued</span>
               </div>
               <div class="micro-queue-chips">
-                <span class="ui-chip">Speed cap</span>
-                <span class="ui-chip accent">
-                  <svg class="icon" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
-                  <span>Retry</span>
-                </span>
+                <span class="ui-chip">Pause / Resume</span>
+                <span class="ui-chip">Clip trim</span>
+                <span class="ui-chip accent">Playlist</span>
               </div>
             </div>
           </article>
@@ -853,7 +857,7 @@ https://example.com/course/lesson-03-workflow</textarea>
                 </svg>
               </div>
               <h3>Quiet background utility</h3>
-              <p>Tuck IntClip into your Windows system tray while downloads finish, and get a clean native notification the moment a file is ready.</p>
+              <p>Close IntClip to your Windows system tray to release WebView2 memory while downloads and native notifications keep running.</p>
             </div>
             <div class="micro-toast" aria-hidden="true">
               <img src="./favicon.png" width="32" height="32" alt="">
@@ -904,11 +908,11 @@ https://example.com/course/lesson-03-workflow</textarea>
                 </svg>
               </div>
               <h3>Private &amp; portable by design</h3>
-              <p>Everything runs strictly on your PC with zero analytics. Use the optional VPN/proxy toggle or run IntClip straight from a folder.</p>
+              <p>Everything runs locally with zero telemetry. Configure HTTP/SOCKS5 proxies in Settings with Windows Credential Manager auth or run portable.</p>
             </div>
             <div class="micro-trust" aria-hidden="true">
               <span class="ui-chip">100% Local</span>
-              <span class="ui-chip">Zero Telemetry</span>
+              <span class="ui-chip">Credential Manager</span>
               <span class="ui-chip">Portable Ready</span>
             </div>
           </article>
