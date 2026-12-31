@@ -420,7 +420,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           mergedHeaders.set(origin, { ...(mergedHeaders.get(origin) || {}), ...hdrs });
         }
       }
-      const capturedHeaders = Object.fromEntries(mergedHeaders);
+      const pinnedOrigins = getStreamOrigins(message.tabId);
+      const orderedHeaders = new Map();
+      for (const origin of pinnedOrigins) {
+        if (mergedHeaders.has(origin)) orderedHeaders.set(origin, mergedHeaders.get(origin));
+      }
+      for (const [origin, hdrs] of mergedHeaders) {
+        if (!orderedHeaders.has(origin)) orderedHeaders.set(origin, hdrs);
+      }
+      const capturedHeaders = Object.fromEntries(orderedHeaders);
       const pageDuration = Number.isFinite(pageInfo.duration) && pageInfo.duration > 0 ? pageInfo.duration : undefined;
       sendResponse({
         playing: isTabPlaying(message.tabId),
@@ -463,21 +471,41 @@ chrome.webRequest.onBeforeRequest.addListener(details => {
   }
 }, { urls: ["<all_urls>"] });
 
+function getStreamOrigins(tabId) {
+  const origins = new Set();
+  for (const item of streamsByTab.get(tabId) || []) {
+    try { origins.add(new URL(item.url).origin); } catch { /* ignore */ }
+  }
+  return origins;
+}
+
+function evictOriginHeaders(byOrigin, pinnedOrigins, maxEntries) {
+  if (byOrigin.size <= maxEntries) return;
+  for (const key of [...byOrigin.keys()]) {
+    if (byOrigin.size <= maxEntries) break;
+    if (!pinnedOrigins.has(key)) byOrigin.delete(key);
+  }
+  while (byOrigin.size > maxEntries * 2) {
+    byOrigin.delete(byOrigin.keys().next().value);
+  }
+}
+
 function recordOriginHeaders(tabId, origin, nonCredHeaders, fullHeaders) {
   if (!Number.isInteger(tabId) || tabId < 0 || !origin) return;
+  const pinnedOrigins = getStreamOrigins(tabId);
   if (Object.keys(nonCredHeaders || {}).length) {
     let byOrigin = mediaHeadersByTab.get(tabId);
     if (!byOrigin) mediaHeadersByTab.set(tabId, byOrigin = new Map());
     byOrigin.delete(origin);
     byOrigin.set(origin, nonCredHeaders);
-    while (byOrigin.size > 10) byOrigin.delete(byOrigin.keys().next().value);
+    evictOriginHeaders(byOrigin, pinnedOrigins, 24);
   }
   if (useBrowserSession && Object.keys(fullHeaders || {}).length) {
     let byOrigin = sessionHeadersByTab.get(tabId);
     if (!byOrigin) sessionHeadersByTab.set(tabId, byOrigin = new Map());
     byOrigin.delete(origin);
     byOrigin.set(origin, fullHeaders);
-    while (byOrigin.size > 10) byOrigin.delete(byOrigin.keys().next().value);
+    evictOriginHeaders(byOrigin, pinnedOrigins, 24);
   }
 }
 
@@ -531,6 +559,13 @@ chrome.webRequest.onHeadersReceived.addListener(details => {
   if (IGNORED_MEDIA_SEGMENT_RE.test(details.url)) return;
   const headers = details.responseHeaders || [];
   const contentType = headers.find(h => h.name.toLowerCase() === "content-type")?.value || "";
+  if (details.statusCode >= 200 && details.statusCode < 300 && /mpegurl|vnd\.apple\.mpegurl/i.test(contentType)) {
+    if (pending) {
+      recordOriginHeaders(pending.tabId, pending.origin, pending.nonCredHeaders, pending.fullHeaders);
+    }
+    addStream(details.tabId, details.url, "MIME type", "hls", { frameId: details.frameId });
+    return;
+  }
   const totalBytes = extractTotalMediaBytes(headers);
   if (
     DIRECT_VIDEO_URL_RE.test(details.url) &&

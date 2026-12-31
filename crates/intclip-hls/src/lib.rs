@@ -3,7 +3,7 @@ use intclip_core::{
     to_iso639_2_language,
 };
 use reqwest::blocking::Client;
-use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -274,6 +274,8 @@ pub struct DownloadResult {
 struct SegmentTask {
     index: usize,
     url: String,
+    fallback_query: Option<String>,
+    playlist_origin: String,
     path: PathBuf,
 }
 
@@ -589,6 +591,75 @@ fn is_rate_limit_status(status: reqwest::StatusCode, retry_after: Option<Duratio
         || (status == reqwest::StatusCode::SERVICE_UNAVAILABLE && retry_after.is_some())
 }
 
+fn extract_auth_reason(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get("x-auth-reason")?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut sanitized = String::with_capacity(raw.len().min(64));
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if sanitized.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':') {
+            sanitized.push(ch);
+            prev_space = false;
+        } else if ch.is_ascii_whitespace() && !prev_space && !sanitized.is_empty() {
+            sanitized.push(' ');
+            prev_space = true;
+        }
+    }
+    let trimmed = sanitized.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn format_http_status_error(status: reqwest::StatusCode, auth_reason: Option<&str>) -> String {
+    match auth_reason {
+        Some(reason) => format!(
+            "HTTP request failed (status {}, reason: {reason}).",
+            status.as_u16()
+        ),
+        None => format!("HTTP request failed (status {}).", status.as_u16()),
+    }
+}
+
+fn is_auth_rate_limit_reason(auth_reason: Option<&str>) -> bool {
+    let Some(reason) = auth_reason else {
+        return false;
+    };
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("expired") || lower.contains("invalid") || lower.contains("missing") {
+        return false;
+    }
+    [
+        "rate",
+        "limit",
+        "burst",
+        "throttl",
+        "too_many",
+        "too-many",
+        "slow",
+        "velocity",
+        "flood",
+        "busy",
+        "rpm",
+        "rps",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_rate_limit_response(
+    status: reqwest::StatusCode,
+    retry_after: Option<Duration>,
+    auth_reason: Option<&str>,
+) -> bool {
+    is_rate_limit_status(status, retry_after)
+        || (matches!(status.as_u16(), 401 | 403)
+            && (retry_after.is_some() || is_auth_rate_limit_reason(auth_reason)))
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HlsAdapter;
 
@@ -722,6 +793,7 @@ impl HlsAdapter {
             &client,
             &request.playlist_url,
             browser_headers,
+            None,
             &host_limiter,
             cancelled,
             paused,
@@ -791,6 +863,7 @@ impl HlsAdapter {
             }
         };
 
+        let mut inherited_query_used = false;
         let mut video_url = reqwest::Url::parse(&video_playlist_url)
             .map_err(|error| HlsError::Network(error.to_string()))?;
         let mut video_text = if video_playlist_url == request.playlist_url {
@@ -799,14 +872,20 @@ impl HlsAdapter {
             // Audio rendition already resolved separately; no need to fetch video playlist.
             String::new()
         } else {
-            fetch_text_with_policy(
+            let (text, effective_url, used_inherited) = fetch_child_text_with_policy(
                 &client,
                 &video_playlist_url,
+                &master_url,
                 browser_headers,
                 &host_limiter,
                 cancelled,
                 paused,
-            )?
+            )?;
+            inherited_query_used |= used_inherited;
+            video_playlist_url = effective_url;
+            video_url = reqwest::Url::parse(&video_playlist_url)
+                .map_err(|error| HlsError::Network(error.to_string()))?;
+            text
         };
         if !video_text.is_empty() {
             if let Inspection::Master {
@@ -860,18 +939,25 @@ impl HlsAdapter {
                     })
                     .collect();
                 }
+                let parent_url = video_url.clone();
                 video_playlist_url = resolve_url(&video_url, &nested_quality.uri)?;
                 video_url = reqwest::Url::parse(&video_playlist_url)
                     .map_err(|error| HlsError::Network(error.to_string()))?;
                 if !(is_audio_only && audio_playlist_url.is_some()) {
-                    video_text = fetch_text_with_policy(
+                    let (text, effective_url, used_inherited) = fetch_child_text_with_policy(
                         &client,
                         &video_playlist_url,
+                        &parent_url,
                         browser_headers,
                         &host_limiter,
                         cancelled,
                         paused,
                     )?;
+                    inherited_query_used |= used_inherited;
+                    video_playlist_url = effective_url;
+                    video_url = reqwest::Url::parse(&video_playlist_url)
+                        .map_err(|error| HlsError::Network(error.to_string()))?;
+                    video_text = text;
                 } else {
                     video_text.clear();
                 }
@@ -886,15 +972,17 @@ impl HlsAdapter {
             Some((video_playlist, video_url))
         };
         let audio = if let Some(audio_url) = audio_playlist_url {
-            let text = fetch_text_with_policy(
+            let (text, effective_audio_url, used_inherited) = fetch_child_text_with_policy(
                 &client,
                 &audio_url,
+                &master_url,
                 browser_headers,
                 &host_limiter,
                 cancelled,
                 paused,
             )?;
-            let url = reqwest::Url::parse(&audio_url)
+            inherited_query_used |= used_inherited;
+            let url = reqwest::Url::parse(&effective_audio_url)
                 .map_err(|error| HlsError::Network(error.to_string()))?;
             match parse_playlist(&text)? {
                 Inspection::Media(playlist) => Some((playlist, url)),
@@ -938,6 +1026,7 @@ impl HlsAdapter {
             clip_range,
             &work_dir,
             use_persistent_partial,
+            inherited_query_used,
             browser_headers,
             &client,
         );
@@ -976,6 +1065,7 @@ impl HlsAdapter {
         clip_range: Option<ClipRange>,
         work_dir: &Path,
         use_persistent_partial: bool,
+        initial_use_inherited_query: bool,
         browser_headers: &HashMap<String, HeaderMap>,
         sync_client: &Client,
     ) -> Result<DownloadResult, HlsError> {
@@ -1002,6 +1092,12 @@ impl HlsAdapter {
             video.as_ref(),
             audio.as_ref(),
         );
+        let subtitle_parent_url = video
+            .as_ref()
+            .map(|(_, u)| u.as_str())
+            .or_else(|| audio.as_ref().map(|(_, u)| u.as_str()))
+            .unwrap_or(request.playlist_url.as_str())
+            .to_owned();
         let mut tracks = Vec::new();
         let mut tasks = Vec::new();
         for (name, (playlist, base_url)) in video
@@ -1010,12 +1106,16 @@ impl HlsAdapter {
             .chain(audio.into_iter().map(|track| ("audio", track)))
         {
             let pruned = prune_media_segments(&playlist.segments, clip_start, clip_end)?;
+            let playlist_origin = base_url.origin().ascii_serialization();
+            let fallback_query = base_url.query().map(str::to_owned);
             let init_path = if let Some(uri) = playlist.init_segment {
                 let path = work_dir.join(format!("{name}-init.segment"));
                 let index = tasks.len();
                 tasks.push(SegmentTask {
                     index,
                     url: resolve_url(&base_url, &uri)?,
+                    fallback_query: fallback_query.clone(),
+                    playlist_origin: playlist_origin.clone(),
                     path: path.clone(),
                 });
                 Some(path)
@@ -1030,6 +1130,8 @@ impl HlsAdapter {
                 tasks.push(SegmentTask {
                     index,
                     url: resolve_url(&base_url, &segment.uri)?,
+                    fallback_query: fallback_query.clone(),
+                    playlist_origin: playlist_origin.clone(),
                     path: path.clone(),
                 });
                 segment_paths.push(path);
@@ -1125,6 +1227,7 @@ impl HlsAdapter {
                 request.speed_limit_kbps.saturating_mul(1024),
             ))
         });
+        let use_inherited_query = Arc::new(AtomicBool::new(initial_use_inherited_query));
         let worker_count = context.concurrency.min(task_count).max(1);
         if initial_completed < task_count {
             let runtime = Arc::new(
@@ -1153,6 +1256,7 @@ impl HlsAdapter {
                     let host_limiter = Arc::clone(&host_limiter);
                     let checkpoint = Arc::clone(&checkpoint);
                     let last_cp_save = Arc::clone(&last_cp_save);
+                    let use_inherited_query = Arc::clone(&use_inherited_query);
                     scope.spawn(move || {
                         loop {
                             if stop_error(cancelled, paused).is_some()
@@ -1176,19 +1280,67 @@ impl HlsAdapter {
                                     )
                                 }
                             });
-                            match runtime.block_on(download_with_retry(
-                                &client,
+                            let inherited_url = with_inherited_query_str(
                                 &task.url,
+                                task.fallback_query.as_deref(),
+                            );
+                            let already_inherited = use_inherited_query.load(Ordering::Relaxed);
+                            let initial_url = if already_inherited {
+                                inherited_url.as_deref().unwrap_or(&task.url)
+                            } else {
+                                &task.url
+                            };
+                            let can_fallback_query =
+                                !already_inherited && inherited_url.is_some();
+                            let mut segment_result = runtime.block_on(download_with_retry(
+                                &client,
+                                initial_url,
                                 &task.path,
-                                headers_for_url(&task.url, &browser_headers),
+                                headers_for_hls_request(
+                                    initial_url,
+                                    Some(&task.playlist_origin),
+                                    &browser_headers,
+                                ),
+                                can_fallback_query,
                                 cancelled,
                                 paused,
                                 &aborted,
                                 Arc::clone(&transferred_bytes),
-                                transfer_callback,
+                                Arc::clone(&transfer_callback),
                                 limiter.clone(),
                                 Arc::clone(&host_limiter),
-                            )) {
+                            ));
+                            if let Err(ref err) = segment_result {
+                                if !use_inherited_query.load(Ordering::Relaxed)
+                                    && is_auth_rejection_message(err)
+                                {
+                                    if let Some(retry_url) = inherited_url.as_deref() {
+                                        let retry_res = runtime.block_on(download_with_retry(
+                                            &client,
+                                            retry_url,
+                                            &task.path,
+                                            headers_for_hls_request(
+                                                retry_url,
+                                                Some(&task.playlist_origin),
+                                                &browser_headers,
+                                            ),
+                                            false,
+                                            cancelled,
+                                            paused,
+                                            &aborted,
+                                            Arc::clone(&transferred_bytes),
+                                            transfer_callback,
+                                            limiter.clone(),
+                                            Arc::clone(&host_limiter),
+                                        ));
+                                        if retry_res.is_ok() {
+                                            use_inherited_query.store(true, Ordering::Relaxed);
+                                        }
+                                        segment_result = retry_res;
+                                    }
+                                }
+                            }
+                            match segment_result {
                                 Ok(bytes) => {
                                     downloaded_bytes.fetch_add(bytes, Ordering::Relaxed);
                                     let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1393,15 +1545,42 @@ impl HlsAdapter {
                 if let Some(err) = stop_error(cancelled, paused) {
                     return Err(err);
                 }
-                let sub_text = fetch_text_with_policy(
+                let sub_base_initial = reqwest::Url::parse(sub_playlist_url)
+                    .map_err(|error| HlsError::Network(error.to_string()))?;
+                let sub_origin = sub_base_initial.origin().ascii_serialization();
+                let mut effective_sub_url = sub_playlist_url.clone();
+                let sub_text = match fetch_text_with_policy(
                     sync_client,
                     sub_playlist_url,
                     browser_headers,
+                    Some(sub_origin.as_str()),
                     &host_limiter,
                     cancelled,
                     paused,
-                )?;
-                let sub_base = reqwest::Url::parse(sub_playlist_url)
+                ) {
+                    Ok(text) => text,
+                    Err(err) if is_auth_rejection_error(&err) => {
+                        if let Some(retry_url) =
+                            with_inherited_query(sub_playlist_url, &subtitle_parent_url)
+                        {
+                            let text = fetch_text_with_policy(
+                                sync_client,
+                                &retry_url,
+                                browser_headers,
+                                Some(sub_origin.as_str()),
+                                &host_limiter,
+                                cancelled,
+                                paused,
+                            )?;
+                            effective_sub_url = retry_url;
+                            text
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
+                let sub_base = reqwest::Url::parse(&effective_sub_url)
                     .map_err(|error| HlsError::Network(error.to_string()))?;
                 let Inspection::Media(sub_media) = parse_playlist(&sub_text)? else {
                     continue;
@@ -1418,14 +1597,35 @@ impl HlsAdapter {
                         return Err(err);
                     }
                     let seg_url = resolve_url(&sub_base, &sub_media.segments[seg_idx].uri)?;
-                    let raw_bytes = fetch_bytes_with_policy(
+                    let raw_bytes = match fetch_bytes_with_policy(
                         sync_client,
                         &seg_url,
                         browser_headers,
+                        Some(sub_origin.as_str()),
                         &host_limiter,
                         cancelled,
                         paused,
-                    )?;
+                    ) {
+                        Ok(bytes) => bytes,
+                        Err(err) if is_auth_rejection_error(&err) => {
+                            if let Some(retry_url) =
+                                with_inherited_query(&seg_url, &effective_sub_url)
+                            {
+                                fetch_bytes_with_policy(
+                                    sync_client,
+                                    &retry_url,
+                                    browser_headers,
+                                    Some(sub_origin.as_str()),
+                                    &host_limiter,
+                                    cancelled,
+                                    paused,
+                                )?
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    };
                     seg_texts.push(String::from_utf8_lossy(&raw_bytes).into_owned());
                 }
                 let seg_refs: Vec<&str> = seg_texts.iter().map(String::as_str).collect();
@@ -1735,7 +1935,7 @@ impl HlsAdapter {
         context.validate().map_err(HlsError::Core)?;
         let client = make_client(context)?;
         let master_url = validate_source_url(playlist)?;
-        let text = fetch_text(&client, playlist, browser_headers)?;
+        let text = fetch_text(&client, playlist, browser_headers, None)?;
         let mut media_text = text;
         let mut media_url = master_url;
         for _ in 0..2 {
@@ -1743,20 +1943,61 @@ impl HlsAdapter {
                 break;
             };
             let quality = qualities.first().ok_or(HlsError::MissingVariantUri)?;
+            let parent_origin = media_url.origin().ascii_serialization();
             let url = resolve_url(&media_url, &quality.uri)?;
-            media_url =
-                reqwest::Url::parse(&url).map_err(|error| HlsError::Network(error.to_string()))?;
-            media_text = fetch_text(&client, &url, browser_headers)?;
+            let (fetched_text, effective_url) = match fetch_text(
+                &client,
+                &url,
+                browser_headers,
+                Some(parent_origin.as_str()),
+            ) {
+                Ok(text) => (text, url),
+                Err(err) if is_auth_rejection_error(&err) => {
+                    if let Some(retry_url) = with_inherited_query(&url, media_url.as_str()) {
+                        let text = fetch_text(
+                            &client,
+                            &retry_url,
+                            browser_headers,
+                            Some(parent_origin.as_str()),
+                        )?;
+                        (text, retry_url)
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+            media_url = reqwest::Url::parse(&effective_url)
+                .map_err(|error| HlsError::Network(error.to_string()))?;
+            media_text = fetched_text;
         }
         let Inspection::Media(media) = parse_playlist(&media_text)? else {
             return Err(HlsError::InvalidPlaylist);
         };
+        let media_origin = media_url.origin().ascii_serialization();
         let segment = media.segments.first().ok_or(HlsError::MissingSegmentUri)?;
-        let mut sample = fetch_bytes(
+        let seg_url = resolve_url(&media_url, &segment.uri)?;
+        let mut sample = match fetch_bytes(
             &client,
-            &resolve_url(&media_url, &segment.uri)?,
+            &seg_url,
             browser_headers,
-        )?;
+            Some(media_origin.as_str()),
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) if is_auth_rejection_error(&err) => {
+                if let Some(retry_url) = with_inherited_query(&seg_url, media_url.as_str()) {
+                    fetch_bytes(
+                        &client,
+                        &retry_url,
+                        browser_headers,
+                        Some(media_origin.as_str()),
+                    )?
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        };
         let is_fmp4 = media.init_segment.is_some();
         let (sample_offset, sample_format) =
             detect_segment_payload_offset(&sample, sample.len() as u64, is_fmp4);
@@ -1764,11 +2005,28 @@ impl HlsAdapter {
             sample = sample.split_off(sample_offset);
         }
         if let Some(init_uri) = media.init_segment {
-            let mut init = fetch_bytes(
+            let init_url = resolve_url(&media_url, &init_uri)?;
+            let mut init = match fetch_bytes(
                 &client,
-                &resolve_url(&media_url, &init_uri)?,
+                &init_url,
                 browser_headers,
-            )?;
+                Some(media_origin.as_str()),
+            ) {
+                Ok(bytes) => bytes,
+                Err(err) if is_auth_rejection_error(&err) => {
+                    if let Some(retry_url) = with_inherited_query(&init_url, media_url.as_str()) {
+                        fetch_bytes(
+                            &client,
+                            &retry_url,
+                            browser_headers,
+                            Some(media_origin.as_str()),
+                        )?
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
             let (init_offset, _) = detect_segment_payload_offset(&init, init.len() as u64, true);
             if init_offset > 0 {
                 init = init.split_off(init_offset);
@@ -2156,7 +2414,16 @@ fn make_proxy(proxy_url: &str) -> Result<reqwest::Proxy, HlsError> {
         .map_err(|_| HlsError::Network("Invalid proxy configuration.".into()))
 }
 
+#[cfg(test)]
 fn headers_for_url(url: &str, headers: &HashMap<String, HeaderMap>) -> HeaderMap {
+    headers_for_hls_request(url, None, headers)
+}
+
+fn headers_for_hls_request(
+    url: &str,
+    playlist_origin: Option<&str>,
+    headers: &HashMap<String, HeaderMap>,
+) -> HeaderMap {
     let mut map = reqwest::Url::parse(url)
         .ok()
         .and_then(|parsed| {
@@ -2165,6 +2432,16 @@ fn headers_for_url(url: &str, headers: &HashMap<String, HeaderMap>) -> HeaderMap
                 .cloned()
         })
         .unwrap_or_default();
+    if let Some(playlist_headers) = playlist_origin.and_then(|origin| headers.get(origin)) {
+        // Propagate only non-credential headers across CDN segment origins; never copy Cookie or Authorization.
+        for name in [REFERER, ORIGIN, USER_AGENT] {
+            if !map.contains_key(&name) {
+                if let Some(value) = playlist_headers.get(&name) {
+                    map.insert(name, value.clone());
+                }
+            }
+        }
+    }
     if !map.contains_key(USER_AGENT) {
         let fallback_ua = headers
             .values()
@@ -2175,18 +2452,48 @@ fn headers_for_url(url: &str, headers: &HashMap<String, HeaderMap>) -> HeaderMap
     map
 }
 
+fn with_inherited_query_str(url: &str, parent_query: Option<&str>) -> Option<String> {
+    let parent_query = parent_query.filter(|q| !q.is_empty())?;
+    let mut parsed = reqwest::Url::parse(url).ok()?;
+    if parsed.query().is_some() {
+        return None;
+    }
+    parsed.set_query(Some(parent_query));
+    Some(parsed.into())
+}
+
+fn with_inherited_query(url: &str, parent_url: &str) -> Option<String> {
+    let parent = reqwest::Url::parse(parent_url).ok()?;
+    with_inherited_query_str(url, parent.query())
+}
+
+fn is_auth_rejection_message(message: &str) -> bool {
+    message.contains("status 401") || message.contains("status 403")
+}
+
+fn is_auth_rejection_error(error: &HlsError) -> bool {
+    matches!(error, HlsError::Network(message) if is_auth_rejection_message(message))
+}
+
 fn fetch_text(
     client: &Client,
     url: &str,
     browser_headers: &HashMap<String, HeaderMap>,
+    playlist_origin: Option<&str>,
 ) -> Result<String, HlsError> {
     let response = client
         .get(url)
-        .headers(headers_for_url(url, browser_headers))
+        .headers(headers_for_hls_request(url, playlist_origin, browser_headers))
         .send()
-        .map_err(|error| HlsError::Network(normalize_network_error(error)))?
-        .error_for_status()
         .map_err(|error| HlsError::Network(normalize_network_error(error)))?;
+    let status = response.status();
+    if !status.is_success() {
+        let auth_reason = extract_auth_reason(response.headers());
+        return Err(HlsError::Network(format_http_status_error(
+            status,
+            auth_reason.as_deref(),
+        )));
+    }
     response
         .text()
         .map_err(|error| HlsError::Network(normalize_network_error(error)))
@@ -2196,6 +2503,7 @@ fn fetch_text_with_policy(
     client: &Client,
     url: &str,
     browser_headers: &HashMap<String, HeaderMap>,
+    playlist_origin: Option<&str>,
     host_limiter: &HostRateController,
     cancelled: &AtomicBool,
     paused: &AtomicBool,
@@ -2205,25 +2513,29 @@ fn fetch_text_with_policy(
         host_limiter.wait_cooldown_blocking(cancelled, paused)?;
         let response = client
             .get(url)
-            .headers(headers_for_url(url, browser_headers))
+            .headers(headers_for_hls_request(url, playlist_origin, browser_headers))
             .send()
             .map_err(|error| HlsError::Network(normalize_network_error(error)))?;
         let status = response.status();
         let retry_after = parse_retry_after(response.headers());
-        if is_rate_limit_status(status, retry_after) {
+        let auth_reason = extract_auth_reason(response.headers());
+        if is_rate_limit_response(status, retry_after, auth_reason.as_deref()) {
             host_limiter.record_rate_limit(retry_after);
             rate_limit_retries += 1;
             if rate_limit_retries <= MAX_RATE_LIMIT_PLAYLIST_RETRIES {
                 continue;
             }
-            return Err(HlsError::Network(format!(
-                "HTTP request failed (status {}).",
-                status.as_u16()
+            return Err(HlsError::Network(format_http_status_error(
+                status,
+                auth_reason.as_deref(),
             )));
         }
-        let response = response
-            .error_for_status()
-            .map_err(|error| HlsError::Network(normalize_network_error(error)))?;
+        if !status.is_success() {
+            return Err(HlsError::Network(format_http_status_error(
+                status,
+                auth_reason.as_deref(),
+            )));
+        }
         host_limiter.record_success();
         return response
             .text()
@@ -2231,10 +2543,50 @@ fn fetch_text_with_policy(
     }
 }
 
+fn fetch_child_text_with_policy(
+    client: &Client,
+    url: &str,
+    parent_url: &reqwest::Url,
+    browser_headers: &HashMap<String, HeaderMap>,
+    host_limiter: &HostRateController,
+    cancelled: &AtomicBool,
+    paused: &AtomicBool,
+) -> Result<(String, String, bool), HlsError> {
+    let parent_origin = parent_url.origin().ascii_serialization();
+    match fetch_text_with_policy(
+        client,
+        url,
+        browser_headers,
+        Some(parent_origin.as_str()),
+        host_limiter,
+        cancelled,
+        paused,
+    ) {
+        Ok(text) => Ok((text, url.to_owned(), false)),
+        Err(err) if is_auth_rejection_error(&err) => {
+            if let Some(retry_url) = with_inherited_query(url, parent_url.as_str()) {
+                let text = fetch_text_with_policy(
+                    client,
+                    &retry_url,
+                    browser_headers,
+                    Some(parent_origin.as_str()),
+                    host_limiter,
+                    cancelled,
+                    paused,
+                )?;
+                return Ok((text, retry_url, true));
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn fetch_bytes_with_policy(
     client: &Client,
     url: &str,
     browser_headers: &HashMap<String, HeaderMap>,
+    playlist_origin: Option<&str>,
     host_limiter: &HostRateController,
     cancelled: &AtomicBool,
     paused: &AtomicBool,
@@ -2244,25 +2596,29 @@ fn fetch_bytes_with_policy(
         host_limiter.wait_cooldown_blocking(cancelled, paused)?;
         let response = client
             .get(url)
-            .headers(headers_for_url(url, browser_headers))
+            .headers(headers_for_hls_request(url, playlist_origin, browser_headers))
             .send()
             .map_err(|error| HlsError::Network(normalize_network_error(error)))?;
         let status = response.status();
         let retry_after = parse_retry_after(response.headers());
-        if is_rate_limit_status(status, retry_after) {
+        let auth_reason = extract_auth_reason(response.headers());
+        if is_rate_limit_response(status, retry_after, auth_reason.as_deref()) {
             host_limiter.record_rate_limit(retry_after);
             rate_limit_retries += 1;
             if rate_limit_retries <= MAX_RATE_LIMIT_PLAYLIST_RETRIES {
                 continue;
             }
-            return Err(HlsError::Network(format!(
-                "HTTP request failed (status {}).",
-                status.as_u16()
+            return Err(HlsError::Network(format_http_status_error(
+                status,
+                auth_reason.as_deref(),
             )));
         }
-        let response = response
-            .error_for_status()
-            .map_err(|error| HlsError::Network(normalize_network_error(error)))?;
+        if !status.is_success() {
+            return Err(HlsError::Network(format_http_status_error(
+                status,
+                auth_reason.as_deref(),
+            )));
+        }
         host_limiter.record_success();
         return response
             .bytes()
@@ -2275,14 +2631,22 @@ fn fetch_bytes(
     client: &Client,
     url: &str,
     browser_headers: &HashMap<String, HeaderMap>,
+    playlist_origin: Option<&str>,
 ) -> Result<Vec<u8>, HlsError> {
-    client
+    let response = client
         .get(url)
-        .headers(headers_for_url(url, browser_headers))
+        .headers(headers_for_hls_request(url, playlist_origin, browser_headers))
         .send()
-        .map_err(|error| HlsError::Network(normalize_network_error(error)))?
-        .error_for_status()
-        .map_err(|error| HlsError::Network(normalize_network_error(error)))?
+        .map_err(|error| HlsError::Network(normalize_network_error(error)))?;
+    let status = response.status();
+    if !status.is_success() {
+        let auth_reason = extract_auth_reason(response.headers());
+        return Err(HlsError::Network(format_http_status_error(
+            status,
+            auth_reason.as_deref(),
+        )));
+    }
+    response
         .bytes()
         .map(|bytes| bytes.to_vec())
         .map_err(|error| HlsError::Network(normalize_network_error(error)))
@@ -2626,6 +2990,7 @@ async fn download_with_retry(
     url: &str,
     path: &Path,
     headers: HeaderMap,
+    fast_fail_auth: bool,
     cancelled: &AtomicBool,
     paused: &AtomicBool,
     aborted: &AtomicBool,
@@ -2664,12 +3029,16 @@ async fn download_with_retry(
             let status = response.status();
             let retry_after = parse_retry_after(response.headers());
             if !status.is_success() {
-                let message = format!("HTTP request failed (status {}).", status.as_u16());
-                if is_rate_limit_status(status, retry_after) {
+                let auth_reason = extract_auth_reason(response.headers());
+                let message = format_http_status_error(status, auth_reason.as_deref());
+                if is_rate_limit_response(status, retry_after, auth_reason.as_deref()) {
                     return Err(SegmentAttemptError::RateLimited {
                         message,
                         retry_after,
                     });
+                }
+                if fast_fail_auth && matches!(status.as_u16(), 401 | 403) {
+                    return Err(SegmentAttemptError::Stopped(message));
                 }
                 return Err(SegmentAttemptError::Standard(message));
             }
@@ -4162,12 +4531,118 @@ video.m3u8
         let mut by_origin = HashMap::new();
         by_origin.insert(origin, origin_headers);
 
-        let text1 = fetch_text(&client, &url, &by_origin).unwrap();
+        let text1 = fetch_text(&client, &url, &by_origin, None).unwrap();
         assert!(text1.contains("#EXTM3U"));
 
-        let text2 = fetch_text(&client, &url, &HashMap::new()).unwrap();
+        let text2 = fetch_text(&client, &url, &HashMap::new(), None).unwrap();
         assert!(text2.contains("#EXTM3U"));
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn headers_for_hls_request_propagates_non_credential_headers_from_playlist_origin_only() {
+        let mut playlist_headers = HeaderMap::new();
+        playlist_headers.insert(REFERER, HeaderValue::from_static("https://z4.idlixku.com/"));
+        playlist_headers.insert(ORIGIN, HeaderValue::from_static("https://z4.idlixku.com"));
+        playlist_headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static("Mozilla/5.0 CustomBrowser/158.0"),
+        );
+        playlist_headers.insert(
+            reqwest::header::COOKIE,
+            HeaderValue::from_static("session=secret"),
+        );
+        playlist_headers.insert(
+            reqwest::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer topsecret"),
+        );
+        let mut by_origin = HashMap::new();
+        by_origin.insert("https://e2e.majorplay.net".to_owned(), playlist_headers);
+
+        let segment_headers = headers_for_hls_request(
+            "https://g1.aspireheightsacademy.digital/v/z1/photo-1.jpg",
+            Some("https://e2e.majorplay.net"),
+            &by_origin,
+        );
+        assert_eq!(
+            segment_headers.get(REFERER).and_then(|v| v.to_str().ok()),
+            Some("https://z4.idlixku.com/")
+        );
+        assert_eq!(
+            segment_headers.get(ORIGIN).and_then(|v| v.to_str().ok()),
+            Some("https://z4.idlixku.com")
+        );
+        assert_eq!(
+            segment_headers.get(USER_AGENT).and_then(|v| v.to_str().ok()),
+            Some("Mozilla/5.0 CustomBrowser/158.0")
+        );
+        assert!(segment_headers.get(reqwest::header::COOKIE).is_none());
+        assert!(segment_headers.get(reqwest::header::AUTHORIZATION).is_none());
+    }
+
+    #[test]
+    fn with_inherited_query_preserves_existing_query_and_appends_parent_query_when_missing() {
+        let parent = "https://e2e.majorplay.net/v/z1/config.json?t=abc123&pm=browser";
+        assert_eq!(
+            with_inherited_query("https://g1.cdn.example/v/z1/photo-1.jpg", parent).as_deref(),
+            Some("https://g1.cdn.example/v/z1/photo-1.jpg?t=abc123&pm=browser")
+        );
+        assert_eq!(
+            with_inherited_query(
+                "https://g1.cdn.example/v/z1/photo-1.jpg?t=already_signed",
+                parent
+            ),
+            None
+        );
+        assert_eq!(
+            with_inherited_query(
+                "https://g1.cdn.example/v/z1/photo-1.jpg",
+                "https://e2e.majorplay.net/v/z1/config.json"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_auth_reason_and_format_status_error_handles_header_and_rate_limit_detection() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-auth-reason", HeaderValue::from_static("  rate_limited!@# \t "));
+        let reason = extract_auth_reason(&hdrs);
+        assert_eq!(reason.as_deref(), Some("rate_limited"));
+        assert_eq!(
+            format_http_status_error(reqwest::StatusCode::UNAUTHORIZED, reason.as_deref()),
+            "HTTP request failed (status 401, reason: rate_limited)."
+        );
+        assert_eq!(
+            format_http_status_error(reqwest::StatusCode::NOT_FOUND, None),
+            "HTTP request failed (status 404)."
+        );
+
+        let long_reason = "a".repeat(80);
+        let mut long_hdrs = HeaderMap::new();
+        long_hdrs.insert("x-auth-reason", HeaderValue::from_str(&long_reason).unwrap());
+        assert_eq!(extract_auth_reason(&long_hdrs).unwrap().len(), 64);
+
+        assert!(is_rate_limit_response(
+            reqwest::StatusCode::UNAUTHORIZED,
+            None,
+            Some("rate_limited")
+        ));
+        assert!(is_rate_limit_response(
+            reqwest::StatusCode::UNAUTHORIZED,
+            Some(Duration::from_secs(2)),
+            None
+        ));
+        assert!(!is_rate_limit_response(
+            reqwest::StatusCode::UNAUTHORIZED,
+            None,
+            Some("token_expired")
+        ));
+        assert!(!is_rate_limit_response(
+            reqwest::StatusCode::UNAUTHORIZED,
+            None,
+            Some("missing_token")
+        ));
     }
 }

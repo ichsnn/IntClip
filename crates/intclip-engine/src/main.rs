@@ -1510,7 +1510,7 @@ fn browser_headers(p: &Value) -> HashMap<String, HeaderMap> {
     let Some(origins) = p["browserHeadersByOrigin"].as_object() else {
         return result;
     };
-    for (origin, raw_headers) in origins.iter().take(10) {
+    for (origin, raw_headers) in origins.iter().take(32) {
         let Ok(url) = reqwest::Url::parse(origin) else {
             continue;
         };
@@ -1677,14 +1677,31 @@ fn inspect_hls_text(
     let mut variant_urls: Vec<String> = Vec::new();
     let mut seen_variants = HashSet::new();
     let base_parsed = reqwest::Url::parse(base_url).ok();
+    let base_query = base_parsed
+        .as_ref()
+        .and_then(|b| b.query())
+        .filter(|q| !q.is_empty())
+        .map(str::to_owned);
     let mut push_variant = |raw_uri: &str| {
-        let resolved = base_parsed
-            .as_ref()
-            .and_then(|b| b.join(raw_uri).ok())
-            .map(|u| u.to_string())
-            .unwrap_or_else(|| raw_uri.to_owned());
-        if seen_variants.insert(resolved.clone()) {
-            variant_urls.push(resolved);
+        if let Some(mut resolved_url) = base_parsed.as_ref().and_then(|b| b.join(raw_uri).ok()) {
+            let resolved = resolved_url.to_string();
+            if seen_variants.insert(resolved.clone()) {
+                variant_urls.push(resolved);
+            }
+            if resolved_url.query().is_none() {
+                if let Some(query) = base_query.as_deref() {
+                    resolved_url.set_query(Some(query));
+                    let with_query = resolved_url.to_string();
+                    if seen_variants.insert(with_query.clone()) {
+                        variant_urls.push(with_query);
+                    }
+                }
+            }
+        } else {
+            let resolved = raw_uri.to_owned();
+            if seen_variants.insert(resolved.clone()) {
+                variant_urls.push(resolved);
+            }
         }
     };
     let mut qualities = match parsed {
@@ -1710,9 +1727,23 @@ fn inspect_hls_text(
             if let Some(first) = qualities.first() {
                 if let Some(base) = base_parsed.as_ref() {
                     if let Ok(variant_url) = base.join(&first.uri) {
-                        if let Ok((variant_text, final_variant_url)) =
-                            fetch_playlist(variant_url.as_str(), use_proxy, headers, app)
-                        {
+                        let fetched = fetch_playlist(variant_url.as_str(), use_proxy, headers, app)
+                            .or_else(|err| {
+                                if variant_url.query().is_none() {
+                                    if let Some(query) = base_query.as_deref() {
+                                        let mut signed = variant_url.clone();
+                                        signed.set_query(Some(query));
+                                        return fetch_playlist(
+                                            signed.as_str(),
+                                            use_proxy,
+                                            headers,
+                                            app,
+                                        );
+                                    }
+                                }
+                                Err(err)
+                            });
+                        if let Ok((variant_text, final_variant_url)) = fetched {
                             if seen_variants.insert(final_variant_url.clone()) {
                                 variant_urls.push(final_variant_url);
                             }
@@ -1820,10 +1851,9 @@ fn qualities(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()
     };
 
     let result: Result<Value, String> = (|| {
-        if web::is_m3u8_url(url) {
-            let (text, final_url) = fetch_playlist(url, use_proxy, &headers, app)?;
-            let hls = inspect_hls_text(&text, &final_url, use_proxy, &headers, app)?;
-            return Ok(json!({
+        let hls_payload = |text: &str, final_url: String| -> Result<Value, String> {
+            let hls = inspect_hls_text(text, &final_url, use_proxy, &headers, app)?;
+            Ok(json!({
                 "sourceType": "hls",
                 "resolvedUrl": final_url,
                 "durationSecs": hls.duration_secs,
@@ -1832,7 +1862,19 @@ fn qualities(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()
                 "subtitles": hls.subtitles,
                 "isMaster": hls.is_master,
                 "variantUrls": hls.variant_urls
-            }));
+            }))
+        };
+
+        if web::is_m3u8_url(url) {
+            let (text, final_url) = fetch_playlist(url, use_proxy, &headers, app)?;
+            return hls_payload(&text, final_url);
+        }
+
+        if p["sourceType"].as_str() == Some("hls") {
+            let (text, final_url) = fetch_playlist(url, use_proxy, &headers, app)?;
+            if web::is_hls_body(&text) {
+                return hls_payload(&text, final_url);
+            }
         }
 
         if p["sourceType"].as_str() == Some("direct") || direct::is_direct_media_url(url) {
@@ -1896,6 +1938,19 @@ fn qualities(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()
             let client = request_client(app, use_proxy, 15)?;
             match web::inspect_ytdlp(url, use_proxy, proxy_url.as_deref(), &client) {
                 Ok(info) => {
+                    if info
+                        .extractor
+                        .as_deref()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("generic"))
+                    {
+                        if let Ok((text, final_url)) =
+                            fetch_playlist(url, use_proxy, &headers, app)
+                        {
+                            if web::is_hls_body(&text) {
+                                return hls_payload(&text, final_url);
+                            }
+                        }
+                    }
                     return Ok(json!({
                         "sourceType": "web",
                         "resolvedUrl": url,
@@ -5527,6 +5582,40 @@ mod tests {
     }
 
     #[test]
+    fn inspect_hls_text_includes_query_inherited_variant_urls_for_dedup() {
+        let root = temp_engine_dir("hls-variants-query");
+        let app = test_app(&root, 2);
+        let headers = HashMap::new();
+
+        let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"audio\",DEFAULT=NO,AUTOSELECT=YES,URI=\"/v/z1/data-909960.json\"
+#EXT-X-STREAM-INF:BANDWIDTH=2654013,RESOLUTION=1280x582,AUDIO=\"audio\"
+/v/z1/data-534629.json
+";
+        let res = inspect_hls_text(
+            master,
+            "https://e2e.majorplay.net/v/z1/config-979138.json?t=signed123&pm=browser",
+            false,
+            &headers,
+            &app,
+        )
+        .unwrap();
+        assert!(res.is_master);
+        assert_eq!(
+            res.variant_urls,
+            vec![
+                "https://e2e.majorplay.net/v/z1/data-534629.json",
+                "https://e2e.majorplay.net/v/z1/data-534629.json?t=signed123&pm=browser",
+                "https://e2e.majorplay.net/v/z1/data-909960.json",
+                "https://e2e.majorplay.net/v/z1/data-909960.json?t=signed123&pm=browser",
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn playlist_request_headers_preserves_browser_user_agent_and_falls_back_cleanly() {
         let mut exact_map = HeaderMap::new();
         exact_map.insert(
@@ -5646,6 +5735,110 @@ mod tests {
 
         let (text2, _) = fetch_playlist(&url, false, &HashMap::new(), &app).unwrap();
         assert!(text2.contains("#EXTM3U"));
+
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qualities_routes_extensionless_hls_to_native_and_rejects_encrypted() {
+        let root = temp_engine_dir("extensionless-hls-qualities");
+        let app = test_app(&root, 2);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/config-979138" => "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\ndata-909960\n",
+                    "/data-909960" => "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg0.png\n#EXT-X-ENDLIST\n",
+                    "/encrypted-playlist" => "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"enc.key\"\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n",
+                    _ => "",
+                };
+                let status = if body.is_empty() { "404 Not Found" } else { "200 OK" };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        // 1. Extensionless master playlist with sourceType="hls" routes to Native HLS and exposes variantUrls.
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c1 = TcpStream::connect(l1.local_addr().unwrap()).unwrap();
+        let (mut s1, _) = l1.accept().unwrap();
+        qualities(
+            &mut s1,
+            &json!({
+                "url": format!("{origin}/config-979138"),
+                "sourceType": "hls"
+            }),
+            &app,
+        )
+        .unwrap();
+        drop(s1);
+        let mut raw1 = String::new();
+        c1.read_to_string(&mut raw1).unwrap();
+        assert!(raw1.starts_with("HTTP/1.1 200 "), "expected 200, got: {raw1}");
+        let parsed1: Value = serde_json::from_str(raw1.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+        assert_eq!(parsed1["sourceType"], "hls");
+        assert_eq!(parsed1["isMaster"], true);
+        let variants: Vec<&str> = parsed1["variantUrls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(variants.contains(&format!("{origin}/data-909960").as_str()));
+        assert!(parsed1["qualities"][0]["label"]
+            .as_str()
+            .unwrap_or("")
+            .contains("720p"));
+
+        // 2. Extensionless encrypted playlist fails cleanly with UnsupportedEncryption (never falls back to yt-dlp).
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c2 = TcpStream::connect(l2.local_addr().unwrap()).unwrap();
+        let (mut s2, _) = l2.accept().unwrap();
+        qualities(
+            &mut s2,
+            &json!({
+                "url": format!("{origin}/encrypted-playlist"),
+                "sourceType": "hls"
+            }),
+            &app,
+        )
+        .unwrap();
+        drop(s2);
+        let mut raw2 = String::new();
+        c2.read_to_string(&mut raw2).unwrap();
+        assert!(raw2.starts_with("HTTP/1.1 400 "), "expected 400, got: {raw2}");
+        let parsed2: Value = serde_json::from_str(raw2.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+        assert!(parsed2["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("terenkripsi"));
 
         server.join().unwrap();
         let _ = fs::remove_dir_all(&root);
