@@ -1626,7 +1626,7 @@ $("refreshStreams").addEventListener("click", () => {
 
 async function renderExtUpdateInfo(info) {
   extUpdateInfo = info || null;
-  const manifestVersion = chrome.runtime?.getManifest?.().version || "0.3.2";
+  const manifestVersion = chrome.runtime?.getManifest?.().version || "0.3.3";
   $("extUpdateVersion").textContent = `v${info?.currentVersion || manifestVersion}`;
   const pill = $("extUpdateStatus");
   const installBtn = $("installExtUpdate");

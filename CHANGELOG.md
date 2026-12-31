@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-31
+
+### Fixed
+- **Hidden / private YouTube playlist entries (`intclip-engine`, `intclip-desktop`)**:
+  - Flagged hidden YouTube playlist entries (`title: null` with no duration/author/views or `availability: "private" | "needs_auth"`) as `unavailable: true` without skipping them from the picker, skipping dead `404` thumbnail fetches.
+  - Displayed an **`Unavailable / Private`** badge on those items in **Select videos** and defaulted initial selection to playable entries only (while still allowing manual selection).
+- **Desktop status bar message color (`intclip-desktop`)**:
+  - Added `#message.ok` / `#message.info` styling so positive feedback such as `Queued X playlist downloads.` and `Queued X downloads.` renders in green instead of error red.
+- **Browser extension footer (`extension`)**:
+  - Removed the idle `"Ready to download"` / `"Ready"` footer label while keeping `#footerStatus` active for errors and action feedback.
+
+### Changed
+- Aligned version `0.3.3` across `Cargo.toml`, `crates/intclip-desktop/Cargo.toml`, `crates/intclip-desktop/tauri.conf.json`, `extension/manifest.json`, UI fallback labels, and `website/index.html`.
+
 ## [0.3.2] - 2026-12-31
 
 ### Added
@@ -159,7 +173,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Removed
 - Retired the legacy Node.js backend (`server.mjs`, `hls-playlist.mjs`, `job-metadata.mjs`, `package.json`, `test/`) while retaining shared `fixtures/hls/` for Rust tests.
 
-[Unreleased]: https://github.com/ichsnn/IntClip/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/ichsnn/IntClip/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/ichsnn/IntClip/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/ichsnn/IntClip/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/ichsnn/IntClip/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ichsnn/IntClip/compare/v0.2.0...v0.3.0
