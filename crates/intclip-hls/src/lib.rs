@@ -351,6 +351,243 @@ pub enum HlsPhase {
     Remuxing,
 }
 
+const MAX_STANDARD_SEGMENT_ATTEMPTS: u32 = 3;
+const MAX_RATE_LIMIT_SEGMENT_RETRIES: u32 = 6;
+const MAX_RATE_LIMIT_PLAYLIST_RETRIES: u32 = 5;
+const RATE_LIMIT_WAVE_WINDOW: Duration = Duration::from_millis(500);
+const RATE_LIMIT_MIN_COOLDOWN: Duration = Duration::from_millis(200);
+const RATE_LIMIT_MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+const RATE_LIMIT_RECOVERY_STEP_SUCCESSES: u32 = 12;
+const RATE_LIMIT_RELEASE_PACING: Duration = Duration::from_millis(120);
+
+#[derive(Debug)]
+struct HostRateState {
+    max_concurrency: usize,
+    effective_limit: usize,
+    in_flight: usize,
+    cooldown_until: Instant,
+    next_release_at: Instant,
+    last_rate_limit_at: Option<Instant>,
+    consecutive_rate_limits: u32,
+    successes_since_rate_limit: u32,
+}
+
+/// Coordinates per-host in-flight segment concurrency and shared 429/503 cooldowns
+/// across workers and concurrent HLS jobs targeting the same host.
+#[derive(Debug)]
+pub struct HostRateController {
+    state: Mutex<HostRateState>,
+}
+
+struct HostPermitGuard {
+    controller: Arc<HostRateController>,
+}
+
+impl Drop for HostPermitGuard {
+    fn drop(&mut self) {
+        let mut state = self.controller.state.lock().unwrap();
+        state.in_flight = state.in_flight.saturating_sub(1);
+    }
+}
+
+impl HostRateController {
+    pub fn new(max_concurrency: usize) -> Self {
+        let max_concurrency = max_concurrency.max(1);
+        let now = Instant::now();
+        Self {
+            state: Mutex::new(HostRateState {
+                max_concurrency,
+                effective_limit: max_concurrency,
+                in_flight: 0,
+                cooldown_until: now,
+                next_release_at: now,
+                last_rate_limit_at: None,
+                consecutive_rate_limits: 0,
+                successes_since_rate_limit: 0,
+            }),
+        }
+    }
+
+    pub fn set_max_concurrency(&self, max_concurrency: usize) {
+        let max_concurrency = max_concurrency.max(1);
+        let mut state = self.state.lock().unwrap();
+        state.max_concurrency = max_concurrency;
+        if state.consecutive_rate_limits == 0 {
+            state.effective_limit = max_concurrency;
+        } else {
+            state.effective_limit = state.effective_limit.min(max_concurrency).max(1);
+        }
+    }
+
+    pub fn max_concurrency(&self) -> usize {
+        self.state.lock().unwrap().max_concurrency
+    }
+
+    pub fn effective_limit(&self) -> usize {
+        self.state.lock().unwrap().effective_limit
+    }
+
+    pub fn cooldown_remaining(&self) -> Duration {
+        let state = self.state.lock().unwrap();
+        state.cooldown_until.saturating_duration_since(Instant::now())
+    }
+
+    fn try_acquire(&self) -> Result<(), Duration> {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        if now < state.cooldown_until {
+            return Err(state.cooldown_until.saturating_duration_since(now));
+        }
+        if state.in_flight >= state.effective_limit {
+            return Err(Duration::from_millis(25));
+        }
+        if state.consecutive_rate_limits > 0 && now < state.next_release_at {
+            return Err(state.next_release_at.saturating_duration_since(now));
+        }
+        state.in_flight += 1;
+        if state.consecutive_rate_limits > 0 {
+            state.next_release_at = now + RATE_LIMIT_RELEASE_PACING;
+        }
+        Ok(())
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        cancelled: &AtomicBool,
+        paused: &AtomicBool,
+        aborted: &AtomicBool,
+    ) -> Result<HostPermitGuard, String> {
+        loop {
+            if let Some(msg) = stop_message(cancelled, paused) {
+                return Err(msg.into());
+            }
+            if aborted.load(Ordering::Relaxed) {
+                return Err("download aborted".into());
+            }
+            match self.try_acquire() {
+                Ok(()) => {
+                    return Ok(HostPermitGuard {
+                        controller: Arc::clone(self),
+                    });
+                }
+                Err(wait) => {
+                    let sleep_for = wait.min(Duration::from_millis(200));
+                    tokio::select! {
+                        msg = wait_for_stop_or_abort(cancelled, paused, aborted) => {
+                            return Err(msg.into());
+                        }
+                        _ = tokio::time::sleep(sleep_for) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn wait_cooldown_blocking(
+        &self,
+        cancelled: &AtomicBool,
+        paused: &AtomicBool,
+    ) -> Result<(), HlsError> {
+        loop {
+            if let Some(err) = stop_error(cancelled, paused) {
+                return Err(err);
+            }
+            let remaining = self.cooldown_remaining();
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
+    }
+
+    pub fn record_rate_limit(&self, retry_after: Option<Duration>) -> Duration {
+        let jitter_ms = rate_limit_jitter_ms();
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        let in_same_wave = state
+            .last_rate_limit_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < RATE_LIMIT_WAVE_WINDOW)
+            && state.cooldown_until > now;
+
+        if in_same_wave {
+            if let Some(ra) = retry_after {
+                let candidate = now + ra.clamp(RATE_LIMIT_MIN_COOLDOWN, RATE_LIMIT_MAX_RETRY_AFTER);
+                if candidate > state.cooldown_until {
+                    state.cooldown_until = candidate;
+                    state.next_release_at = candidate;
+                }
+            }
+            return state.cooldown_until.saturating_duration_since(now);
+        }
+
+        state.last_rate_limit_at = Some(now);
+        state.consecutive_rate_limits = state.consecutive_rate_limits.saturating_add(1).min(8);
+        state.successes_since_rate_limit = 0;
+        if state.effective_limit > 1 {
+            state.effective_limit = (state.effective_limit / 2).max(1);
+        }
+
+        let delay = match retry_after {
+            Some(ra) => ra.clamp(RATE_LIMIT_MIN_COOLDOWN, RATE_LIMIT_MAX_RETRY_AFTER),
+            None => {
+                let shift = state.consecutive_rate_limits.saturating_sub(1).min(4);
+                let base_ms = (1000u64 << shift).min(15_000);
+                Duration::from_millis(base_ms.saturating_add(jitter_ms % 350))
+            }
+        };
+        let target = now + delay;
+        if target > state.cooldown_until {
+            state.cooldown_until = target;
+            state.next_release_at = target;
+        }
+        state.cooldown_until.saturating_duration_since(now)
+    }
+
+    pub fn record_success(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.effective_limit >= state.max_concurrency && state.consecutive_rate_limits == 0 {
+            return;
+        }
+        state.successes_since_rate_limit = state.successes_since_rate_limit.saturating_add(1);
+        if state.successes_since_rate_limit >= RATE_LIMIT_RECOVERY_STEP_SUCCESSES {
+            state.successes_since_rate_limit = 0;
+            if state.effective_limit < state.max_concurrency {
+                state.effective_limit += 1;
+            }
+            if state.effective_limit >= state.max_concurrency {
+                state.consecutive_rate_limits = state.consecutive_rate_limits.saturating_sub(1);
+            }
+        }
+    }
+}
+
+fn rate_limit_jitter_ms() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as u64;
+    let seq = TEMP_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    nanos.wrapping_add(seq.wrapping_mul(97))
+}
+
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs).min(RATE_LIMIT_MAX_RETRY_AFTER));
+    }
+    if let Ok(secs_f) = raw.parse::<f64>() {
+        if secs_f.is_finite() && secs_f >= 0.0 {
+            return Some(Duration::from_secs_f64(secs_f.min(RATE_LIMIT_MAX_RETRY_AFTER.as_secs_f64())));
+        }
+    }
+    None
+}
+
+fn is_rate_limit_status(status: reqwest::StatusCode, retry_after: Option<Duration>) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || (status == reqwest::StatusCode::SERVICE_UNAVAILABLE && retry_after.is_some())
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HlsAdapter;
 
@@ -439,6 +676,30 @@ impl HlsAdapter {
         progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
         on_phase: Arc<dyn Fn(HlsPhase, u8) + Send + Sync>,
     ) -> Result<DownloadResult, HlsError> {
+        self.download_to_resumable_with_phase_and_limiter(
+            request,
+            context,
+            cancelled,
+            paused,
+            browser_headers,
+            None,
+            progress,
+            on_phase,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn download_to_resumable_with_phase_and_limiter(
+        &self,
+        request: &DownloadRequest,
+        context: &OperationContext,
+        cancelled: &AtomicBool,
+        paused: &AtomicBool,
+        browser_headers: &HashMap<String, HeaderMap>,
+        host_limiter: Option<Arc<HostRateController>>,
+        progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+        on_phase: Arc<dyn Fn(HlsPhase, u8) + Send + Sync>,
+    ) -> Result<DownloadResult, HlsError> {
         context.validate().map_err(HlsError::Core)?;
         let clip_range = ClipRange {
             start_seconds: request.clip_start_seconds,
@@ -451,10 +712,19 @@ impl HlsAdapter {
             return Err(err);
         }
 
+        let host_limiter =
+            host_limiter.unwrap_or_else(|| Arc::new(HostRateController::new(context.concurrency)));
         let parsed_url = validate_source_url(&request.playlist_url)?;
         let client = make_client(context)?;
         let async_client = make_async_client(context)?;
-        let master_text = fetch_text(&client, &request.playlist_url, browser_headers)?;
+        let master_text = fetch_text_with_policy(
+            &client,
+            &request.playlist_url,
+            browser_headers,
+            &host_limiter,
+            cancelled,
+            paused,
+        )?;
         if let Some(err) = stop_error(cancelled, paused) {
             return Err(err);
         }
@@ -538,7 +808,14 @@ impl HlsAdapter {
             // Audio rendition already resolved separately; no need to fetch video playlist.
             String::new()
         } else {
-            fetch_text(&client, &video_playlist_url, browser_headers)?
+            fetch_text_with_policy(
+                &client,
+                &video_playlist_url,
+                browser_headers,
+                &host_limiter,
+                cancelled,
+                paused,
+            )?
         };
         if !video_text.is_empty() {
             if let Inspection::Master {
@@ -596,7 +873,14 @@ impl HlsAdapter {
                 video_url = reqwest::Url::parse(&video_playlist_url)
                     .map_err(|error| HlsError::Network(error.to_string()))?;
                 if !(is_audio_only && audio_playlist_url.is_some()) {
-                    video_text = fetch_text(&client, &video_playlist_url, browser_headers)?;
+                    video_text = fetch_text_with_policy(
+                        &client,
+                        &video_playlist_url,
+                        browser_headers,
+                        &host_limiter,
+                        cancelled,
+                        paused,
+                    )?;
                 } else {
                     video_text.clear();
                 }
@@ -611,7 +895,14 @@ impl HlsAdapter {
             Some((video_playlist, video_url))
         };
         let audio = if let Some(audio_url) = audio_playlist_url {
-            let text = fetch_text(&client, &audio_url, browser_headers)?;
+            let text = fetch_text_with_policy(
+                &client,
+                &audio_url,
+                browser_headers,
+                &host_limiter,
+                cancelled,
+                paused,
+            )?;
             let url = reqwest::Url::parse(&audio_url)
                 .map_err(|error| HlsError::Network(error.to_string()))?;
             match parse_playlist(&text)? {
@@ -645,6 +936,7 @@ impl HlsAdapter {
             context,
             cancelled,
             paused,
+            Arc::clone(&host_limiter),
             progress,
             on_phase,
             quality_label,
@@ -682,6 +974,7 @@ impl HlsAdapter {
         context: &OperationContext,
         cancelled: &AtomicBool,
         paused: &AtomicBool,
+        host_limiter: Arc<HostRateController>,
         progress: Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
         on_phase: Arc<dyn Fn(HlsPhase, u8) + Send + Sync>,
         quality_label: Option<String>,
@@ -831,6 +1124,7 @@ impl HlsAdapter {
 
         let queue = Arc::new(Mutex::new(VecDeque::from(pending_tasks)));
         let failure = Arc::new(Mutex::new(None::<String>));
+        let aborted = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicUsize::new(initial_completed));
         let downloaded_bytes = Arc::new(AtomicU64::new(initial_bytes));
         let transferred_bytes = Arc::new(AtomicU64::new(initial_bytes));
@@ -856,6 +1150,7 @@ impl HlsAdapter {
                     let client = client.clone();
                     let queue = Arc::clone(&queue);
                     let failure = Arc::clone(&failure);
+                    let aborted = Arc::clone(&aborted);
                     let completed = Arc::clone(&completed);
                     let downloaded_bytes = Arc::clone(&downloaded_bytes);
                     let transferred_bytes = Arc::clone(&transferred_bytes);
@@ -864,11 +1159,13 @@ impl HlsAdapter {
                     let runtime = Arc::clone(&runtime);
                     let browser_headers = browser_headers.clone();
                     let limiter = limiter.clone();
+                    let host_limiter = Arc::clone(&host_limiter);
                     let checkpoint = Arc::clone(&checkpoint);
                     let last_cp_save = Arc::clone(&last_cp_save);
                     scope.spawn(move || {
                         loop {
                             if stop_error(cancelled, paused).is_some()
+                                || aborted.load(Ordering::Relaxed)
                                 || failure.lock().unwrap().is_some()
                             {
                                 break;
@@ -895,9 +1192,11 @@ impl HlsAdapter {
                                 headers_for_url(&task.url, &browser_headers),
                                 cancelled,
                                 paused,
+                                &aborted,
                                 Arc::clone(&transferred_bytes),
                                 transfer_callback,
                                 limiter.clone(),
+                                Arc::clone(&host_limiter),
                             )) {
                                 Ok(bytes) => {
                                     downloaded_bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -937,8 +1236,13 @@ impl HlsAdapter {
                                     if stop_error(cancelled, paused).is_none()
                                         && error != "download cancelled"
                                         && error != "download paused"
+                                        && error != "download aborted"
                                     {
-                                        *failure.lock().unwrap() = Some(error);
+                                        aborted.store(true, Ordering::Relaxed);
+                                        let mut slot = failure.lock().unwrap();
+                                        if slot.is_none() {
+                                            *slot = Some(error);
+                                        }
                                     }
                                     break;
                                 }
@@ -1098,7 +1402,14 @@ impl HlsAdapter {
                 if let Some(err) = stop_error(cancelled, paused) {
                     return Err(err);
                 }
-                let sub_text = fetch_text(sync_client, sub_playlist_url, browser_headers)?;
+                let sub_text = fetch_text_with_policy(
+                    sync_client,
+                    sub_playlist_url,
+                    browser_headers,
+                    &host_limiter,
+                    cancelled,
+                    paused,
+                )?;
                 let sub_base = reqwest::Url::parse(sub_playlist_url)
                     .map_err(|error| HlsError::Network(error.to_string()))?;
                 let Inspection::Media(sub_media) = parse_playlist(&sub_text)? else {
@@ -1116,7 +1427,14 @@ impl HlsAdapter {
                         return Err(err);
                     }
                     let seg_url = resolve_url(&sub_base, &sub_media.segments[seg_idx].uri)?;
-                    let raw_bytes = fetch_bytes(sync_client, &seg_url)?;
+                    let raw_bytes = fetch_bytes_with_policy(
+                        sync_client,
+                        &seg_url,
+                        browser_headers,
+                        &host_limiter,
+                        cancelled,
+                        paused,
+                    )?;
                     seg_texts.push(String::from_utf8_lossy(&raw_bytes).into_owned());
                 }
                 let seg_refs: Vec<&str> = seg_texts.iter().map(String::as_str).collect();
@@ -1858,6 +2176,85 @@ fn fetch_text(
         .map_err(|error| HlsError::Network(normalize_network_error(error)))
 }
 
+fn fetch_text_with_policy(
+    client: &Client,
+    url: &str,
+    browser_headers: &HashMap<String, HeaderMap>,
+    host_limiter: &HostRateController,
+    cancelled: &AtomicBool,
+    paused: &AtomicBool,
+) -> Result<String, HlsError> {
+    let mut rate_limit_retries = 0u32;
+    loop {
+        host_limiter.wait_cooldown_blocking(cancelled, paused)?;
+        let response = client
+            .get(url)
+            .headers(headers_for_url(url, browser_headers))
+            .send()
+            .map_err(|error| HlsError::Network(normalize_network_error(error)))?;
+        let status = response.status();
+        let retry_after = parse_retry_after(response.headers());
+        if is_rate_limit_status(status, retry_after) {
+            host_limiter.record_rate_limit(retry_after);
+            rate_limit_retries += 1;
+            if rate_limit_retries <= MAX_RATE_LIMIT_PLAYLIST_RETRIES {
+                continue;
+            }
+            return Err(HlsError::Network(format!(
+                "HTTP request failed (status {}).",
+                status.as_u16()
+            )));
+        }
+        let response = response
+            .error_for_status()
+            .map_err(|error| HlsError::Network(normalize_network_error(error)))?;
+        host_limiter.record_success();
+        return response
+            .text()
+            .map_err(|error| HlsError::Network(normalize_network_error(error)));
+    }
+}
+
+fn fetch_bytes_with_policy(
+    client: &Client,
+    url: &str,
+    browser_headers: &HashMap<String, HeaderMap>,
+    host_limiter: &HostRateController,
+    cancelled: &AtomicBool,
+    paused: &AtomicBool,
+) -> Result<Vec<u8>, HlsError> {
+    let mut rate_limit_retries = 0u32;
+    loop {
+        host_limiter.wait_cooldown_blocking(cancelled, paused)?;
+        let response = client
+            .get(url)
+            .headers(headers_for_url(url, browser_headers))
+            .send()
+            .map_err(|error| HlsError::Network(normalize_network_error(error)))?;
+        let status = response.status();
+        let retry_after = parse_retry_after(response.headers());
+        if is_rate_limit_status(status, retry_after) {
+            host_limiter.record_rate_limit(retry_after);
+            rate_limit_retries += 1;
+            if rate_limit_retries <= MAX_RATE_LIMIT_PLAYLIST_RETRIES {
+                continue;
+            }
+            return Err(HlsError::Network(format!(
+                "HTTP request failed (status {}).",
+                status.as_u16()
+            )));
+        }
+        let response = response
+            .error_for_status()
+            .map_err(|error| HlsError::Network(normalize_network_error(error)))?;
+        host_limiter.record_success();
+        return response
+            .bytes()
+            .map(|bytes| bytes.to_vec())
+            .map_err(|error| HlsError::Network(normalize_network_error(error)));
+    }
+}
+
 fn fetch_bytes(client: &Client, url: &str) -> Result<Vec<u8>, HlsError> {
     client
         .get(url)
@@ -2193,6 +2590,15 @@ fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
+enum SegmentAttemptError {
+    Stopped(String),
+    RateLimited {
+        message: String,
+        retry_after: Option<Duration>,
+    },
+    Standard(String),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_with_retry(
     client: &reqwest::Client,
@@ -2201,80 +2607,153 @@ async fn download_with_retry(
     headers: HeaderMap,
     cancelled: &AtomicBool,
     paused: &AtomicBool,
+    aborted: &AtomicBool,
     transferred_bytes: Arc<AtomicU64>,
     transfer_progress: Arc<dyn Fn(u64) + Send + Sync>,
     limiter: Option<Arc<TokenBucket>>,
+    host_limiter: Arc<HostRateController>,
 ) -> Result<u64, String> {
     let tmp_path = path.with_extension(format!(
         "{}.tmp",
         path.extension().and_then(|e| e.to_str()).unwrap_or("seg")
     ));
-    let mut last_error = String::new();
-    for attempt in 0..3 {
+    let mut standard_failures = 0u32;
+    let mut rate_limit_failures = 0u32;
+    let mut total_attempts = 0u32;
+
+    let last_error = loop {
         if let Some(msg) = stop_message(cancelled, paused) {
             return Err(msg.into());
         }
-        let result = async {
+        if aborted.load(Ordering::Relaxed) {
+            return Err("download aborted".into());
+        }
+
+        let permit = host_limiter.acquire(cancelled, paused, aborted).await?;
+        total_attempts += 1;
+        let result: Result<u64, SegmentAttemptError> = async {
             let send = client.get(url).headers(headers.clone()).send();
             tokio::pin!(send);
             let response = tokio::select! {
-                msg = wait_for_stop(cancelled, paused) => return Err(msg.to_owned()),
-                result = &mut send => result.map_err(normalize_network_error)?,
+                msg = wait_for_stop_or_abort(cancelled, paused, aborted) => {
+                    return Err(SegmentAttemptError::Stopped(msg.to_owned()));
+                }
+                result = &mut send => result.map_err(|e| SegmentAttemptError::Standard(normalize_network_error(e)))?,
             };
-            let mut response = response
-                .error_for_status()
-                .map_err(normalize_network_error)?;
-            let mut file = File::create(&tmp_path).map_err(|error| error.to_string())?;
+            let status = response.status();
+            let retry_after = parse_retry_after(response.headers());
+            if !status.is_success() {
+                let message = format!("HTTP request failed (status {}).", status.as_u16());
+                if is_rate_limit_status(status, retry_after) {
+                    return Err(SegmentAttemptError::RateLimited {
+                        message,
+                        retry_after,
+                    });
+                }
+                return Err(SegmentAttemptError::Standard(message));
+            }
+            let mut response = response;
+            let mut file = File::create(&tmp_path)
+                .map_err(|error| SegmentAttemptError::Standard(error.to_string()))?;
             let mut downloaded = 0u64;
             loop {
                 let next_chunk = response.chunk();
                 tokio::pin!(next_chunk);
                 let chunk = tokio::select! {
-                    msg = wait_for_stop(cancelled, paused) => return Err(msg.to_owned()),
-                    result = &mut next_chunk => result.map_err(normalize_network_error)?,
+                    msg = wait_for_stop_or_abort(cancelled, paused, aborted) => {
+                        return Err(SegmentAttemptError::Stopped(msg.to_owned()));
+                    }
+                    result = &mut next_chunk => {
+                        result.map_err(|e| SegmentAttemptError::Standard(normalize_network_error(e)))?
+                    }
                 };
                 let Some(chunk) = chunk else { break };
-                file.write_all(&chunk).map_err(|error| error.to_string())?;
+                file.write_all(&chunk)
+                    .map_err(|error| SegmentAttemptError::Standard(error.to_string()))?;
                 downloaded += chunk.len() as u64;
                 let total_received = transferred_bytes
                     .fetch_add(chunk.len() as u64, Ordering::Relaxed)
                     + chunk.len() as u64;
                 transfer_progress(total_received);
                 if let Some(limiter) = limiter.as_deref() {
-                    limiter.acquire(chunk.len(), cancelled, paused).await?;
+                    limiter
+                        .acquire(chunk.len(), cancelled, paused)
+                        .await
+                        .map_err(SegmentAttemptError::Stopped)?;
                 }
             }
             if downloaded == 0 {
-                return Err("Segmen kosong.".to_owned());
+                return Err(SegmentAttemptError::Standard("Segmen kosong.".to_owned()));
             }
-            file.flush().map_err(|error| error.to_string())?;
+            file.flush()
+                .map_err(|error| SegmentAttemptError::Standard(error.to_string()))?;
             drop(file);
-            replace_file_atomic(&tmp_path, path).map_err(|error| error.to_string())?;
+            replace_file_atomic(&tmp_path, path)
+                .map_err(|error| SegmentAttemptError::Standard(error.to_string()))?;
             Ok(downloaded)
         }
         .await;
+        drop(permit);
+
         match result {
-            Ok(bytes) => return Ok(bytes),
-            Err(error) => {
-                last_error = error;
+            Ok(bytes) => {
+                host_limiter.record_success();
+                return Ok(bytes);
+            }
+            Err(SegmentAttemptError::Stopped(msg)) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(msg);
+            }
+            Err(SegmentAttemptError::RateLimited {
+                message,
+                retry_after,
+            }) => {
                 let _ = fs::remove_file(&tmp_path);
                 if let Some(msg) = stop_message(cancelled, paused) {
                     return Err(msg.into());
                 }
-                if last_error == "download cancelled" || last_error == "download paused" {
-                    return Err(last_error);
+                if aborted.load(Ordering::Relaxed) {
+                    return Err("download aborted".into());
                 }
-                if attempt < 2 {
-                    let backoff = Duration::from_millis(150 * (attempt + 1));
+                rate_limit_failures += 1;
+                host_limiter.record_rate_limit(retry_after);
+                if rate_limit_failures <= MAX_RATE_LIMIT_SEGMENT_RETRIES {
+                    continue;
+                }
+                break message;
+            }
+            Err(SegmentAttemptError::Standard(error)) => {
+                let _ = fs::remove_file(&tmp_path);
+                if let Some(msg) = stop_message(cancelled, paused) {
+                    return Err(msg.into());
+                }
+                if aborted.load(Ordering::Relaxed) {
+                    return Err("download aborted".into());
+                }
+                if error == "download cancelled"
+                    || error == "download paused"
+                    || error == "download aborted"
+                {
+                    return Err(error);
+                }
+                standard_failures += 1;
+                if standard_failures < MAX_STANDARD_SEGMENT_ATTEMPTS {
+                    let backoff = Duration::from_millis(150 * u64::from(standard_failures));
                     tokio::select! {
-                        msg = wait_for_stop(cancelled, paused) => return Err(msg.into()),
+                        msg = wait_for_stop_or_abort(cancelled, paused, aborted) => {
+                            return Err(msg.into());
+                        }
                         _ = tokio::time::sleep(backoff) => {}
                     }
+                    continue;
                 }
+                break error;
             }
         }
-    }
-    Err(format!("Segmen gagal setelah 3 percobaan: {last_error}"))
+    };
+    Err(format!(
+        "Segmen gagal setelah {total_attempts} percobaan: {last_error}"
+    ))
 }
 
 async fn wait_for_stop(cancelled: &AtomicBool, paused: &AtomicBool) -> &'static str {
@@ -2284,6 +2763,25 @@ async fn wait_for_stop(cancelled: &AtomicBool, paused: &AtomicBool) -> &'static 
         }
         if paused.load(Ordering::Relaxed) {
             return "download paused";
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_for_stop_or_abort(
+    cancelled: &AtomicBool,
+    paused: &AtomicBool,
+    aborted: &AtomicBool,
+) -> &'static str {
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return "download cancelled";
+        }
+        if paused.load(Ordering::Relaxed) {
+            return "download paused";
+        }
+        if aborted.load(Ordering::Relaxed) {
+            return "download aborted";
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -3436,5 +3934,35 @@ video.m3u8
         assert_eq!(parse_ffmpeg_progress_micros("out_time_us=N/A"), None);
         assert_eq!(parse_ffmpeg_progress_micros("out_time_us=-50"), None);
         assert_eq!(parse_ffmpeg_progress_micros("frame=120"), None);
+    }
+
+    #[test]
+    fn host_rate_controller_deduplicates_wave_halves_concurrency_and_recovers() {
+        let controller = HostRateController::new(8);
+        assert_eq!(controller.max_concurrency(), 8);
+        assert_eq!(controller.effective_limit(), 8);
+
+        // Multiple workers reporting 429 in the same wave halve concurrency only once (8 -> 4).
+        let delay1 = controller.record_rate_limit(Some(Duration::from_secs(2)));
+        assert!(delay1 >= Duration::from_millis(1900));
+        assert_eq!(controller.effective_limit(), 4);
+        let delay2 = controller.record_rate_limit(Some(Duration::from_secs(1)));
+        assert!(delay2 >= Duration::from_millis(1800));
+        assert_eq!(controller.effective_limit(), 4);
+
+        // 12 consecutive successes step effective_limit back up (4 -> 5).
+        for _ in 0..RATE_LIMIT_RECOVERY_STEP_SUCCESSES {
+            controller.record_success();
+        }
+        assert_eq!(controller.effective_limit(), 5);
+
+        // Retry-After header parsing handles integer, float, clamping, and invalid values.
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "5".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(5)));
+        headers.insert(reqwest::header::RETRY_AFTER, "999".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(RATE_LIMIT_MAX_RETRY_AFTER));
+        headers.insert(reqwest::header::RETRY_AFTER, "invalid".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), None);
     }
 }

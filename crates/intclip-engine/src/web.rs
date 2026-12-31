@@ -749,6 +749,16 @@ fn build_ytdlp_download_args(
     }
     args.push("--concurrent-fragments".into());
     args.push(fragments.into());
+    args.push("--retries".into());
+    args.push("5".into());
+    args.push("--fragment-retries".into());
+    args.push("6".into());
+    args.push("--extractor-retries".into());
+    args.push("3".into());
+    args.push("--retry-sleep".into());
+    args.push("http:exp=1:15".into());
+    args.push("--retry-sleep".into());
+    args.push("fragment:exp=1:15".into());
     if speed_limit_kbps > 0 {
         args.push("--limit-rate".into());
         args.push(format!("{speed_limit_kbps}K").into());
@@ -835,6 +845,47 @@ fn build_ytdlp_download_args(
     Ok(args)
 }
 
+const MAX_YTDLP_TRANSIENT_ATTEMPTS: usize = 3;
+
+pub fn is_retryable_ytdlp_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("http error 429") || lower.contains("too many requests") {
+        return true;
+    }
+    if lower.contains("http error 403") {
+        let permanent = lower.contains("sign in")
+            || lower.contains("private video")
+            || lower.contains("members-only")
+            || lower.contains("members only")
+            || lower.contains("cookies")
+            || lower.contains("age-restricted")
+            || lower.contains("not available in your country")
+            || lower.contains("login required")
+            || lower.contains("premium");
+        return !permanent;
+    }
+    false
+}
+
+fn sleep_interruptible(
+    duration: Duration,
+    cancel: &AtomicBool,
+    pause: &AtomicBool,
+) -> Result<(), WebDownloadError> {
+    let deadline = std::time::Instant::now() + duration;
+    while std::time::Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(WebDownloadError::Cancelled);
+        }
+        if pause.load(Ordering::Relaxed) {
+            return Err(WebDownloadError::Paused);
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn download_ytdlp(
     url: &str,
@@ -884,75 +935,120 @@ pub fn download_ytdlp(
             "FFmpeg is required for SRT conversion or embedding subtitles into MP4. Open Settings -> Engine & Tools to install FFmpeg, or add it to PATH.".to_owned(),
         ));
     }
-    let args = build_ytdlp_download_args(
-        url,
-        out_path,
-        &selector,
-        output_format,
-        concurrency,
-        ffmpeg.as_deref(),
-        speed_limit_kbps,
-        use_proxy,
-        proxy_url,
-        partial_dir,
-        clip,
-        effective_subs.as_ref(),
-    )
-    .map_err(WebDownloadError::Failed)?;
 
-    let mut cmd = Command::new(&bin);
-    cmd.args(&args);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    hide_window(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| WebDownloadError::Failed(format!("Could not start yt-dlp: {e}")))?;
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
     let on_progress = Arc::new(on_progress);
     let last_bytes = Arc::new(Mutex::new(0u64));
 
-    let stdout_handle = stdout.map(|out| {
-        let cb = Arc::clone(&on_progress);
-        let bytes_ref = Arc::clone(&last_bytes);
-        thread::spawn(move || {
-            let reader = BufReader::new(out);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Some(mut progress) = parse_progress_line(&line) {
-                    if progress.downloaded_bytes > 0 {
-                        *bytes_ref.lock().unwrap() = progress.downloaded_bytes;
-                    } else {
-                        progress.downloaded_bytes = *bytes_ref.lock().unwrap();
+    for attempt in 0..MAX_YTDLP_TRANSIENT_ATTEMPTS {
+        let attempt_concurrency = if attempt == 0 {
+            concurrency
+        } else {
+            (concurrency / 2).max(1)
+        };
+        let args = build_ytdlp_download_args(
+            url,
+            out_path,
+            &selector,
+            output_format,
+            attempt_concurrency,
+            ffmpeg.as_deref(),
+            speed_limit_kbps,
+            use_proxy,
+            proxy_url,
+            partial_dir,
+            clip,
+            effective_subs.as_ref(),
+        )
+        .map_err(WebDownloadError::Failed)?;
+
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        hide_window(&mut cmd);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| WebDownloadError::Failed(format!("Could not start yt-dlp: {e}")))?;
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let stdout_handle = stdout.map(|out| {
+            let cb = Arc::clone(&on_progress);
+            let bytes_ref = Arc::clone(&last_bytes);
+            thread::spawn(move || {
+                let reader = BufReader::new(out);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(mut progress) = parse_progress_line(&line) {
+                        if progress.downloaded_bytes > 0 {
+                            *bytes_ref.lock().unwrap() = progress.downloaded_bytes;
+                        } else {
+                            progress.downloaded_bytes = *bytes_ref.lock().unwrap();
+                        }
+                        cb(progress);
                     }
-                    cb(progress);
+                }
+            })
+        });
+
+        let stderr_handle = stderr.map(|err| {
+            thread::spawn(move || {
+                let mut buf = String::new();
+                let mut reader = BufReader::new(err);
+                let _ = reader.read_to_string(&mut buf);
+                buf
+            })
+        });
+
+        let status = loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                let _ = std::fs::remove_file(out_path);
+                if let Some(pdir) = partial_dir {
+                    let _ = std::fs::remove_dir_all(pdir);
+                }
+                return Err(WebDownloadError::Cancelled);
+            }
+            if pause.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                // Keep partial_dir and .part files intact for cross-restart resume.
+                return Err(WebDownloadError::Paused);
+            }
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) => thread::sleep(Duration::from_millis(120)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(WebDownloadError::Failed(format!("Failed waiting for yt-dlp: {e}")));
                 }
             }
-        })
-    });
+        };
 
-    let stderr_handle = stderr.map(|err| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let mut reader = BufReader::new(err);
-            let _ = reader.read_to_string(&mut buf);
-            buf
-        })
-    });
+        if let Some(h) = stdout_handle {
+            let _ = h.join();
+        }
+        let stderr_text = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
 
-    let status = loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            if let Some(h) = stdout_handle {
-                let _ = h.join();
-            }
-            if let Some(h) = stderr_handle {
-                let _ = h.join();
-            }
             let _ = std::fs::remove_file(out_path);
             if let Some(pdir) = partial_dir {
                 let _ = std::fs::remove_dir_all(pdir);
@@ -960,49 +1056,29 @@ pub fn download_ytdlp(
             return Err(WebDownloadError::Cancelled);
         }
         if pause.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            if let Some(h) = stdout_handle {
-                let _ = h.join();
-            }
-            if let Some(h) = stderr_handle {
-                let _ = h.join();
-            }
-            // Keep partial_dir and .part files intact for cross-restart resume.
             return Err(WebDownloadError::Paused);
         }
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) => thread::sleep(Duration::from_millis(120)),
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(WebDownloadError::Failed(format!("Failed waiting for yt-dlp: {e}")));
+
+        if status.success() {
+            break;
+        }
+
+        let _ = std::fs::remove_file(out_path);
+        let cleaned = clean_ytdlp_error(&stderr_text);
+        if attempt + 1 < MAX_YTDLP_TRANSIENT_ATTEMPTS && is_retryable_ytdlp_error(&cleaned) {
+            let backoff = Duration::from_secs(if attempt == 0 { 2 } else { 5 });
+            if let Err(stop_err) = sleep_interruptible(backoff, cancel, pause) {
+                if stop_err == WebDownloadError::Cancelled {
+                    let _ = std::fs::remove_file(out_path);
+                    if let Some(pdir) = partial_dir {
+                        let _ = std::fs::remove_dir_all(pdir);
+                    }
+                }
+                return Err(stop_err);
             }
+            continue;
         }
-    };
-
-    if let Some(h) = stdout_handle {
-        let _ = h.join();
-    }
-    let stderr_text = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
-    if cancel.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(out_path);
-        if let Some(pdir) = partial_dir {
-            let _ = std::fs::remove_dir_all(pdir);
-        }
-        return Err(WebDownloadError::Cancelled);
-    }
-    if pause.load(Ordering::Relaxed) {
-        return Err(WebDownloadError::Paused);
-    }
-
-    if !status.success() {
-        let _ = std::fs::remove_file(out_path);
-        return Err(WebDownloadError::Failed(clean_ytdlp_error(&stderr_text)));
+        return Err(WebDownloadError::Failed(cleaned));
     }
 
     let size_bytes = std::fs::metadata(out_path)
@@ -2089,5 +2165,58 @@ mod tests {
             parsed.entries[0].thumbnail_url.as_deref(),
             Some("https://img.test/single.jpg")
         );
+    }
+
+    #[test]
+    fn ytdlp_download_args_include_resilient_retry_flags() {
+        let out = PathBuf::from(r"C:\Downloads\video.mp4");
+        let args = build_ytdlp_download_args(
+            "https://www.youtube.com/watch?v=abc123",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            None,
+            0,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let pairs: Vec<(String, String)> = args
+            .windows(2)
+            .map(|w| {
+                (
+                    w[0].to_string_lossy().into_owned(),
+                    w[1].to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        assert!(pairs.contains(&("--retries".into(), "5".into())));
+        assert!(pairs.contains(&("--fragment-retries".into(), "6".into())));
+        assert!(pairs.contains(&("--extractor-retries".into(), "3".into())));
+        assert!(pairs.contains(&("--retry-sleep".into(), "http:exp=1:15".into())));
+        assert!(pairs.contains(&("--retry-sleep".into(), "fragment:exp=1:15".into())));
+    }
+
+    #[test]
+    fn retryable_ytdlp_error_distinguishes_transient_from_permanent_403() {
+        assert!(is_retryable_ytdlp_error(
+            "unable to download video data: HTTP Error 403: Forbidden"
+        ));
+        assert!(is_retryable_ytdlp_error(
+            "HTTP Error 429: Too Many Requests"
+        ));
+        assert!(!is_retryable_ytdlp_error(
+            "Sign in to confirm you're not a bot. HTTP Error 403: Forbidden"
+        ));
+        assert!(!is_retryable_ytdlp_error(
+            "Private video. HTTP Error 403: Forbidden"
+        ));
+        assert!(!is_retryable_ytdlp_error(
+            "Unsupported URL: https://example.com/nope"
+        ));
     }
 }
