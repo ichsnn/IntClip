@@ -549,7 +549,7 @@ async function checkEngine() {
     $("connection").textContent = data.proxyConfigured ? "● Connected · Proxy" : "● Connected";
     $("connection").title = data.proxyConfigured ? "Engine connected · Proxy ready" : "Engine connected · Proxy not configured";
     $("connection").classList.add("online");
-    $("footerStatus").textContent = "Ready to download";
+    $("footerStatus").textContent = "";
     loadEngineSettings();
     if (prevYtdlp !== ytdlpAvailable || prevFfmpeg !== ffmpegAvailable) refreshStreams();
   } catch {
