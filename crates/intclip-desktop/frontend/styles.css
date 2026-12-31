@@ -962,6 +962,8 @@ progress[data-status=cancelled]::-webkit-progress-value { background: var(--fain
   white-space: nowrap;
   max-width: 55%;
 }
+#message.ok { color: var(--ok); }
+#message.info { color: var(--dim); }
 
 /* Dialogs */
 dialog {
@@ -1228,6 +1230,12 @@ dialog.add-dialog.playlist-mode { width: min(580px, 94vw); }
   background: rgba(56, 189, 248, .1);
   border-color: rgba(56, 189, 248, .32);
 }
+.playlist-item.is-unavailable .playlist-item-title {
+  color: var(--dim);
+}
+.playlist-item.is-unavailable .playlist-thumb {
+  opacity: .6;
+}
 .playlist-item input[type="checkbox"] {
   margin: 0;
   flex: none;
@@ -1265,9 +1273,25 @@ dialog.add-dialog.playlist-mode { width: min(580px, 94vw); }
   white-space: nowrap;
 }
 .playlist-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 10.5px;
   color: var(--dim);
   font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+.playlist-item-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--warn);
+  background: rgba(251, 191, 36, .12);
+  border: 1px solid rgba(251, 191, 36, .28);
+  white-space: nowrap;
 }
 .playlist-empty {
   padding: 16px 10px;

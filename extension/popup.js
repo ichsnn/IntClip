@@ -549,7 +549,7 @@ async function checkEngine() {
     $("connection").textContent = data.proxyConfigured ? "● Connected · Proxy" : "● Connected";
     $("connection").title = data.proxyConfigured ? "Engine connected · Proxy ready" : "Engine connected · Proxy not configured";
     $("connection").classList.add("online");
-    $("footerStatus").textContent = "Ready to download";
+    $("footerStatus").textContent = "";
     loadEngineSettings();
     if (prevYtdlp !== ytdlpAvailable || prevFfmpeg !== ffmpegAvailable) refreshStreams();
   } catch {
@@ -1626,7 +1626,7 @@ $("refreshStreams").addEventListener("click", () => {
 
 async function renderExtUpdateInfo(info) {
   extUpdateInfo = info || null;
-  const manifestVersion = chrome.runtime?.getManifest?.().version || "0.3.2";
+  const manifestVersion = chrome.runtime?.getManifest?.().version || "0.3.3";
   $("extUpdateVersion").textContent = `v${info?.currentVersion || manifestVersion}`;
   const pill = $("extUpdateStatus");
   const installBtn = $("installExtUpdate");

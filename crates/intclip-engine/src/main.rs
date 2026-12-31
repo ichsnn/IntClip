@@ -1837,7 +1837,8 @@ fn resolve_playlist_request(p: &Value, app: &App) -> Result<Value, String> {
                 "title": entry.title,
                 "url": entry.url,
                 "durationSeconds": entry.duration_secs,
-                "thumbnailUrl": entry.thumbnail_url
+                "thumbnailUrl": entry.thumbnail_url,
+                "unavailable": entry.unavailable
             })
         })
         .collect();
