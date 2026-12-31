@@ -97,18 +97,18 @@ Planned improvements and major-update candidates for `v0.4.0+`.
 
 ---
 
-## Mobile Expansion: IntClip for Android (`v0.5.0` / Parallel Track)
+## Mobile Expansion: IntClip Mobile — Android First, iOS-Ready (`v0.5.0` / Parallel Track)
 
 ### Goal
-Bring IntClip's fast, local, privacy-first media downloader experience to **Android** while reusing the existing Rust core (`intclip-core` and `intclip-hls`, which already rely on pure Rust + `rustls` + `tokio` with zero Windows-specific dependencies).
+Bring IntClip's fast, local, privacy-first media downloader experience to **Android** first while keeping the architecture cleanly portable to **iOS**, reusing the existing Rust core (`intclip-core` and `intclip-hls`, which already rely on pure Rust + `rustls` + `tokio` with zero Windows-specific dependencies).
 
 ### Architectural Considerations & Key Challenges
 1. **Shared Rust core & in-process engine refactor**
-   - On Android, spawning a standalone `intclip-engine` executable over loopback is fragile due to SELinux / W^X restrictions and aggressive OS background kills.
-   - Refactor shared job state, scheduler (`FifoQueue`), checkpointing, and orchestration out of `crates/intclip-engine/src/main.rs` into a reusable library crate (`intclip-engine` lib) so Android can embed the engine **in-process** while Windows desktop continues using its sidecar process (or shares the same crate).
+   - On mobile, spawning a standalone `intclip-engine` executable over loopback is fragile (Android SELinux / W^X) or prohibited (iOS forbids `fork`/`exec` subprocesses).
+   - Refactor shared job state, scheduler (`FifoQueue`), checkpointing, and orchestration out of `crates/intclip-engine/src/main.rs` into a reusable library crate (`intclip-engine` lib) with platform-agnostic traits (`SecretStore`, `MediaStorage`, `MuxerBackend`, `BackgroundHost`) so Android and future iOS embed the exact same engine **in-process**.
 2. **UI shell options**
-   - **Option A — Tauri v2 Mobile (`tauri android`)**: Maximum reuse of existing dark-first HTML/CSS/JS design system and IPC patterns, adapted into a mobile-first responsive layout (bottom navigation bar, touch-friendly cards/groups, swipe actions).
-   - **Option B — Native Kotlin + Jetpack Compose + Rust FFI (`UniFFI`)**: Best native Android performance, MediaStore/Foreground Service ergonomics, and battery behavior, at the cost of maintaining a separate Android UI codebase.
+   - **Option A — Tauri v2 Mobile (`tauri android` & future `tauri ios`) *(Recommended for iOS flexibility)***: Single shared dark-first HTML/CSS/JS UI adapted into a mobile-first responsive layout (bottom navigation bar, touch-friendly cards/groups, swipe actions), with OS-specific capabilities isolated in thin Kotlin/Swift Tauri plugins.
+   - **Option B — Native Kotlin/Compose (+ SwiftUI for iOS) + Rust FFI (`UniFFI`)**: Best native platform ergonomics for Foreground Services, `MediaStore`/Photos, and battery behavior, at the cost of maintaining separate Android and iOS UI codebases.
 3. **Background downloads via Android Foreground Service**
    - Run active downloads inside an Android **Foreground Service** (`foregroundServiceType="dataSync"`) with a live progress notification (speed, percentage, Pause/Cancel actions) so downloads continue reliably when the app is backgrounded or the screen turns off.
 4. **Mobile URL capture (replaces browser extension)**
@@ -123,6 +123,10 @@ Bring IntClip's fast, local, privacy-first media downloader experience to **Andr
    - Store optional proxy credentials in **Android Keystore** (equivalent to Windows Credential Manager), preserving fail-closed proxy routing, zero telemetry, and authorized/unencrypted-only media invariants.
 7. **Direct distribution (No Play Store required initially)**
    - Build signed release APKs (`arm64-v8a` + universal) via GitHub Actions and publish directly on **GitHub Releases** alongside `SHA256SUMS.txt`, with an in-app GitHub Release update checker.
+8. **iOS expansion readiness (post-Android)**
+   - **Zero-subprocess core**: Because iOS forbids spawning external CLI binaries (`yt-dlp` / `ffmpeg` processes) or downloading executable binaries at runtime, keep pure-Rust HLS/Direct HTTP independent and abstract remuxing behind `MuxerBackend` (`AVFoundation` via Swift plugin or statically linked FFmpeg `libav*`).
+   - **iOS plugin mappings**: Map the same Tauri/FFI plugin boundaries to **iOS Keychain** (`SecretStore`), **Share Extension + App Groups** (URL capture), **Files / Photos export** (`MediaStorage`), and `URLSession` background tasks / `BGProcessingTask` (`BackgroundHost`).
+   - **Build & distribution**: Requires macOS + Xcode (e.g., GitHub Actions `macos-latest`) and Apple signing (TestFlight / signed IPA sideloading first; App Store review remains deferred).
 
 ---
 
