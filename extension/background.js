@@ -268,9 +268,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const capturedHeaders = message.useBrowserSession === true
         ? Object.fromEntries(sessionHeadersByTab.get(message.tabId) || [])
         : {};
+      const pageDuration = Number.isFinite(pageInfo.duration) && pageInfo.duration > 0 ? pageInfo.duration : undefined;
       sendResponse({
         playing: isTabPlaying(message.tabId),
-        streams: resultStreams.map(item => ({ ...item, browserHeadersByOrigin: capturedHeaders }))
+        streams: resultStreams.map(item => ({
+          ...item,
+          durationSecs: item.durationSecs || pageDuration,
+          browserHeadersByOrigin: capturedHeaders
+        }))
       });
     })();
     return true;
