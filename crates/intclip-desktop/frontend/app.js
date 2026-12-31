@@ -79,11 +79,13 @@ let thumbnailWorkers = 0;
 const call = (method, path, body = null) =>
   invoke("engine_request", { method, path, body });
 
-const message = text => {
+const message = (text, kind = "error") => {
   const node = byId("message");
   const value = String(text || "");
   node.textContent = value;
   node.title = value;
+  node.classList.toggle("ok", kind === "ok");
+  node.classList.toggle("info", kind === "info");
 };
 
 const active = job => !["completed", "error", "cancelled", "paused"].includes(job.status);
@@ -2209,7 +2211,7 @@ async function submitBatchDownloads() {
     updateBatchSummary();
   } else {
     byId("add-dialog").close();
-    message(`Queued ${queued} download${queued === 1 ? "" : "s"}.`);
+    message(`Queued ${queued} download${queued === 1 ? "" : "s"}.`, "ok");
     if (lastId && settings.autoSelectNew) selectJob(lastId);
   }
 }
@@ -2412,18 +2414,23 @@ function updatePlaylistSummary() {
   const sub = updatePlaylistSubtitleUI();
   const count = playlistSelected.size;
   const total = playlistEntries.length;
+  const unavailableCount = playlistEntries.filter(entry => entry.unavailable === true).length;
+  const playableCount = total - unavailableCount;
   const summaryEl = byId("add-playlist-selection-summary");
   if (summaryEl) {
     summaryEl.classList.remove("is-custom", "is-empty");
+    const unavailableSuffix = unavailableCount > 0 ? ` · ${unavailableCount} unavailable` : "";
     if (total === 0) {
       summaryEl.textContent = "No videos loaded";
+    } else if (unavailableCount > 0 && count === playableCount && count > 0) {
+      summaryEl.textContent = `${count} playable selected${unavailableSuffix}`;
     } else if (count === total) {
-      summaryEl.textContent = `All ${total} video${total === 1 ? "" : "s"} selected`;
+      summaryEl.textContent = `All ${total} video${total === 1 ? "" : "s"} selected${unavailableSuffix}`;
     } else if (count === 0) {
-      summaryEl.textContent = `0 of ${total} videos selected`;
+      summaryEl.textContent = `0 of ${total} videos selected${unavailableSuffix}`;
       summaryEl.classList.add("is-empty");
     } else {
-      summaryEl.textContent = `${count} of ${total} videos selected`;
+      summaryEl.textContent = `${count} of ${total} videos selected${unavailableSuffix}`;
       summaryEl.classList.add("is-custom");
     }
   }
@@ -2520,7 +2527,13 @@ function renderPlaylistEntries() {
   for (const entry of visible) {
     const row = document.createElement("label");
     const isChecked = playlistSelected.has(entry.url);
-    row.className = isChecked ? "playlist-item is-selected" : "playlist-item";
+    const isUnavailable = entry.unavailable === true;
+    row.className = "playlist-item";
+    if (isChecked) row.classList.add("is-selected");
+    if (isUnavailable) {
+      row.classList.add("is-unavailable");
+      row.title = "This video is private or unavailable on YouTube and may fail to download.";
+    }
     row.setAttribute("role", "listitem");
 
     const checkbox = document.createElement("input");
@@ -2571,7 +2584,11 @@ function renderPlaylistEntries() {
       const durText = formatDuration(entry.durationSeconds);
       if (durText) metaParts.push(durText);
     }
-    const meta = element("span", metaParts.join(" · "), "playlist-item-meta");
+    const meta = element("span", undefined, "playlist-item-meta");
+    meta.append(document.createTextNode(metaParts.join(" · ")));
+    if (isUnavailable) {
+      meta.append(element("span", "Unavailable / Private", "playlist-item-badge"));
+    }
     body.append(title, meta);
 
     row.append(checkbox, thumbBox, body);
@@ -2625,19 +2642,21 @@ async function fetchPlaylistEntries(append = false) {
       byId("add-playlist-range-error").hidden = true;
       for (const item of incoming) {
         if (item?.url) {
-          playlistSelected.add(item.url);
+          if (!item.unavailable) playlistSelected.add(item.url);
           addedCount++;
         }
       }
     } else {
-      const wasAllSelected = playlistEntries.length > 0 && playlistSelected.size === playlistEntries.length;
+      const playableBefore = playlistEntries.filter(e => !e.unavailable);
+      const wasAllPlayableSelected = playableBefore.length > 0
+        && playableBefore.every(e => playlistSelected.has(e.url));
       const seen = new Set(playlistEntries.map(e => e.url));
       for (const item of incoming) {
         if (item?.url && !seen.has(item.url)) {
           seen.add(item.url);
           playlistEntries.push(item);
           addedCount++;
-          if (wasAllSelected) playlistSelected.add(item.url);
+          if (wasAllPlayableSelected && !item.unavailable) playlistSelected.add(item.url);
         }
       }
     }
@@ -2742,7 +2761,7 @@ async function submitPlaylistDownloads() {
     updatePlaylistSummary();
   } else {
     byId("add-dialog").close();
-    message(`Queued ${queued} playlist download${queued === 1 ? "" : "s"}.`);
+    message(`Queued ${queued} playlist download${queued === 1 ? "" : "s"}.`, "ok");
     if (lastId && settings.autoSelectNew) selectJob(lastId);
   }
 }

@@ -21,6 +21,7 @@ pub struct PlaylistEntry {
     pub url: String,
     pub duration_secs: Option<f64>,
     pub thumbnail_url: Option<String>,
+    pub unavailable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -326,6 +327,37 @@ fn is_unavailable_playlist_title(title: &str) -> bool {
     )
 }
 
+fn has_non_empty_str(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+fn is_youtube_unavailable_entry(entry: &Value, root_extractor: Option<&str>) -> bool {
+    let extractor = entry["ie_key"]
+        .as_str()
+        .or_else(|| entry["extractor"].as_str())
+        .or(root_extractor)
+        .unwrap_or("");
+    if !extractor.to_ascii_lowercase().starts_with("youtube") {
+        return false;
+    }
+    if entry["availability"]
+        .as_str()
+        .is_some_and(|a| matches!(a.trim().to_ascii_lowercase().as_str(), "private" | "needs_auth"))
+    {
+        return true;
+    }
+    let no_title = !has_non_empty_str(&entry["title"]);
+    let no_duration = entry["duration"]
+        .as_f64()
+        .is_none_or(|d| !d.is_finite() || d <= 0.0);
+    let no_views = entry["view_count"].is_null();
+    let no_author = !has_non_empty_str(&entry["channel"])
+        && !has_non_empty_str(&entry["uploader"])
+        && !has_non_empty_str(&entry["channel_id"])
+        && !has_non_empty_str(&entry["uploader_id"]);
+    no_title && no_duration && no_views && no_author
+}
+
 fn validate_http_no_credentials(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let parsed = reqwest::Url::parse(trimmed).ok()?;
@@ -443,6 +475,7 @@ pub fn parse_ytdlp_playlist_json(
             let index = entry["playlist_index"]
                 .as_u64()
                 .unwrap_or((offset + i + 1) as u64);
+            let unavailable = is_youtube_unavailable_entry(entry, extractor.as_deref());
             let final_title = if entry_title.is_empty() {
                 format!("Video {index}")
             } else {
@@ -451,13 +484,18 @@ pub fn parse_ytdlp_playlist_json(
             let duration_secs = entry["duration"]
                 .as_f64()
                 .filter(|d| d.is_finite() && *d > 0.0);
-            let thumbnail_url = pick_entry_thumbnail(entry);
+            let thumbnail_url = if unavailable {
+                None
+            } else {
+                pick_entry_thumbnail(entry)
+            };
             entries.push(PlaylistEntry {
                 index,
                 title: final_title,
                 url: entry_url,
                 duration_secs,
                 thumbnail_url,
+                unavailable,
             });
         }
         return Ok(PlaylistInspect {
@@ -504,6 +542,7 @@ pub fn parse_ytdlp_playlist_json(
             url: single_url,
             duration_secs,
             thumbnail_url,
+            unavailable: false,
         }],
     })
 }
@@ -2244,5 +2283,57 @@ mod tests {
             !parsed.has_more,
             "short page must stop pagination instead of looping Load more"
         );
+    }
+
+    #[test]
+    fn flags_youtube_hidden_null_title_entries_as_unavailable_without_skipping() {
+        let meta = json!({
+            "title": "Mixed Playlist",
+            "extractor_key": "YoutubeTab",
+            "entries": [
+                {
+                    "id": "pub1",
+                    "url": "https://www.youtube.com/watch?v=pub1",
+                    "title": "Public Episode",
+                    "duration": 1449.0,
+                    "channel": "Muse Indonesia",
+                    "ie_key": "Youtube",
+                    "thumbnails": [{ "url": "https://i.ytimg.com/vi/pub1/hqdefault.jpg", "width": 336 }]
+                },
+                {
+                    "id": "hid1",
+                    "url": "https://www.youtube.com/watch?v=hid1",
+                    "title": null,
+                    "duration": null,
+                    "view_count": null,
+                    "channel_url": null,
+                    "uploader_url": null,
+                    "ie_key": "Youtube",
+                    "thumbnails": [{ "url": "https://i.ytimg.com/vi/hid1/hqdefault.jpg", "width": 336 }]
+                },
+                {
+                    "id": "priv_flag",
+                    "url": "https://www.youtube.com/watch?v=priv_flag",
+                    "title": "Members or Private",
+                    "availability": "private",
+                    "ie_key": "Youtube",
+                    "thumbnails": [{ "url": "https://i.ytimg.com/vi/priv_flag/hqdefault.jpg", "width": 336 }]
+                }
+            ]
+        });
+
+        let parsed = parse_ytdlp_playlist_json(&meta, 0, 10).unwrap();
+        assert_eq!(parsed.entries.len(), 3);
+        assert_eq!(parsed.skipped_count, 0);
+
+        assert!(!parsed.entries[0].unavailable);
+        assert!(parsed.entries[0].thumbnail_url.is_some());
+
+        assert!(parsed.entries[1].unavailable);
+        assert_eq!(parsed.entries[1].title, "Video 2");
+        assert_eq!(parsed.entries[1].thumbnail_url, None);
+
+        assert!(parsed.entries[2].unavailable);
+        assert_eq!(parsed.entries[2].thumbnail_url, None);
     }
 }
