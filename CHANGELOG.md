@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-31
+
+### Fixed
+- **Multi-download HLS rate-limiting (`intclip-hls`, `intclip-engine`)**:
+  - Added a shared per-host `HostRateController` with AIMD adaptive concurrency backoff, `Retry-After` header support, wave deduplication, and shared cooldowns across concurrent HLS jobs targeting the same CDN/domain so parallel downloads no longer fail prematurely with `HTTP 429`.
+  - Extended rate-limit retry budgets (`429` and `503` with `Retry-After`) for both segment and playlist requests while keeping standard non-rate-limit retry behavior intact.
+- **Resume failed downloads on Retry (`intclip-engine`)**:
+  - Preserved `.partial/<job_id>/` checkpoints, filenames, and progress when retrying failed (`error`) jobs so HLS downloads resume from the failed/remaining segments and `yt-dlp` downloads continue from `.part` files instead of restarting from 0%.
+  - Cancelled retries and explicit fresh retries (`{"fresh": true}`) continue to clear partial state cleanly.
+- **Multi-download web / YouTube playlist resilience (`intclip-engine`)**:
+  - Added per-host launch stagger (`1.5s`), automatic `--concurrent-fragments` scaling across concurrent jobs on the same host, `--retries` / `--fragment-retries` / `--extractor-retries` / `--retry-sleep` backoff flags, and automatic re-extraction retries on transient `HTTP 403`/`429` failures.
+
+### Changed
+- Improved the companion browser extension clip-trim drawer with a dual-thumb range slider, current video timestamp capture (`Now` buttons), Fast/Exact mode toggle, and incremental DOM updates for stream and job cards to prevent flicker.
+- Aligned version `0.3.1` across `Cargo.toml`, `crates/intclip-desktop/Cargo.toml`, `crates/intclip-desktop/tauri.conf.json`, `extension/manifest.json`, UI fallback labels, and `website/index.html`.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added
@@ -120,7 +136,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Removed
 - Retired the legacy Node.js backend (`server.mjs`, `hls-playlist.mjs`, `job-metadata.mjs`, `package.json`, `test/`) while retaining shared `fixtures/hls/` for Rust tests.
 
-[Unreleased]: https://github.com/ichsnn/IntClip/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/ichsnn/IntClip/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/ichsnn/IntClip/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ichsnn/IntClip/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ichsnn/IntClip/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ichsnn/IntClip/releases/tag/v0.1.0

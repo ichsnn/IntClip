@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MEDIA_PLAYLIST: &str = "#EXTM3U\n#EXTINF:1,\nsegment.ts\n#EXT-X-ENDLIST\n";
 const VIDEO_PLAYLIST: &str = "#EXTM3U\n#EXTINF:1,\nvideo.ts\n#EXT-X-ENDLIST\n";
@@ -1873,6 +1873,309 @@ media.m3u8
             + h.get("/sub-id.m3u8").copied().unwrap_or(0)
     };
     assert_eq!(after_sub_hits, before_sub_hits, "audio-only export must skip subtitle requests");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn download_recovers_from_http_429_with_retry_after_and_adaptive_limit() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut segment_attempts = 0usize;
+        // 1 playlist + 4 rate-limited (429) attempts + 1 successful 200 OK = 6 requests.
+        for _ in 0..6 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let length = stream.read(&mut request).unwrap();
+            let path = String::from_utf8_lossy(&request[..length]);
+            if path.contains("/media.m3u8") {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    MEDIA_PLAYLIST.len(),
+                    MEDIA_PLAYLIST
+                )
+                .unwrap();
+            } else {
+                segment_attempts += 1;
+                if segment_attempts <= 4 {
+                    let body = b"rate limited";
+                    write!(
+                        stream,
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .unwrap();
+                    stream.write_all(body).unwrap();
+                } else {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        VIDEO_SEGMENT.len()
+                    )
+                    .unwrap();
+                    stream.write_all(VIDEO_SEGMENT).unwrap();
+                }
+            }
+        }
+        segment_attempts
+    });
+
+    let out_dir = output_dir();
+    let limiter = Arc::new(intclip_hls::HostRateController::new(8));
+    let mut ctx = direct_context();
+    ctx.concurrency = 4;
+    let result = HlsAdapter
+        .download_to_resumable_with_phase_and_limiter(
+            &download_request(format!("http://{address}/media.m3u8"), out_dir.clone()),
+            &ctx,
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            &HashMap::new(),
+            Some(Arc::clone(&limiter)),
+            Arc::new(|_, _, _| {}),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+
+    assert_eq!(server.join().unwrap(), 5);
+    assert_eq!(result.downloaded_bytes, VIDEO_SEGMENT.len() as u64);
+    assert!(
+        limiter.effective_limit() < 8,
+        "AIMD limiter must back down concurrency after 429 (got {})",
+        limiter.effective_limit()
+    );
+    let _ = std::fs::remove_dir_all(out_dir);
+}
+
+#[test]
+fn shared_host_rate_controller_caps_concurrent_hls_jobs() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n\
+        #EXTINF:1.0,\nseg0.ts\n\
+        #EXTINF:1.0,\nseg1.ts\n\
+        #EXTINF:1.0,\nseg2.ts\n\
+        #EXTINF:1.0,\nseg3.ts\n\
+        #EXT-X-ENDLIST\n";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let active_srv = Arc::clone(&active);
+    let peak_srv = Arc::clone(&peak);
+    let playlist_bytes = playlist.as_bytes().to_vec();
+
+    let server = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let active_c = Arc::clone(&active_srv);
+                    let peak_c = Arc::clone(&peak_srv);
+                    let pl = playlist_bytes.clone();
+                    workers.push(std::thread::spawn(move || {
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains("/media.m3u8") {
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                pl.len()
+                            );
+                            let _ = stream.write_all(&pl);
+                        } else {
+                            let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak_c.fetch_max(cur, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(80));
+                            active_c.fetch_sub(1, Ordering::SeqCst);
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                VIDEO_SEGMENT.len()
+                            );
+                            let _ = stream.write_all(VIDEO_SEGMENT);
+                        }
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    // Two concurrent jobs each requesting 4 workers share a single host cap of 3.
+    let shared_limiter = Arc::new(intclip_hls::HostRateController::new(3));
+    let dir1 = output_dir();
+    let dir2 = output_dir();
+    let url = format!("http://{address}/media.m3u8");
+
+    let run_job = |out: std::path::PathBuf, name: &str, lim: Arc<intclip_hls::HostRateController>, u: String| {
+        let mut req = download_request(u, out);
+        req.file_name = name.into();
+        let mut ctx = direct_context();
+        ctx.concurrency = 4;
+        std::thread::spawn(move || {
+            HlsAdapter
+                .download_to_resumable_with_phase_and_limiter(
+                    &req,
+                    &ctx,
+                    &AtomicBool::new(false),
+                    &AtomicBool::new(false),
+                    &HashMap::new(),
+                    Some(lim),
+                    Arc::new(|_, _, _| {}),
+                    Arc::new(|_, _| {}),
+                )
+                .unwrap()
+        })
+    };
+
+    let h1 = run_job(dir1.clone(), "job1.mp4", Arc::clone(&shared_limiter), url.clone());
+    let h2 = run_job(dir2.clone(), "job2.mp4", Arc::clone(&shared_limiter), url);
+    h1.join().unwrap();
+    h2.join().unwrap();
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let observed_peak = peak.load(Ordering::SeqCst);
+    assert!(
+        observed_peak <= 3,
+        "shared host limiter must cap combined in-flight requests to 3 (observed {observed_peak})"
+    );
+    let _ = std::fs::remove_dir_all(dir1);
+    let _ = std::fs::remove_dir_all(dir2);
+}
+
+#[test]
+fn failed_download_preserves_checkpoint_and_retry_resumes_from_failed_segment() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n\
+        #EXTINF:1.0,\nseg0.ts\n\
+        #EXTINF:1.0,\nseg1.ts\n\
+        #EXTINF:1.0,\nseg2.ts\n\
+        #EXT-X-ENDLIST\n";
+    let fail_seg1 = Arc::new(AtomicBool::new(true));
+    let fail_seg1_srv = Arc::clone(&fail_seg1);
+    let hits: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let hits_srv = Arc::clone(&hits);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let playlist_bytes = playlist.as_bytes().to_vec();
+
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_owned();
+                    *hits_srv.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
+                    if path == "/media.m3u8" {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            playlist_bytes.len()
+                        );
+                        let _ = stream.write_all(&playlist_bytes);
+                    } else if path == "/seg1.ts" && fail_seg1_srv.load(Ordering::Relaxed) {
+                        let body = b"boom";
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(body);
+                    } else {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            VIDEO_SEGMENT.len()
+                        );
+                        let _ = stream.write_all(VIDEO_SEGMENT);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let root = output_dir();
+    let partial_dir = root.join("partial");
+    let mut req = download_request(format!("http://{address}/media.m3u8"), root.clone());
+    req.partial_dir = Some(partial_dir.clone());
+    let mut ctx = direct_context();
+    ctx.concurrency = 1;
+
+    // Run 1: seg0 succeeds, seg1 fails after 3 attempts.
+    let first = HlsAdapter.download_to_resumable(
+        &req,
+        &ctx,
+        &AtomicBool::new(false),
+        &AtomicBool::new(false),
+        &HashMap::new(),
+        Arc::new(|_, _, _| {}),
+    );
+    assert!(matches!(first, Err(intclip_hls::HlsError::Network(_))));
+    assert!(
+        partial_dir.join("checkpoint.json").is_file(),
+        "checkpoint.json must be preserved on segment failure"
+    );
+    assert_eq!(hits.lock().unwrap().get("/seg0.ts").copied(), Some(1));
+
+    // Run 2: retry with the same partial_dir once seg1 recovers.
+    fail_seg1.store(false, Ordering::Relaxed);
+    let second = HlsAdapter
+        .download_to_resumable(
+            &req,
+            &ctx,
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            &HashMap::new(),
+            Arc::new(|_, _, _| {}),
+        )
+        .unwrap();
+    assert_playable_mp4(&second.path, false);
+    assert_eq!(
+        hits.lock().unwrap().get("/seg0.ts").copied(),
+        Some(1),
+        "already-completed seg0 must not be re-downloaded on retry"
+    );
+    assert_eq!(hits.lock().unwrap().get("/seg2.ts").copied(), Some(1));
+    assert!(!partial_dir.exists(), "partial_dir must be cleaned up after completion");
 
     stop.store(true, Ordering::Relaxed);
     let _ = server.join();

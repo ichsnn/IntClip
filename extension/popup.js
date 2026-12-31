@@ -9,6 +9,7 @@ function apiFetch(path, init = {}) {
 }
 let currentTabId = null;
 const launching = new Set();
+let clipDragging = false;
 let toastTimer = null;
 let streamRefreshPromise = null;
 let ytdlpAvailable = null;
@@ -31,6 +32,30 @@ const thumbnailCache = new Map();
 const thumbnailRequests = new Map();
 const historyThumbCache = new Map();
 const historyThumbRequests = new Map();
+const streamCards = new Map();
+const activeJobCards = new Map();
+const historyJobCards = new Map();
+let lastJobStatuses = null;
+let pendingStatusSync = null;
+
+function setText(el, text) {
+  const next = String(text ?? "");
+  if (el.textContent !== next) el.textContent = next;
+}
+
+function renderEmptyState(container, text) {
+  const existing = container.childElementCount === 1 && container.firstElementChild?.matches("p.empty")
+    ? container.firstElementChild
+    : null;
+  if (existing) {
+    setText(existing, text);
+  } else {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = text;
+    container.replaceChildren(empty);
+  }
+}
 
 function loadHistoryThumbnail(jobId, thumbEl) {
   const cached = historyThumbCache.get(jobId);
@@ -57,7 +82,8 @@ function loadHistoryThumbnail(jobId, thumbEl) {
       const blob = await response.blob();
       const objectUrl = URL.createObjectURL(blob);
       historyThumbCache.set(jobId, objectUrl);
-      const live = document.querySelector(`.history-thumb[data-job-id="${jobId}"]`);
+      const live = historyJobCards.get(jobId)?.thumb
+        || document.querySelector(`.history-thumb[data-job-id="${CSS.escape(jobId)}"]`);
       if (live) {
         live.classList.remove("no-thumbnail");
         const img = document.createElement("img");
@@ -100,11 +126,192 @@ function hostOf(rawUrl) {
   try { return new URL(rawUrl).hostname; } catch { return "Detected HLS"; }
 }
 
-function refreshStreams(manual = false) {
+function createStreamCardState(item, qualityState) {
+  const row = document.createElement("article");
+  row.className = "stream-card";
+  row.dataset.streamUrl = item.url;
+
+  const thumbnail = document.createElement("div");
+  thumbnail.className = "thumbnail no-thumbnail";
+
+  const detail = document.createElement("div");
+  detail.className = "card-detail";
+  const title = document.createElement("strong");
+  title.className = "video-title";
+  const meta = document.createElement("span");
+  meta.className = "stream-meta";
+  meta.textContent = hostOf(item.url);
+  const url = document.createElement("span");
+  url.className = "stream-url";
+  url.textContent = item.url;
+  url.title = item.url;
+
+  const select = document.createElement("select");
+  select.className = "quality-select";
+
+  const action = document.createElement("button");
+  action.className = "download-button";
+
+  const state = {
+    item,
+    qualityState,
+    row,
+    thumbnail,
+    thumbImg: null,
+    thumbnailSource: "",
+    detail,
+    title,
+    meta,
+    urlEl: url,
+    select,
+    choicesKey: null,
+    action,
+    clipControls: null,
+    clipQualityState: null,
+    clipDur: null,
+    warningEl: null
+  };
+
+  select.addEventListener("change", () => {
+    state.qualityState.selected = select.value;
+  });
+  action.addEventListener("click", () => startDownload(state.item, action));
+
+  detail.append(title, meta, url);
+  row.append(thumbnail, detail, action);
+  return state;
+}
+
+function updateStreamCardState(state, item, qualityState, streamIndex) {
+  state.item = item;
+  state.qualityState = qualityState;
+
+  const preview = thumbnailCache.get(item.url);
+  const thumbnailSource = preview || item.thumbnail || "";
+  if (state.thumbnailSource !== thumbnailSource) {
+    state.thumbnailSource = thumbnailSource;
+    if (thumbnailSource) {
+      state.thumbnail.classList.remove("no-thumbnail");
+      if (!state.thumbImg) {
+        const img = document.createElement("img");
+        img.alt = "Video thumbnail";
+        img.onerror = () => {
+          if (state.thumbImg === img) state.thumbImg = null;
+          img.remove();
+          state.thumbnail.classList.add("no-thumbnail");
+          const cur = state.item;
+          if (!thumbnailCache.has(cur.url) && !thumbnailRequests.has(cur.url) && cur.thumbnailKind === "poster" && currentTabId != null) {
+            chrome.runtime.sendMessage({ type: "GET_STREAMS", tabId: currentTabId, forceThumbnail: true })
+              .then(() => refreshStreams()).catch(() => {});
+          }
+        };
+        state.thumbImg = img;
+        state.thumbnail.replaceChildren(img);
+      }
+      if (state.thumbImg.src !== thumbnailSource) state.thumbImg.src = thumbnailSource;
+    } else {
+      if (state.thumbImg) {
+        state.thumbImg.remove();
+        state.thumbImg = null;
+      }
+      state.thumbnail.classList.add("no-thumbnail");
+    }
+  }
+
+  const titleText = qualityState.title || item.title || "HLS video";
+  setText(state.title, titleText);
+  if (state.title.title !== titleText) state.title.title = titleText;
+
+  const needsYtdlp = requiresYtdlp(item, qualityState);
+  const ytdlpMissing = needsYtdlp && ytdlpAvailable === false;
+  if (streamIndex < 3 && item.sourceType !== "web" && !thumbnailCache.has(item.url) && !thumbnailRequests.has(item.url)) {
+    loadPlaylistThumbnail(item);
+  }
+
+  const choices = ytdlpMissing && (!qualityState.qualities.length || qualityState.error)
+    ? [{ id: "", label: "yt-dlp required" }]
+    : qualityState.loading ? [{ id: "", label: "Loading qualities…" }]
+    : qualityState.qualities.length ? qualityState.qualities : [{ id: "", label: "Auto · engine default" }];
+  const choicesKey = choices.map(q => `${q.id == null ? "" : String(q.id)}\x00${q.label}`).join("\x01");
+  if (state.choicesKey !== choicesKey) {
+    state.choicesKey = choicesKey;
+    const options = choices.map(quality => {
+      const option = document.createElement("option");
+      option.value = quality.id == null ? "" : String(quality.id);
+      option.textContent = quality.label;
+      return option;
+    });
+    state.select.replaceChildren(...options);
+  }
+  const nextVal = String(qualityState.selected ?? (qualityState.selectedId == null ? (choices[0]?.id ?? "") : String(qualityState.selectedId)));
+  if (state.select.value !== nextVal) state.select.value = nextVal;
+  const nextSelectDisabled = ytdlpMissing || qualityState.loading || choices.length < 2;
+  if (state.select.disabled !== nextSelectDisabled) state.select.disabled = nextSelectDisabled;
+
+  const isLaunching = launching.has(item.url);
+  const nextActionDisabled = isLaunching || ytdlpMissing;
+  if (state.action.disabled !== nextActionDisabled) state.action.disabled = nextActionDisabled;
+  const nextActionTitle = ytdlpMissing ? "Install yt-dlp in IntClip Desktop Settings to download this video" : "";
+  if (state.action.title !== nextActionTitle) state.action.title = nextActionTitle;
+  if (isLaunching) {
+    if (state.action.dataset.label !== "Starting…") {
+      state.action.dataset.label = "Starting…";
+      state.action.textContent = "Starting…";
+    }
+  } else if (ytdlpMissing && state.action.dataset.label !== "Download") {
+    state.action.dataset.label = "Download";
+    state.action.innerHTML = `${DL_ICON}<span>Download</span>`;
+  }
+
+  if (ytdlpMissing) {
+    if (state.select.parentNode === state.detail) state.select.remove();
+    if (state.clipControls) {
+      state.clipControls.toggle.remove();
+      state.clipControls.drawer.remove();
+      state.clipControls = null;
+      state.clipQualityState = null;
+      state.clipDur = null;
+    }
+    if (!state.warningEl) {
+      state.warningEl = document.createElement("span");
+      state.warningEl.className = "ytdlp-warning";
+      state.warningEl.textContent = "Requires yt-dlp. Open IntClip Desktop → Settings → Engine & Tools → Install.";
+      state.row.append(state.warningEl);
+    }
+  } else {
+    if (state.warningEl) {
+      state.warningEl.remove();
+      state.warningEl = null;
+    }
+    if (state.select.parentNode !== state.detail) {
+      state.detail.insertBefore(state.select, state.urlEl);
+    }
+    const dur = Number.isFinite(qualityState.durationSecs) && qualityState.durationSecs > 0 ? qualityState.durationSecs : null;
+    if (!state.clipControls || state.clipQualityState !== qualityState || state.clipDur !== dur) {
+      if (state.clipControls) {
+        state.clipControls.toggle.remove();
+        state.clipControls.drawer.remove();
+      }
+      state.clipControls = buildClipControls(item, qualityState, state.action);
+      state.clipQualityState = qualityState;
+      state.clipDur = dur;
+      state.detail.insertBefore(state.clipControls.toggle, state.urlEl);
+      state.row.append(state.clipControls.drawer);
+    } else {
+      state.clipControls.syncUI();
+    }
+  }
+}
+
+function refreshStreams(manual = false, fromAutoPoll = false) {
   if (currentTabId == null) return Promise.resolve();
   const list = $("streamList");
   const refreshButton = $("refreshStreams");
-  if (!manual && list.contains(document.activeElement) && document.activeElement.matches(".quality-select, .clip-input, .clip-accurate, .clip-summary")) {
+  if (!manual && (
+    clipDragging ||
+    (fromAutoPoll && list.querySelector(".clip-drawer:not(.hidden)")) ||
+    (list.contains(document.activeElement) && document.activeElement.matches(".quality-select, .clip-toggle, .clip-drawer, .clip-drawer *"))
+  )) {
     return Promise.resolve();
   }
   if (streamRefreshPromise) {
@@ -113,6 +320,7 @@ function refreshStreams(manual = false) {
     refreshButton.classList.add("spinning");
     $("detectState").textContent = "Refreshing…";
     list.classList.add("refreshing");
+    streamCards.clear();
     const overlay = document.createElement("div"); overlay.className = "refresh-overlay"; overlay.setAttribute("role", "status");
     const spinner = document.createElement("span"); spinner.className = "loading-spinner";
     const label = document.createElement("span"); label.textContent = "Refreshing detected streams…";
@@ -129,6 +337,7 @@ function refreshStreams(manual = false) {
     refreshButton.classList.add("spinning");
     $("detectState").textContent = "Refreshing…";
     list.classList.add("refreshing");
+    streamCards.clear();
     const overlay = document.createElement("div"); overlay.className = "refresh-overlay"; overlay.setAttribute("role", "status");
     const spinner = document.createElement("span"); spinner.className = "loading-spinner";
     const label = document.createElement("span"); label.textContent = "Refreshing detected streams…";
@@ -139,81 +348,51 @@ function refreshStreams(manual = false) {
       const settings = await localGet(DEFAULTS);
       const data = await chrome.runtime.sendMessage({ type: "GET_STREAMS", tabId: currentTabId, useBrowserSession: settings.useBrowserSession === true });
       if (manual) await new Promise(resolve => setTimeout(resolve, 350));
-      list.replaceChildren();
       const streams = data?.streams || [];
-      $("detectState").textContent = streams.length ? `${streams.length} found` : "Scanning this tab";
+      setText($("detectState"), streams.length ? `${streams.length} found` : "Scanning this tab");
       if (!streams.length) {
-        const empty = document.createElement("p");
-        empty.className = "empty";
-        empty.textContent = "HLS playlists will show up here when this page requests them. Video playback is not required.";
-        list.append(empty);
+        streamCards.clear();
+        renderEmptyState(list, "HLS playlists will show up here when this page requests them. Video playback is not required.");
         return;
       }
+      const nextUrls = new Set(streams.map(item => item.url));
+      for (const [url, state] of streamCards) {
+        if (!nextUrls.has(url)) {
+          state.row.remove();
+          streamCards.delete(url);
+        }
+      }
+      for (const child of [...list.children]) {
+        if (!child.classList.contains("stream-card") || !nextUrls.has(child.dataset.streamUrl)) {
+          child.remove();
+        }
+      }
       for (const [streamIndex, item] of streams.entries()) {
-        const row = document.createElement("article"); row.className = "stream-card";
-        const thumbnail = document.createElement("div"); thumbnail.className = "thumbnail";
-        const preview = thumbnailCache.get(item.url);
-        const thumbnailSource = preview || item.thumbnail;
-        if (thumbnailSource) {
-          const img = document.createElement("img"); img.src = thumbnailSource; img.alt = "Video thumbnail";
-          img.onerror = () => {
-            img.remove(); thumbnail.classList.add("no-thumbnail");
-            if (!thumbnailCache.has(item.url) && !thumbnailRequests.has(item.url) && item.thumbnailKind === "poster" && currentTabId != null) {
-              chrome.runtime.sendMessage({ type: "GET_STREAMS", tabId: currentTabId, forceThumbnail: true })
-                .then(() => refreshStreams()).catch(() => {});
-            }
-          };
-          thumbnail.append(img);
-        } else thumbnail.classList.add("no-thumbnail");
-        const detail = document.createElement("div"); detail.className = "card-detail";
         let qualityState = qualityCache.get(item.url);
         if (!qualityState) {
           qualityState = { loading: true, qualities: [], selected: null };
           qualityCache.set(item.url, qualityState);
           loadQualityOptions(item);
         }
-        const title = document.createElement("strong"); title.className = "video-title"; title.textContent = qualityState.title || item.title || "HLS video"; title.title = title.textContent;
-        const meta = document.createElement("span"); meta.className = "stream-meta"; meta.textContent = hostOf(item.url);
-        const url = document.createElement("span"); url.className = "stream-url"; url.textContent = item.url; url.title = item.url;
-        const needsYtdlp = requiresYtdlp(item, qualityState);
-        const ytdlpMissing = needsYtdlp && ytdlpAvailable === false;
-        if (streamIndex < 3 && item.sourceType !== "web" && !thumbnailCache.has(item.url) && !thumbnailRequests.has(item.url)) loadPlaylistThumbnail(item);
-        const select = document.createElement("select"); select.className = "quality-select";
-        const choices = ytdlpMissing && (!qualityState.qualities.length || qualityState.error)
-          ? [{ id: "", label: "yt-dlp required" }]
-          : qualityState.loading ? [{ id: "", label: "Loading qualities…" }]
-          : qualityState.qualities.length ? qualityState.qualities : [{ id: "", label: "Auto · engine default" }];
-        for (const quality of choices) {
-          const option = document.createElement("option"); option.value = quality.id == null ? "" : String(quality.id); option.textContent = quality.label;
-          select.append(option);
+        if (!qualityState.durationSecs && Number.isFinite(Number(item.durationSecs)) && Number(item.durationSecs) > 0) {
+          qualityState.durationSecs = Number(item.durationSecs);
         }
-        select.value = qualityState.selected ?? (qualityState.selectedId == null ? (choices[0]?.id ?? "") : String(qualityState.selectedId));
-        select.disabled = ytdlpMissing || qualityState.loading || choices.length < 2;
-        select.addEventListener("change", () => { qualityState.selected = select.value; });
-        detail.append(title, meta);
-        if (!ytdlpMissing) {
-          detail.append(select);
-          detail.append(buildClipControls(qualityState));
+        let state = streamCards.get(item.url);
+        if (!state) {
+          state = createStreamCardState(item, qualityState);
+          streamCards.set(item.url, state);
         }
-        detail.append(url);
-        const action = document.createElement("button"); action.className = "download-button";
-        action.innerHTML = launching.has(item.url) ? "Starting…" : `${DL_ICON}<span>Download</span>`;
-        action.disabled = launching.has(item.url) || ytdlpMissing;
-        if (ytdlpMissing) action.title = "Install yt-dlp in IntClip Desktop Settings to download this video";
-        action.addEventListener("click", () => startDownload(item, action));
-        row.append(thumbnail, detail, action);
-        if (ytdlpMissing) {
-          const warning = document.createElement("span");
-          warning.className = "ytdlp-warning";
-          warning.textContent = "Requires yt-dlp. Open IntClip Desktop → Settings → Engine & Tools → Install.";
-          row.append(warning);
+        updateStreamCardState(state, item, qualityState, streamIndex);
+        const currentAt = list.children[streamIndex] || null;
+        if (currentAt !== state.row) {
+          list.insertBefore(state.row, currentAt);
         }
-        list.append(row);
       }
     } catch {
-      $("detectState").textContent = "Detection unavailable";
+      setText($("detectState"), "Detection unavailable");
       if (manual) {
-        const empty = document.createElement("p"); empty.className = "empty"; empty.textContent = "Could not refresh streams. Check extension and engine."; list.replaceChildren(empty);
+        streamCards.clear();
+        renderEmptyState(list, "Could not refresh streams. Check extension and engine.");
       }
     }
   })();
@@ -360,6 +539,7 @@ async function checkEngine() {
     if (!response.ok) throw new Error();
     const data = await response.json();
     const prevYtdlp = ytdlpAvailable;
+    const prevFfmpeg = ffmpegAvailable;
     ytdlpAvailable = typeof data.ytdlpAvailable === "boolean" ? data.ytdlpAvailable : null;
     ffmpegAvailable = typeof data.ffmpegAvailable === "boolean" ? data.ffmpegAvailable : null;
     $("connection").textContent = data.proxyConfigured ? "● Connected · Proxy" : "● Connected";
@@ -367,7 +547,7 @@ async function checkEngine() {
     $("connection").classList.add("online");
     $("footerStatus").textContent = "Ready to download";
     loadEngineSettings();
-    if (prevYtdlp !== ytdlpAvailable) refreshStreams();
+    if (prevYtdlp !== ytdlpAvailable || prevFfmpeg !== ffmpegAvailable) refreshStreams();
   } catch {
     ytdlpAvailable = null;
     $("connection").textContent = "● Offline";
@@ -412,6 +592,37 @@ function parseClipTimestamp(raw) {
   return { value: secs };
 }
 
+function formatClipTime(rawSeconds) {
+  const total = Math.max(0, Number(rawSeconds) || 0);
+  const rounded = Math.round(total * 10) / 10;
+  const whole = Math.floor(rounded);
+  const frac = Math.round((rounded - whole) * 10);
+  const h = Math.floor(whole / 3600);
+  const m = Math.floor((whole % 3600) / 60);
+  const s = whole % 60;
+  const secStr = `${String(s).padStart(2, "0")}${frac ? `.${frac}` : ""}`;
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${secStr}` : `${m}:${secStr}`;
+}
+
+function formatClipLength(rawSeconds) {
+  const total = Math.max(0, Math.round(Number(rawSeconds) || 0));
+  if (total < 60) return `${total}s`;
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return s > 0 ? `${h}h ${m}m ${s}s` : m > 0 ? `${h}h ${m}m` : `${h}h`;
+  return s > 0 ? `${m}m ${s}s` : `${m}m`;
+}
+
+async function getCurrentVideoTime() {
+  if (currentTabId == null || !chrome.tabs?.sendMessage) return null;
+  try {
+    const res = await chrome.tabs.sendMessage(currentTabId, { type: "GET_VIDEO_TIME" });
+    if (res && Number.isFinite(res.currentTime)) return res;
+  } catch { /* Restricted page or no content script */ }
+  return null;
+}
+
 function evaluateClipState(qualityState) {
   const s = parseClipTimestamp(qualityState?.clipStart);
   const e = parseClipTimestamp(qualityState?.clipEnd);
@@ -433,61 +644,315 @@ function evaluateClipState(qualityState) {
   }
   const effStart = start ?? 0;
   const effEnd = end ?? dur;
-  const label = effEnd !== null ? `${Math.round((effEnd - effStart) * 10) / 10}s clip` : "trimmed to end";
-  return { ok: true, active: true, startSeconds: start, endSeconds: end, accurate: qualityState?.clipAccurate === true, label };
+  const rangeText = `${formatClipTime(effStart)} – ${effEnd !== null ? formatClipTime(effEnd) : "end"}`;
+  const lengthText = effEnd !== null ? formatClipLength(effEnd - effStart) : "to end";
+  return {
+    ok: true,
+    active: true,
+    startSeconds: start,
+    endSeconds: end,
+    accurate: qualityState?.clipAccurate === true,
+    rangeText,
+    lengthText,
+    label: `${rangeText} · ${lengthText}`
+  };
 }
 
-function buildClipControls(qualityState) {
-  const box = document.createElement("details");
-  box.className = "clip-box";
-  box.open = Boolean(qualityState.clipOpen || qualityState.clipStart || qualityState.clipEnd);
-  box.addEventListener("toggle", () => { qualityState.clipOpen = box.open; });
+function buildClipControls(item, qualityState, actionButton) {
+  const dur = Number.isFinite(qualityState.durationSecs) && qualityState.durationSecs > 0 ? qualityState.durationSecs : null;
+  const isOpen = Boolean(qualityState.clipOpen || qualityState.clipStart || qualityState.clipEnd);
+  qualityState.clipOpen = isOpen;
 
-  const summary = document.createElement("summary");
-  summary.className = "clip-summary";
-  summary.textContent = "Clip range";
-  box.append(summary);
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "clip-toggle";
+  toggle.setAttribute("aria-expanded", String(isOpen));
 
-  const row = document.createElement("div");
-  row.className = "clip-inputs";
+  const toggleArrow = document.createElement("span");
+  toggleArrow.className = "clip-toggle-arrow";
+  const toggleText = document.createElement("span");
+  toggleText.className = "clip-toggle-text";
+  toggle.append(toggleArrow, toggleText);
 
-  const startInput = document.createElement("input");
-  startInput.className = "clip-input";
-  startInput.type = "text";
-  startInput.placeholder = "Start (0:00)";
-  startInput.value = qualityState.clipStart || "";
-  startInput.setAttribute("aria-label", "Clip start time");
+  const drawer = document.createElement("div");
+  drawer.className = "clip-drawer";
+  drawer.classList.toggle("hidden", !isOpen);
 
-  const endInput = document.createElement("input");
-  endInput.className = "clip-input";
-  endInput.type = "text";
-  endInput.placeholder = "End";
-  endInput.value = qualityState.clipEnd || "";
-  endInput.setAttribute("aria-label", "Clip end time");
+  // Header: live status / range summary + Reset button
+  const head = document.createElement("div");
+  head.className = "clip-drawer-head";
+  const statusEl = document.createElement("span");
+  statusEl.className = "clip-status";
+  const resetBtn = document.createElement("button");
+  resetBtn.type = "button";
+  resetBtn.className = "clip-reset";
+  resetBtn.textContent = "Reset";
+  head.append(statusEl, resetBtn);
+  drawer.append(head);
 
-  const exactLabel = document.createElement("label");
-  exactLabel.className = "clip-exact";
-  const exactCheck = document.createElement("input");
-  exactCheck.className = "clip-accurate";
-  exactCheck.type = "checkbox";
-  exactCheck.checked = qualityState.clipAccurate === true;
-  exactLabel.append(exactCheck, "Exact");
+  // Dual-handle range slider (shown when total duration is known)
+  let startRange = null;
+  let endRange = null;
+  let trackFill = null;
+  const sliderStep = dur !== null && dur < 10 ? 0.5 : 1;
+  const sliderMax = dur !== null ? (dur < 10 ? Math.round(dur * 2) / 2 : Math.max(1, Math.floor(dur))) : 0;
 
-  const note = document.createElement("span");
-  note.className = "clip-note";
-  const syncNote = () => {
-    const st = evaluateClipState(qualityState);
-    note.classList.toggle("error", !st.ok);
-    note.textContent = !st.ok ? st.error : st.active ? `${st.label}${st.accurate ? " · re-encode" : " · fast copy"}` : "";
+  if (dur !== null && sliderMax > 0) {
+    const sliderWrap = document.createElement("div");
+    sliderWrap.className = "clip-slider-wrap";
+
+    const track = document.createElement("div");
+    track.className = "clip-track";
+    trackFill = document.createElement("div");
+    trackFill.className = "clip-track-fill";
+    track.append(trackFill);
+
+    startRange = document.createElement("input");
+    startRange.type = "range";
+    startRange.className = "clip-range clip-range-start";
+    startRange.min = "0";
+    startRange.max = String(sliderMax);
+    startRange.step = String(sliderStep);
+    startRange.setAttribute("aria-label", "Clip start slider");
+
+    endRange = document.createElement("input");
+    endRange.type = "range";
+    endRange.className = "clip-range clip-range-end";
+    endRange.min = "0";
+    endRange.max = String(sliderMax);
+    endRange.step = String(sliderStep);
+    endRange.setAttribute("aria-label", "Clip end slider");
+
+    const trackBox = document.createElement("div");
+    trackBox.className = "clip-track-box";
+    trackBox.append(track, startRange, endRange);
+
+    const bounds = document.createElement("div");
+    bounds.className = "clip-bounds";
+    const startBound = document.createElement("span");
+    startBound.textContent = "0:00";
+    const endBound = document.createElement("span");
+    endBound.textContent = formatClipTime(dur);
+    bounds.append(startBound, endBound);
+
+    sliderWrap.append(trackBox, bounds);
+    drawer.append(sliderWrap);
+  }
+
+  // Start & End fields with one-click "Now" capture from the page video
+  const fields = document.createElement("div");
+  fields.className = "clip-fields";
+
+  const makeField = (labelText, placeholder, ariaLabel, initialValue, onNow) => {
+    const wrap = document.createElement("div");
+    wrap.className = "clip-field";
+    const lbl = document.createElement("span");
+    lbl.className = "clip-field-label";
+    lbl.textContent = labelText;
+    const group = document.createElement("div");
+    group.className = "clip-input-group";
+    const input = document.createElement("input");
+    input.className = "clip-input";
+    input.type = "text";
+    input.placeholder = placeholder;
+    input.value = initialValue;
+    input.setAttribute("aria-label", ariaLabel);
+    const nowBtn = document.createElement("button");
+    nowBtn.type = "button";
+    nowBtn.className = "clip-now";
+    nowBtn.textContent = "Now";
+    nowBtn.title = `Set ${labelText.toLowerCase()} to current video playback time`;
+    nowBtn.addEventListener("click", onNow);
+    group.append(input, nowBtn);
+    wrap.append(lbl, group);
+    return { wrap, input, nowBtn };
   };
-  startInput.addEventListener("input", () => { qualityState.clipStart = startInput.value; syncNote(); });
-  endInput.addEventListener("input", () => { qualityState.clipEnd = endInput.value; syncNote(); });
-  exactCheck.addEventListener("change", () => { qualityState.clipAccurate = exactCheck.checked; syncNote(); });
-  syncNote();
 
-  row.append(startInput, endInput, exactLabel);
-  box.append(row, note);
-  return box;
+  let syncUI = () => {};
+
+  const applyNowTime = async (target) => {
+    const info = await getCurrentVideoTime();
+    if (!info || info.currentTime === null) {
+      $("footerStatus").textContent = "No active video player found on this tab";
+      return;
+    }
+    const sec = info.currentTime < 10 ? Math.round(info.currentTime * 10) / 10 : Math.floor(info.currentTime);
+    const formatted = formatClipTime(sec);
+    if (target === "start") {
+      qualityState.clipStart = sec <= 0 ? "" : formatted;
+      startField.input.value = qualityState.clipStart;
+    } else {
+      qualityState.clipEnd = formatted;
+      endField.input.value = qualityState.clipEnd;
+    }
+    if (!qualityState.durationSecs && Number.isFinite(info.duration) && info.duration > 0) {
+      qualityState.durationSecs = info.duration;
+      refreshStreams();
+      return;
+    }
+    syncUI();
+  };
+
+  const startField = makeField("Start", "0:00", "Clip start time", qualityState.clipStart || "", () => applyNowTime("start"));
+  const endField = makeField("End", dur ? formatClipTime(dur) : "End", "Clip end time", qualityState.clipEnd || "", () => applyNowTime("end"));
+  fields.append(startField.wrap, endField.wrap);
+  drawer.append(fields);
+
+  // Cut mode segmented toggle (Fast keyframe vs Exact re-encode)
+  const modeRow = document.createElement("div");
+  modeRow.className = "clip-mode-row";
+  const modeLabel = document.createElement("span");
+  modeLabel.className = "clip-field-label";
+  modeLabel.textContent = "Cut mode";
+  const modeGroup = document.createElement("div");
+  modeGroup.className = "clip-mode-group";
+  modeGroup.setAttribute("role", "group");
+  modeGroup.setAttribute("aria-label", "Clip cut mode");
+
+  const fastBtn = document.createElement("button");
+  fastBtn.type = "button";
+  fastBtn.className = "clip-mode-btn";
+  fastBtn.textContent = "Fast · keyframe";
+  fastBtn.title = "Instant stream copy. Snaps start to nearest keyframe (within ~1–2s).";
+
+  const exactBtn = document.createElement("button");
+  exactBtn.type = "button";
+  exactBtn.className = "clip-mode-btn";
+  exactBtn.textContent = "Exact · re-encode";
+  exactBtn.title = "Frame-accurate trim. Re-encodes video, which takes longer.";
+
+  modeGroup.append(fastBtn, exactBtn);
+  modeRow.append(modeLabel, modeGroup);
+  drawer.append(modeRow);
+
+  syncUI = () => {
+    const st = evaluateClipState(qualityState);
+    const hasAnyValue = Boolean((qualityState.clipStart || "").trim() || (qualityState.clipEnd || "").trim() || qualityState.clipAccurate);
+
+    toggleArrow.textContent = qualityState.clipOpen ? "▾" : "▸";
+    toggle.setAttribute("aria-expanded", String(Boolean(qualityState.clipOpen)));
+    toggle.classList.toggle("active", st.active && st.ok);
+    toggle.classList.toggle("error", !st.ok);
+    if (!st.ok) {
+      toggleText.textContent = "Trim clip · invalid range";
+    } else if (st.active) {
+      toggleText.textContent = `Trim clip · ${st.rangeText} (${st.lengthText})`;
+    } else {
+      toggleText.textContent = "Trim clip";
+    }
+
+    statusEl.classList.toggle("error", !st.ok);
+    statusEl.classList.toggle("active", st.ok && st.active);
+    if (!st.ok) {
+      statusEl.textContent = st.error;
+    } else if (st.active) {
+      statusEl.textContent = `${st.rangeText} · ${st.lengthText}`;
+    } else {
+      statusEl.textContent = dur !== null
+        ? `Full video (${formatClipTime(dur)}) · drag or type to trim`
+        : "Enter Start / End (MM:SS) to trim";
+    }
+    resetBtn.classList.toggle("hidden", !hasAnyValue);
+
+    const accurate = qualityState.clipAccurate === true;
+    fastBtn.classList.toggle("selected", !accurate);
+    fastBtn.setAttribute("aria-pressed", String(!accurate));
+    exactBtn.classList.toggle("selected", accurate);
+    exactBtn.setAttribute("aria-pressed", String(accurate));
+
+    if (startRange && endRange && trackFill && sliderMax > 0) {
+      const parsedStart = parseClipTimestamp(qualityState.clipStart);
+      const parsedEnd = parseClipTimestamp(qualityState.clipEnd);
+      const sVal = parsedStart.value !== null && !parsedStart.error ? Math.max(0, Math.min(sliderMax, parsedStart.value)) : 0;
+      const eVal = parsedEnd.value !== null && !parsedEnd.error ? Math.max(0, Math.min(sliderMax, parsedEnd.value)) : sliderMax;
+      const clampedStart = Math.min(sVal, eVal);
+      const clampedEnd = Math.max(sVal, eVal);
+      startRange.value = String(clampedStart);
+      endRange.value = String(clampedEnd);
+      const leftPct = (clampedStart / sliderMax) * 100;
+      const rightPct = (clampedEnd / sliderMax) * 100;
+      trackFill.style.left = `${leftPct}%`;
+      trackFill.style.width = `${Math.max(0, rightPct - leftPct)}%`;
+      startRange.style.zIndex = clampedStart > sliderMax * 0.85 ? "4" : "3";
+    }
+
+    if (actionButton && !launching.has(item.url)) {
+      const label = st.ok && st.active ? "Download clip" : "Download";
+      if (actionButton.dataset.label !== label) {
+        actionButton.dataset.label = label;
+        actionButton.innerHTML = `${DL_ICON}<span>${label}</span>`;
+      }
+    }
+  };
+
+  toggle.addEventListener("click", () => {
+    qualityState.clipOpen = !qualityState.clipOpen;
+    drawer.classList.toggle("hidden", !qualityState.clipOpen);
+    syncUI();
+  });
+
+  resetBtn.addEventListener("click", () => {
+    qualityState.clipStart = "";
+    qualityState.clipEnd = "";
+    qualityState.clipAccurate = false;
+    startField.input.value = "";
+    endField.input.value = "";
+    syncUI();
+  });
+
+  startField.input.addEventListener("input", () => {
+    qualityState.clipStart = startField.input.value;
+    syncUI();
+  });
+  endField.input.addEventListener("input", () => {
+    qualityState.clipEnd = endField.input.value;
+    syncUI();
+  });
+
+  const normalizeOnBlur = (input, key) => {
+    const parsed = parseClipTimestamp(input.value);
+    if (!parsed.error && parsed.value !== null) {
+      const formatted = formatClipTime(parsed.value);
+      input.value = formatted;
+      qualityState[key] = formatted;
+      syncUI();
+    }
+  };
+  startField.input.addEventListener("blur", () => normalizeOnBlur(startField.input, "clipStart"));
+  endField.input.addEventListener("blur", () => normalizeOnBlur(endField.input, "clipEnd"));
+
+  fastBtn.addEventListener("click", () => { qualityState.clipAccurate = false; syncUI(); });
+  exactBtn.addEventListener("click", () => { qualityState.clipAccurate = true; syncUI(); });
+
+  if (startRange && endRange) {
+    const startDrag = () => { clipDragging = true; };
+    const endDrag = () => { clipDragging = false; };
+    for (const r of [startRange, endRange]) {
+      r.addEventListener("pointerdown", startDrag);
+      r.addEventListener("pointerup", endDrag);
+      r.addEventListener("pointercancel", endDrag);
+      r.addEventListener("change", endDrag);
+    }
+    startRange.addEventListener("input", () => {
+      const endVal = Number(endRange.value);
+      const val = Math.min(Number(startRange.value), Math.max(0, endVal - sliderStep));
+      startRange.value = String(val);
+      qualityState.clipStart = val <= 0 ? "" : formatClipTime(val);
+      startField.input.value = qualityState.clipStart;
+      syncUI();
+    });
+    endRange.addEventListener("input", () => {
+      const startVal = Number(startRange.value);
+      const val = Math.max(Number(endRange.value), Math.min(sliderMax, startVal + sliderStep));
+      endRange.value = String(val);
+      qualityState.clipEnd = val >= sliderMax ? "" : formatClipTime(val);
+      endField.input.value = qualityState.clipEnd;
+      syncUI();
+    });
+  }
+
+  syncUI();
+  return { toggle, drawer, syncUI };
 }
 
 async function startDownload(item, button) {
@@ -502,7 +967,7 @@ async function startDownload(item, button) {
     $("footerStatus").textContent = clipState.error;
     return;
   }
-  launching.add(item.url); button.disabled = true; button.textContent = "Starting…";
+  launching.add(item.url); button.disabled = true; button.dataset.label = "Starting…"; button.textContent = "Starting…";
   try {
     const settings = await localGet(DEFAULTS);
     const qualityId = qualityState?.selected ?? qualityState?.selectedId;
@@ -530,10 +995,12 @@ async function startDownload(item, button) {
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Could not start download.");
     const stored = await localGet(["trackedJobIds", "jobStatuses"]);
+    const nextJobStatuses = { ...(stored.jobStatuses || {}), [result.id]: "queued" };
+    if (lastJobStatuses !== null) lastJobStatuses = { ...lastJobStatuses, [result.id]: "queued" };
     await localSet({
       activeJobId: result.id,
       trackedJobIds: [...new Set([...(stored.trackedJobIds || []), result.id])],
-      jobStatuses: { ...(stored.jobStatuses || {}), [result.id]: "queued" }
+      jobStatuses: nextJobStatuses
     });
     chrome.runtime.sendMessage({ type: "TRACK_JOB", id: result.id }).catch(() => {});
     $("footerStatus").textContent = "Download started";
@@ -542,7 +1009,11 @@ async function startDownload(item, button) {
     $("footerStatus").textContent = error.message;
   } finally {
     launching.delete(item.url);
-    button.disabled = false; button.innerHTML = `${DL_ICON}<span>Download</span>`;
+    button.disabled = false;
+    const latestClip = evaluateClipState(qualityState);
+    const label = latestClip.ok && latestClip.active ? "Download clip" : "Download";
+    button.dataset.label = label;
+    button.innerHTML = `${DL_ICON}<span>${label}</span>`;
   }
 }
 
@@ -556,8 +1027,9 @@ function formatElapsedMs(ms) {
 }
 
 function elapsedText(job) {
-  if (isActiveJob(job) && job.startedAt) {
-    return formatElapsedMs(Date.now() - Number(job.startedAt));
+  const activeStart = isActiveJob(job) ? Number(job.startedAt || job.createdAt || 0) : 0;
+  if (activeStart > 0) {
+    return formatElapsedMs(Date.now() - activeStart);
   }
   const elapsed = job.elapsedMs || (job.startedAt && job.finishedAt ? Math.max(0, Number(job.finishedAt) - Number(job.startedAt)) : 0);
   return formatElapsedMs(elapsed);
@@ -567,7 +1039,7 @@ function tickElapsedTimes() {
   document.querySelectorAll("#jobList .elapsed-time[data-started-at]").forEach(el => {
     const startedAt = Number(el.dataset.startedAt);
     if (Number.isFinite(startedAt) && startedAt > 0) {
-      el.textContent = `Elapsed ${formatElapsedMs(Date.now() - startedAt)}`;
+      setText(el, `Elapsed ${formatElapsedMs(Date.now() - startedAt)}`);
     }
   });
 }
@@ -645,6 +1117,11 @@ async function removeJob(job) {
     if (!response.ok) throw new Error(result.error || "Could not remove download record.");
     const saved = await localGet(["trackedJobIds", "activeJobId", "jobStatuses"]);
     const jobStatuses = { ...(saved.jobStatuses || {}) }; delete jobStatuses[jobId];
+    if (lastJobStatuses !== null) {
+      const next = { ...lastJobStatuses };
+      delete next[jobId];
+      lastJobStatuses = next;
+    }
     await localSet({
       trackedJobIds: (saved.trackedJobIds || []).filter(id => id !== jobId),
       activeJobId: saved.activeJobId === jobId ? null : saved.activeJobId,
@@ -673,129 +1150,331 @@ async function openJobAction(jobId, action, failMessage) {
   }
 }
 
-function makeJobCard(job, history = false) {
+function createJobCardState(job, history = false) {
+  const row = document.createElement("article");
+  row.className = history ? "job-card history-card" : "job-card";
+  row.dataset.jobId = job.id;
+
+  const detail = document.createElement("div");
+  detail.className = "job-top";
+  const name = document.createElement("strong");
+  name.className = "video-title";
+  const phase = document.createElement("span");
+  phase.className = "job-phase";
+  detail.append(name, phase);
+
+  const stats = document.createElement("div");
+  stats.className = "job-stats";
+  const progress = document.createElement("span");
+  const speed = document.createElement("span");
+  const elapsed = document.createElement("span");
+  elapsed.className = "elapsed-time";
+  stats.append(progress, speed, elapsed);
+
+  let fill = null;
+  let thumb = null;
+  let historyInfo = null;
+
+  if (history) {
+    const main = document.createElement("div");
+    main.className = "history-main";
+    thumb = document.createElement("div");
+    thumb.className = "history-thumb";
+    thumb.dataset.jobId = job.id;
+    historyInfo = document.createElement("div");
+    historyInfo.className = "history-info";
+    historyInfo.append(detail, stats);
+    main.append(thumb, historyInfo);
+    row.append(main);
+  } else {
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    fill = document.createElement("div");
+    fill.className = "bar-fill";
+    bar.append(fill);
+    row.append(detail, bar, stats);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "job-actions";
+
+  return {
+    job,
+    history,
+    row,
+    name,
+    phase,
+    progress,
+    speed,
+    elapsed,
+    fill,
+    thumb,
+    historyInfo,
+    dateEl: null,
+    errorEl: null,
+    actions,
+    actionsKey: null,
+    thumbMode: null
+  };
+}
+
+function updateJobCardState(state, job) {
+  state.job = job;
+  const history = state.history;
   const isQueued = !history && job.status === "queued";
   const isPaused = !history && job.status === "paused";
-  const row = document.createElement("article"); row.className = history ? "job-card history-card" : "job-card";
-  row.dataset.status = history ? "completed" : job.status;
-  const detail = document.createElement("div"); detail.className = "job-top";
-  const name = document.createElement("strong"); name.className = "video-title"; name.textContent = job.fileName || "HLS video"; name.title = name.textContent;
-  const phase = document.createElement("span"); phase.className = "job-phase";
-  phase.dataset.status = history ? "completed" : job.status;
-  phase.textContent = history ? "completed" : job.status.replaceAll("_", " ");
-  detail.append(name, phase);
-  const stats = document.createElement("div"); stats.className = "job-stats";
-  const progress = document.createElement("span");
+  const statusVal = history ? "completed" : job.status;
+
+  if (state.row.dataset.status !== statusVal) state.row.dataset.status = statusVal;
+
+  const titleText = job.fileName || "HLS video";
+  setText(state.name, titleText);
+  if (state.name.title !== titleText) state.name.title = titleText;
+
+  if (state.phase.dataset.status !== statusVal) state.phase.dataset.status = statusVal;
+  const phaseText = history ? "completed" : String(job.status || "").replaceAll("_", " ");
+  setText(state.phase, phaseText);
+
+  let progressText;
   if (history) {
-    progress.textContent = [job.qualityLabel || "MP4", job.clipLabel ? `Clip ${job.clipLabel}` : ""].filter(Boolean).join(" · ");
+    progressText = [job.qualityLabel || "MP4", job.clipLabel ? `Clip ${job.clipLabel}` : ""].filter(Boolean).join(" · ");
   } else if (isQueued) {
     const pct = Number.isFinite(job.progress) ? job.progress : 0;
-    progress.textContent = pct > 0 ? `Waiting in queue · ${pct}% saved` : "Waiting in queue";
+    progressText = pct > 0 ? `Waiting in queue · ${pct}% saved` : "Waiting in queue";
   } else if (isPaused) {
     const pct = Number.isFinite(job.progress) ? job.progress : 0;
     const segmentsText = job.totalSegments > 0 ? ` · ${job.completedSegments || 0}/${job.totalSegments} segments` : "";
-    progress.textContent = `Paused · ${pct}%${segmentsText}`;
+    progressText = `Paused · ${pct}%${segmentsText}`;
   } else {
     const pct = Number.isFinite(job.progress) ? job.progress : 0;
     const segmentsText = job.totalSegments > 0 ? ` · ${job.completedSegments || 0}/${job.totalSegments} segments` : "";
-    progress.textContent = `${job.qualityLabel ? `${job.qualityLabel} · ` : ""}${pct}%${segmentsText}`;
+    progressText = `${job.qualityLabel ? `${job.qualityLabel} · ` : ""}${pct}%${segmentsText}`;
   }
+  setText(state.progress, progressText);
+
   const isPostProcess = !history && ["merging", "remuxing"].includes(job.status);
-  const speed = document.createElement("span"); speed.textContent = history ? (job.fileSize ? `${(job.fileSize / 1_000_000).toFixed(1)} MB` : "Complete") : ((isQueued || isPaused || isPostProcess) ? "" : speedText(job.speedBytesPerSec));
-  const elapsed = document.createElement("span"); elapsed.className = "elapsed-time"; elapsed.textContent = isQueued ? "" : `Elapsed ${elapsedText(job)}`;
+  const speedVal = history
+    ? (job.fileSize ? `${(job.fileSize / 1_000_000).toFixed(1)} MB` : "Complete")
+    : ((isQueued || isPaused || isPostProcess) ? "" : speedText(job.speedBytesPerSec));
+  setText(state.speed, speedVal);
+  state.speed.classList.toggle("hidden", !speedVal);
+
+  const elapsedVal = isQueued ? "" : `Elapsed ${elapsedText(job)}`;
+  setText(state.elapsed, elapsedVal);
+  state.elapsed.classList.toggle("hidden", !elapsedVal);
   if (!history && !isQueued && !isPaused && isActiveJob(job)) {
     const startedAt = Number(job.startedAt || job.createdAt || 0);
-    if (startedAt > 0) elapsed.dataset.startedAt = String(startedAt);
+    if (startedAt > 0) {
+      const nextStartedAt = String(startedAt);
+      if (state.elapsed.dataset.startedAt !== nextStartedAt) {
+        state.elapsed.dataset.startedAt = nextStartedAt;
+      }
+    } else if ("startedAt" in state.elapsed.dataset) {
+      delete state.elapsed.dataset.startedAt;
+    }
+  } else if ("startedAt" in state.elapsed.dataset) {
+    delete state.elapsed.dataset.startedAt;
   }
-  stats.append(progress);
-  if (speed.textContent) stats.append(speed);
-  if (elapsed.textContent) stats.append(elapsed);
+
   if (history) {
-    const main = document.createElement("div"); main.className = "history-main";
-    const thumb = document.createElement("div"); thumb.className = "history-thumb";
-    thumb.dataset.jobId = job.id;
     const isAudio = /\.(m4a|mp3)$/i.test(job.fileName || "") || ["m4a", "mp3"].includes(job.outputFormat);
-    if (isAudio) {
-      thumb.classList.add("audio-thumbnail");
-    } else if (job.fileAvailable) {
-      loadHistoryThumbnail(job.id, thumb);
-    } else {
-      thumb.classList.add("no-thumbnail");
+    const nextThumbMode = isAudio ? "audio" : job.fileAvailable ? "available" : "missing";
+    if (state.thumbMode !== nextThumbMode) {
+      state.thumbMode = nextThumbMode;
+      state.thumb.classList.remove("audio-thumbnail", "no-thumbnail");
+      if (nextThumbMode === "audio") {
+        state.thumb.replaceChildren();
+        state.thumb.classList.add("audio-thumbnail");
+      } else if (nextThumbMode === "available") {
+        loadHistoryThumbnail(job.id, state.thumb);
+      } else {
+        state.thumb.replaceChildren();
+        state.thumb.classList.add("no-thumbnail");
+      }
     }
-    const info = document.createElement("div"); info.className = "history-info";
-    info.append(detail, stats);
     if (job.finishedAt) {
-      const date = document.createElement("p"); date.className = "history-date"; date.textContent = new Date(job.finishedAt).toLocaleString(); info.append(date);
+      const dateText = new Date(job.finishedAt).toLocaleString();
+      if (!state.dateEl) {
+        state.dateEl = document.createElement("p");
+        state.dateEl.className = "history-date";
+        state.historyInfo.append(state.dateEl);
+      }
+      setText(state.dateEl, dateText);
+    } else if (state.dateEl) {
+      state.dateEl.remove();
+      state.dateEl = null;
     }
-    main.append(thumb, info);
-    row.append(main);
-  } else {
-    row.append(detail);
-    const bar = document.createElement("div"); bar.className = "bar";
-    const fill = document.createElement("div"); fill.className = "bar-fill"; fill.style.width = `${Number.isFinite(job.progress) ? job.progress : 0}%`; bar.append(fill);
-    row.append(bar, stats);
+  } else if (state.fill) {
+    const pct = Number.isFinite(job.progress) ? job.progress : 0;
+    const widthVal = `${pct}%`;
+    if (state.fill.style.width !== widthVal) state.fill.style.width = widthVal;
   }
-  if (job.error) { const error = document.createElement("p"); error.className = "job-error"; error.textContent = job.error; row.append(error); }
-  const actions = document.createElement("div"); actions.className = "job-actions";
-  if (job.status === "completed" && job.fileAvailable) {
-    const play = document.createElement("button"); play.className = "download-button"; play.innerHTML = `${PLAY_ICON}<span>Play</span>`;
-    play.addEventListener("click", () => openJobAction(job.id, "play", "Could not play video."));
-    const folder = document.createElement("button"); folder.className = "folder-button"; folder.innerHTML = `${FOLDER_ICON}<span>Open folder</span>`;
-    folder.addEventListener("click", () => openJobAction(job.id, "open-folder", "Could not open folder."));
-    actions.append(play, folder);
-  } else if (["queued", "downloading_playlist", "downloading_segments", "merging", "remuxing", "running"].includes(job.status)) {
-    const pause = document.createElement("button"); pause.className = "pause-button"; pause.textContent = "Pause";
-    pause.addEventListener("click", () => pauseJob(job.id));
-    const cancel = document.createElement("button"); cancel.className = "cancel-button"; cancel.textContent = "Cancel";
-    cancel.addEventListener("click", () => cancelJob(job.id));
-    actions.append(pause, cancel);
-  } else if (job.status === "paused") {
-    if (job.canResume !== false) {
-      const resume = document.createElement("button"); resume.className = "resume-button"; resume.textContent = "Resume";
-      resume.addEventListener("click", () => resumeJob(job.id));
-      actions.append(resume);
+
+  if (job.error) {
+    if (!state.errorEl) {
+      state.errorEl = document.createElement("p");
+      state.errorEl.className = "job-error";
+      if (state.actions.parentNode === state.row) {
+        state.row.insertBefore(state.errorEl, state.actions);
+      } else {
+        state.row.append(state.errorEl);
+      }
     }
-    const cancel = document.createElement("button"); cancel.className = "cancel-button"; cancel.textContent = "Cancel";
-    cancel.addEventListener("click", () => cancelJob(job.id));
-    const remove = document.createElement("button"); remove.className = "remove-button"; remove.textContent = "Remove";
-    remove.title = "Remove this paused download and its partial checkpoint.";
-    remove.addEventListener("click", () => removeJob(job));
-    actions.append(cancel, remove);
+    setText(state.errorEl, job.error);
+  } else if (state.errorEl) {
+    state.errorEl.remove();
+    state.errorEl = null;
   }
-  if (["error", "cancelled"].includes(job.status) && job.canRetry !== false) {
-    const retry = document.createElement("button"); retry.className = "retry-button"; retry.textContent = "Retry";
-    retry.title = "Re-queue this download";
-    retry.addEventListener("click", () => retryJob(job.id)); actions.append(retry);
+
+  const canPlay = job.status === "completed" && Boolean(job.fileAvailable);
+  const isRunning = ["queued", "downloading_playlist", "downloading_segments", "merging", "remuxing", "running"].includes(job.status);
+  const isPausedStatus = job.status === "paused";
+  const canResume = isPausedStatus && job.canResume !== false;
+  const canRetry = ["error", "cancelled"].includes(job.status) && job.canRetry !== false;
+  const canRemoveHistory = ["completed", "error", "cancelled"].includes(job.status);
+  const actionsKey = `${canPlay}|${isRunning}|${isPausedStatus}|${canResume}|${canRetry}|${canRemoveHistory}`;
+
+  if (state.actionsKey !== actionsKey) {
+    state.actionsKey = actionsKey;
+    const buttons = [];
+    if (canPlay) {
+      const play = document.createElement("button");
+      play.className = "download-button";
+      play.innerHTML = `${PLAY_ICON}<span>Play</span>`;
+      play.addEventListener("click", () => openJobAction(state.job.id, "play", "Could not play video."));
+      const folder = document.createElement("button");
+      folder.className = "folder-button";
+      folder.innerHTML = `${FOLDER_ICON}<span>Open folder</span>`;
+      folder.addEventListener("click", () => openJobAction(state.job.id, "open-folder", "Could not open folder."));
+      buttons.push(play, folder);
+    } else if (isRunning) {
+      const pause = document.createElement("button");
+      pause.className = "pause-button";
+      pause.textContent = "Pause";
+      pause.addEventListener("click", () => pauseJob(state.job.id));
+      const cancel = document.createElement("button");
+      cancel.className = "cancel-button";
+      cancel.textContent = "Cancel";
+      cancel.addEventListener("click", () => cancelJob(state.job.id));
+      buttons.push(pause, cancel);
+    } else if (isPausedStatus) {
+      if (canResume) {
+        const resume = document.createElement("button");
+        resume.className = "resume-button";
+        resume.textContent = "Resume";
+        resume.addEventListener("click", () => resumeJob(state.job.id));
+        buttons.push(resume);
+      }
+      const cancel = document.createElement("button");
+      cancel.className = "cancel-button";
+      cancel.textContent = "Cancel";
+      cancel.addEventListener("click", () => cancelJob(state.job.id));
+      const remove = document.createElement("button");
+      remove.className = "remove-button";
+      remove.textContent = "Remove";
+      remove.title = "Remove this paused download and its partial checkpoint.";
+      remove.addEventListener("click", () => removeJob(state.job));
+      buttons.push(cancel, remove);
+    }
+    if (canRetry) {
+      const retry = document.createElement("button");
+      retry.className = "retry-button";
+      retry.textContent = "Retry";
+      retry.title = "Re-queue this download";
+      retry.addEventListener("click", () => retryJob(state.job.id));
+      buttons.push(retry);
+    }
+    if (canRemoveHistory) {
+      const remove = document.createElement("button");
+      remove.className = "remove-button";
+      remove.textContent = "Remove";
+      remove.title = "Remove this item from history. The MP4 file remains in downloads.";
+      remove.addEventListener("click", () => removeJob(state.job));
+      buttons.push(remove);
+    }
+    state.actions.replaceChildren(...buttons);
+    if (buttons.length) {
+      if (state.actions.parentNode !== state.row) state.row.append(state.actions);
+    } else if (state.actions.parentNode === state.row) {
+      state.actions.remove();
+    }
   }
-  if (["completed", "error", "cancelled"].includes(job.status)) {
-    const remove = document.createElement("button"); remove.className = "remove-button"; remove.textContent = "Remove";
-    remove.title = "Remove this item from history. The MP4 file remains in downloads.";
-    remove.addEventListener("click", () => removeJob(job)); actions.append(remove);
-  }
-  if (actions.childElementCount) row.append(actions);
-  return row;
 }
 
-async function applyJobsUpdate(jobs) {
-  const listData = Array.isArray(jobs) ? jobs : [];
-  const stored = await localGet(["jobStatuses"]);
-  const previous = stored.jobStatuses || {};
-  const completedNow = listData.filter(job => job.status === "completed" && previous[job.id] && previous[job.id] !== "completed");
+function reconcileJobList(container, cardMap, items, history, emptyText) {
+  if (!items.length) {
+    cardMap.clear();
+    renderEmptyState(container, emptyText);
+    return;
+  }
+  const nextIds = new Set(items.map(job => job.id));
+  for (const [id, state] of cardMap) {
+    if (!nextIds.has(id)) {
+      state.row.remove();
+      cardMap.delete(id);
+    }
+  }
+  for (const child of [...container.children]) {
+    if (!child.classList.contains("job-card") || !nextIds.has(child.dataset.jobId)) {
+      child.remove();
+    }
+  }
+  items.forEach((job, index) => {
+    let state = cardMap.get(job.id);
+    if (!state) {
+      state = createJobCardState(job, history);
+      cardMap.set(job.id, state);
+    }
+    updateJobCardState(state, job);
+    const currentAt = container.children[index] || null;
+    if (currentAt !== state.row) {
+      container.insertBefore(state.row, currentAt);
+    }
+  });
+}
+
+function syncJobStatuses(listData) {
+  if (lastJobStatuses === null) {
+    pendingStatusSync = listData;
+    return;
+  }
+  const previous = lastJobStatuses;
+  const completedNow = listData.filter(
+    job => job.status === "completed" && previous[job.id] && previous[job.id] !== "completed"
+  );
   if (completedNow.length) showToast(completedNow);
-  const jobStatuses = Object.fromEntries(listData.map(job => [job.id, job.status]));
-  await localSet({ jobStatuses });
+  const nextStatuses = Object.fromEntries(listData.map(job => [job.id, job.status]));
+  const prevKeys = Object.keys(previous);
+  const nextKeys = Object.keys(nextStatuses);
+  const changed =
+    prevKeys.length !== nextKeys.length ||
+    nextKeys.some(id => previous[id] !== nextStatuses[id]);
+  lastJobStatuses = nextStatuses;
+  if (changed) localSet({ jobStatuses: nextStatuses }).catch(() => {});
+}
+
+localGet(["jobStatuses"])
+  .then(stored => {
+    lastJobStatuses = stored.jobStatuses || {};
+    if (pendingStatusSync) {
+      const latest = pendingStatusSync;
+      pendingStatusSync = null;
+      syncJobStatuses(latest);
+    }
+  })
+  .catch(() => {
+    lastJobStatuses = {};
+  });
+
+function applyJobsUpdate(jobs) {
+  const listData = Array.isArray(jobs) ? jobs : [];
+  syncJobStatuses(listData);
   const activeJobs = listData.filter(job => job.status !== "completed");
   const history = listData.filter(job => job.status === "completed");
-  const list = $("jobList"); list.replaceChildren();
-  $("jobCount").textContent = String(activeJobs.length);
-  if (!activeJobs.length) {
-    const empty = document.createElement("p"); empty.className = "empty"; empty.textContent = "No active downloads."; list.append(empty);
-  } else activeJobs.forEach(job => list.append(makeJobCard(job)));
-  const historyList = $("historyList"); historyList.replaceChildren();
-  $("historyCount").textContent = `${history.length} completed`;
-  if (!history.length) {
-    const empty = document.createElement("p"); empty.className = "empty"; empty.textContent = "Completed downloads will appear here."; historyList.append(empty);
-  } else history.forEach(job => historyList.append(makeJobCard(job, true)));
+  setText($("jobCount"), String(activeJobs.length));
+  reconcileJobList($("jobList"), activeJobCards, activeJobs, false, "No active downloads.");
+  setText($("historyCount"), `${history.length} completed`);
+  reconcileJobList($("historyList"), historyJobCards, history, true, "Completed downloads will appear here.");
 }
 
 async function refreshJobs() {
@@ -803,9 +1482,10 @@ async function refreshJobs() {
     const response = await apiFetch("/jobs");
     if (!response.ok) throw new Error();
     const { jobs = [] } = await response.json();
-    await applyJobsUpdate(jobs);
+    applyJobsUpdate(jobs);
   } catch {
-    $("jobList").innerHTML = '<p class="empty">Engine unavailable. Job status will return when it reconnects.</p>';
+    activeJobCards.clear();
+    renderEmptyState($("jobList"), "Engine unavailable. Job status will return when it reconnects.");
   }
 }
 
@@ -856,6 +1536,7 @@ async function connectEvents() {
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       let newlineIdx;
+      let latestJobsPayload = null;
       while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
         const line = buffer.slice(0, newlineIdx).replace(/\r$/, "");
         buffer = buffer.slice(newlineIdx + 1);
@@ -863,7 +1544,7 @@ async function connectEvents() {
           if (eventName === "jobs" && dataLines.length) {
             try {
               const payload = JSON.parse(dataLines.join("\n"));
-              applyJobsUpdate(Array.isArray(payload.jobs) ? payload.jobs : []);
+              latestJobsPayload = Array.isArray(payload.jobs) ? payload.jobs : [];
             } catch { /* ignore malformed event */ }
           }
           eventName = "";
@@ -876,6 +1557,9 @@ async function connectEvents() {
           const piece = line.slice(5);
           dataLines.push(piece.startsWith(" ") ? piece.slice(1) : piece);
         }
+      }
+      if (latestJobsPayload !== null) {
+        applyJobsUpdate(latestJobsPayload);
       }
     }
   } catch {
@@ -933,7 +1617,7 @@ $("refreshStreams").addEventListener("click", () => {
 
 async function renderExtUpdateInfo(info) {
   extUpdateInfo = info || null;
-  const manifestVersion = chrome.runtime?.getManifest?.().version || "0.3.0";
+  const manifestVersion = chrome.runtime?.getManifest?.().version || "0.3.1";
   $("extUpdateVersion").textContent = `v${info?.currentVersion || manifestVersion}`;
   const pill = $("extUpdateStatus");
   const installBtn = $("installExtUpdate");
@@ -1034,6 +1718,6 @@ $("autoCheckExtUpdates").addEventListener("change", event => {
   localSet({ [AUTO_UPDATE_KEY]: event.target.checked });
 });
 
-loadSettings(); initExtUpdates(); checkEngine(); setInterval(() => { if (!sseConnected) checkEngine(); }, 5000); getCurrentTab().then(() => { refreshStreams(); setInterval(refreshStreams, 1800); });
+loadSettings(); initExtUpdates(); checkEngine(); setInterval(() => { if (!sseConnected) checkEngine(); }, 5000); getCurrentTab().then(() => { refreshStreams(); setInterval(() => refreshStreams(false, true), 1800); });
 connectEvents(); refreshJobs(); setInterval(() => { if (!sseConnected) refreshJobs(); }, 4000);
 setInterval(tickElapsedTimes, 1000);

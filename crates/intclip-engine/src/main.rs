@@ -8,7 +8,7 @@ use intclip_core::{
     normalize_subtitle_languages, render_filename_template_with_clip, sanitize_filename_stem,
     unique_output_path,
 };
-use intclip_hls::{DownloadRequest, HlsAdapter};
+use intclip_hls::{DownloadRequest, HlsAdapter, HostRateController};
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ENGINE_NAME: &str = "IntClip Rust Engine";
 const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -272,6 +272,9 @@ struct App {
     session_headers: Mutex<HashMap<String, SessionHeaders>>,
     reserved_outputs: Mutex<HashSet<String>>,
     thumbnails: Mutex<HashMap<String, Vec<u8>>>,
+    host_limiters: Mutex<HashMap<String, Arc<HostRateController>>>,
+    active_hosts: Mutex<HashMap<u64, (String, usize)>>,
+    web_host_last_launch: Mutex<HashMap<String, Instant>>,
     data_dir: PathBuf,
     job_dir: PathBuf,
     default_output_dir: PathBuf,
@@ -683,6 +686,195 @@ fn has_partial_files(data_dir: &Path, job_id: &str) -> bool {
     entries.flatten().any(|entry| entry.path().is_file())
 }
 
+fn has_resumable_partial_files(data_dir: &Path, job_id: &str) -> bool {
+    if !valid_id(job_id) {
+        return false;
+    }
+    let dir = job_partial_dir(data_dir, job_id);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let Ok(meta) = entry.metadata() else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            return false;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".tmp") || (name.starts_with("joined-") && name.ends_with(".media")) {
+            return false;
+        }
+        true
+    })
+}
+
+const MULTI_JOB_SAME_HOST_CAP: usize = 8;
+const WEB_HOST_LAUNCH_STAGGER: Duration = Duration::from_millis(1500);
+
+fn host_group_key(url: &str) -> String {
+    let Some(host) = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+    else {
+        return "unknown".to_owned();
+    };
+    if host == "youtu.be"
+        || host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host.ends_with(".googlevideo.com")
+    {
+        return "youtube.com".to_owned();
+    }
+    if host == "localhost" || host.parse::<IpAddr>().is_ok() || !host.contains('.') {
+        return host;
+    }
+    let parts: Vec<&str> = host.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 2 {
+        return host;
+    }
+    let last_two = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+    let is_two_part_tld = matches!(
+        last_two.as_str(),
+        "co.id"
+            | "ac.id"
+            | "or.id"
+            | "web.id"
+            | "co.uk"
+            | "org.uk"
+            | "co.jp"
+            | "com.au"
+            | "net.au"
+            | "com.br"
+            | "com.sg"
+            | "co.kr"
+    );
+    if is_two_part_tld && parts.len() >= 3 {
+        format!("{}.{last_two}", parts[parts.len() - 3])
+    } else {
+        last_two
+    }
+}
+
+fn compute_host_cap(active_reqs: &[usize]) -> usize {
+    let max_req = active_reqs.iter().copied().max().unwrap_or(8).max(1);
+    if active_reqs.len() <= 1 {
+        max_req
+    } else {
+        max_req.min(MULTI_JOB_SAME_HOST_CAP).max(1)
+    }
+}
+
+fn register_active_host(
+    app: &App,
+    run_id: u64,
+    host_key: &str,
+    requested_concurrency: usize,
+) -> (usize, Arc<HostRateController>) {
+    let requested = requested_concurrency.clamp(1, 32);
+    let active_reqs: Vec<usize> = {
+        let mut active = app.active_hosts.lock().unwrap();
+        active.insert(run_id, (host_key.to_owned(), requested));
+        active
+            .values()
+            .filter(|(k, _)| k == host_key)
+            .map(|(_, c)| *c)
+            .collect()
+    };
+    let count = active_reqs.len().max(1);
+    let cap = compute_host_cap(&active_reqs);
+    let limiter = {
+        let mut map = app.host_limiters.lock().unwrap();
+        let entry = map
+            .entry(host_key.to_owned())
+            .or_insert_with(|| Arc::new(HostRateController::new(cap)));
+        entry.set_max_concurrency(cap);
+        Arc::clone(entry)
+    };
+    (count, limiter)
+}
+
+fn active_host_count(app: &App, host_key: &str) -> usize {
+    app.active_hosts
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|(k, _)| k == host_key)
+        .count()
+        .max(1)
+}
+
+fn unregister_active_host(app: &App, run_id: u64) {
+    let removed = app.active_hosts.lock().unwrap().remove(&run_id);
+    let Some((host_key, _)) = removed else {
+        return;
+    };
+    let remaining_reqs: Vec<usize> = app
+        .active_hosts
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|(k, _)| k == &host_key)
+        .map(|(_, c)| *c)
+        .collect();
+    if !remaining_reqs.is_empty() {
+        let cap = compute_host_cap(&remaining_reqs);
+        if let Some(limiter) = app.host_limiters.lock().unwrap().get(&host_key) {
+            limiter.set_max_concurrency(cap);
+        }
+    }
+}
+
+fn effective_web_concurrency(requested: usize, same_host_active: usize) -> usize {
+    let clamped = requested.clamp(1, 16);
+    if same_host_active <= 1 {
+        clamped
+    } else {
+        (clamped / same_host_active).clamp(1, 4)
+    }
+}
+
+fn reserve_web_host_stagger_delay(
+    app: &App,
+    host_key: &str,
+    stagger: Duration,
+) -> Duration {
+    let mut launches = app.web_host_last_launch.lock().unwrap();
+    let now = Instant::now();
+    let slot = match launches.get(host_key).copied() {
+        Some(prev) if prev + stagger > now => prev + stagger,
+        _ => now,
+    };
+    launches.insert(host_key.to_owned(), slot);
+    slot.saturating_duration_since(now)
+}
+
+fn wait_web_host_stagger(
+    app: &App,
+    host_key: &str,
+    cancel: &AtomicBool,
+    pause: &AtomicBool,
+    job_id: &str,
+    run_id: u64,
+) -> Result<(), RunOutcome> {
+    let delay = reserve_web_host_stagger_delay(app, host_key, WEB_HOST_LAUNCH_STAGGER);
+    if delay.is_zero() {
+        return Ok(());
+    }
+    let deadline = Instant::now() + delay;
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) || !is_current_run(app, job_id, run_id) {
+            return Err(RunOutcome::Cancelled);
+        }
+        if pause.load(Ordering::Relaxed) {
+            return Err(RunOutcome::Paused);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+    Ok(())
+}
+
 fn cleanup_job_partial_dir(data_dir: &Path, job_id: &str) {
     if !valid_id(job_id) {
         return;
@@ -856,6 +1048,9 @@ fn load_app(
         session_headers: Mutex::new(HashMap::new()),
         reserved_outputs: Mutex::new(reserved_outputs),
         thumbnails: Mutex::new(HashMap::new()),
+        host_limiters: Mutex::new(HashMap::new()),
+        active_hosts: Mutex::new(HashMap::new()),
+        web_host_last_launch: Mutex::new(HashMap::new()),
         data_dir,
         job_dir,
         default_output_dir,
@@ -1232,7 +1427,7 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
         }
         if let Some(id) = id.strip_suffix("/retry") {
             if method == "POST" {
-                return retry_job(&mut stream, id, &app);
+                return retry_job(&mut stream, id, &payload, &app);
             }
         }
         if let Some(id) = id.strip_suffix("/play") {
@@ -1806,6 +2001,7 @@ fn finish_run(app: &Arc<App>, job_id: &str, run_id: u64) {
     if !is_paused {
         release_job_reservation(app, job_id);
     }
+    unregister_active_host(app, run_id);
     dispatch_queued(app);
 }
 
@@ -2132,12 +2328,22 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
 }
 
 fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16, String)> {
+    prepare_retry_task_with_options(app, id, false, HashMap::new())
+        .map(|(task, payload, _)| (task, payload))
+}
+
+fn prepare_retry_task_with_options(
+    app: &App,
+    id: &str,
+    fresh: bool,
+    incoming_headers: SessionHeaders,
+) -> Result<(PendingTask, Value, bool), (u16, String)> {
     let mut jobs = app.jobs.lock().unwrap();
     let Some(job) = jobs.get_mut(id) else {
         return Err((404, "Job tidak ditemukan.".into()));
     };
-    let status = job["status"].as_str().unwrap_or("");
-    if !matches!(status, "error" | "cancelled") {
+    let status = job["status"].as_str().unwrap_or("").to_owned();
+    if !matches!(status.as_str(), "error" | "cancelled") {
         return Err((409, "Only failed or cancelled downloads can be retried.".into()));
     }
     let Some(url) = job["sourceUrl"]
@@ -2170,7 +2376,12 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
     };
     let concurrency = (job["concurrency"].as_u64().unwrap_or(8) as usize).clamp(1, 32);
     let use_proxy = job["useProxy"].as_bool().unwrap_or(false);
-    let fallback_name = job["fileName"].as_str().unwrap_or("hls-video");
+    let existing_file_name = job["fileName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let fallback_name = existing_file_name.as_deref().unwrap_or("hls-video");
     let output_name = sanitize_filename_stem(job["outputName"].as_str().unwrap_or(fallback_name));
     let output_dir = job["outputDir"]
         .as_str()
@@ -2191,16 +2402,46 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
         Some(&date_token),
         clip_token.as_deref(),
     );
+    let mut resume_partial =
+        !fresh && status == "error" && has_resumable_partial_files(&app.data_dir, id);
     drop(jobs);
-    let (file_name, res_key) =
-        reserve_unique_file_name(app, &effective_dir, &templated_stem, output_format.extension());
-    let headers = app
+
+    let (file_name, res_key) = if resume_partial {
+        let reused = existing_file_name.as_ref().and_then(|name| {
+            let key = reservation_key(&effective_dir, name);
+            let mut reserved = app.reserved_outputs.lock().unwrap();
+            if !reserved.contains(&key) && !effective_dir.join(name).exists() {
+                reserved.insert(key.clone());
+                Some((name.clone(), key))
+            } else {
+                None
+            }
+        });
+        if let Some(pair) = reused {
+            pair
+        } else {
+            if source_type == "web" {
+                // yt-dlp .part filenames are tied to the target filename; start fresh if renamed.
+                resume_partial = false;
+            }
+            reserve_unique_file_name(app, &effective_dir, &templated_stem, output_format.extension())
+        }
+    } else {
+        reserve_unique_file_name(app, &effective_dir, &templated_stem, output_format.extension())
+    };
+
+    let stored_headers = app
         .session_headers
         .lock()
         .unwrap()
         .get(id)
         .cloned()
         .unwrap_or_default();
+    let headers = if !incoming_headers.is_empty() {
+        incoming_headers
+    } else {
+        stored_headers
+    };
 
     let mut jobs = app.jobs.lock().unwrap();
     let Some(job) = jobs.get_mut(id) else {
@@ -2208,20 +2449,18 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
         return Err((404, "Job tidak ditemukan.".into()));
     };
     let now_ts = now();
+    let prior_elapsed_ms = if resume_partial {
+        job["elapsedMs"].as_u64().unwrap_or(0)
+    } else {
+        0
+    };
     job["status"] = json!("queued");
     job["phase"] = json!("queued");
-    job["progress"] = json!(0);
-    job["downloadedBytes"] = json!(0);
-    job["completedSegments"] = json!(0);
-    job["totalSegments"] = json!(0);
     job["speedBytesPerSec"] = json!(0);
-    job["elapsedMs"] = json!(0);
     job["error"] = Value::Null;
     job["output"] = Value::Null;
-    job["fileSize"] = Value::Null;
     job["fileUrl"] = Value::Null;
     job["egressIp"] = Value::Null;
-    job["startedAt"] = Value::Null;
     job["finishedAt"] = Value::Null;
     job["updatedAt"] = json!(now_ts);
     job["route"] = json!(if use_proxy { "proxy" } else { "direct" });
@@ -2232,11 +2471,29 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
     job["outputName"] = json!(output_name);
     job["fileName"] = json!(file_name);
     job["reservationKey"] = json!(res_key);
+    if !resume_partial {
+        job["progress"] = json!(0);
+        job["downloadedBytes"] = json!(0);
+        job["completedSegments"] = json!(0);
+        job["totalSegments"] = json!(0);
+        job["elapsedMs"] = json!(0);
+        job["fileSize"] = Value::Null;
+        job["startedAt"] = Value::Null;
+    }
 
     persist(&app.job_dir, job)
         .map_err(|_| (500, "Failed saving retry job state.".into()))?;
-    cleanup_job_partial_dir(&app.data_dir, id);
+    if !resume_partial {
+        cleanup_job_partial_dir(&app.data_dir, id);
+    }
     let payload = public_job(job, &app.output_dir());
+    drop(jobs);
+    if !headers.is_empty() {
+        app.session_headers
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), headers.clone());
+    }
     let run_id = app.alloc_run_id();
     let task = PendingTask {
         job_id: id.to_owned(),
@@ -2250,26 +2507,34 @@ fn prepare_retry_task(app: &App, id: &str) -> Result<(PendingTask, Value), (u16,
             file_name,
             output_dir,
             browser_headers: headers,
-            prior_elapsed_ms: 0,
+            prior_elapsed_ms,
             clip,
             subtitles,
         },
         control: RunControl::new(),
     };
-    Ok((task, payload))
+    Ok((task, payload, resume_partial))
 }
 
-fn retry_job(stream: &mut TcpStream, id: &str, app: &Arc<App>) -> std::io::Result<()> {
-    let (task, mut payload) = match prepare_retry_task(app, id) {
-        Ok(res) => res,
-        Err((status, msg)) => return response(stream, status, json!({"error": msg})),
-    };
+fn retry_job(
+    stream: &mut TcpStream,
+    id: &str,
+    req_payload: &Value,
+    app: &Arc<App>,
+) -> std::io::Result<()> {
+    let fresh = req_payload["fresh"].as_bool().unwrap_or(false);
+    let incoming_headers = browser_headers(req_payload);
+    let (task, mut payload, resume_partial) =
+        match prepare_retry_task_with_options(app, id, fresh, incoming_headers) {
+            Ok(res) => res,
+            Err((status, msg)) => return response(stream, status, json!({"error": msg})),
+        };
     let route = if task.params.use_proxy {
         "proxy"
     } else {
         "direct"
     };
-    println!("[job {id}] retry queued (route={route})");
+    println!("[job {id}] retry queued (route={route}, resume_partial={resume_partial})");
     app.notify_jobs();
     enqueue_task(app, task);
     if let Some(latest) = app.jobs.lock().unwrap().get(id) {
@@ -2510,6 +2775,9 @@ fn run_download(task: PendingTask, app: Arc<App>) {
     let speed_limit_kbps = app.settings.read().unwrap().speed_limit_kbps;
     let browser_headers = params.browser_headers;
     let partial_dir = job_partial_dir(&app.data_dir, &id);
+    let host_key = host_group_key(&params.url);
+    let (_same_host_active, host_limiter) =
+        register_active_host(&app, run_id, &host_key, params.concurrency);
     let outcome: RunOutcome = match (|| -> Result<intclip_hls::DownloadResult, RunOutcome> {
         let ctx = context(&app, proxy, params.concurrency).map_err(RunOutcome::Failed)?;
         let client = request_client(&app, proxy, 15).map_err(RunOutcome::Failed)?;
@@ -2563,6 +2831,11 @@ fn run_download(task: PendingTask, app: Arc<App>) {
         let _ = fs::create_dir_all(&target_output_dir);
         let out = target_output_dir.join(&params.file_name);
         if params.source_type == "web" {
+            wait_web_host_stagger(&app, &host_key, &cancel, &pause, &id, run_id)?;
+            let web_concurrency = effective_web_concurrency(
+                params.concurrency,
+                active_host_count(&app, &host_key),
+            );
             let proxy_url = if proxy {
                 app.effective_proxy_url().map_err(RunOutcome::Failed)?
             } else {
@@ -2574,7 +2847,7 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                 &params.url,
                 &out,
                 params.quality_id.as_deref(),
-                params.concurrency,
+                web_concurrency,
                 speed_limit_kbps,
                 proxy,
                 proxy_url.as_deref(),
@@ -2687,12 +2960,13 @@ fn run_download(task: PendingTask, app: Arc<App>) {
         let last_phase_emit = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(1)));
         let last_phase_log = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(10)));
         HlsAdapter
-            .download_to_resumable_with_phase(
+            .download_to_resumable_with_phase_and_limiter(
                 &req,
                 &ctx,
                 &cancel,
                 &pause,
                 &browser_headers,
+                Some(host_limiter),
                 Arc::new({
                     let app = Arc::clone(&app);
                     let id = id.clone();
@@ -4743,5 +5017,138 @@ mod tests {
         assert_eq!(started1.as_ref().map(|(id, _)| id.as_str()), Some("pl-job-1"));
         assert_eq!(started2.as_ref().map(|(id, _)| id.as_str()), Some("pl-job-2"));
         assert!(started3.is_none(), "scheduler must cap active jobs at max_concurrent_jobs=2");
+    }
+
+    #[test]
+    fn retry_failed_job_preserves_partial_checkpoint_and_progress() {
+        let root = temp_engine_dir("retry-resume-partial");
+        let app = test_app(&root, 2);
+
+        let job_id = "99999-111";
+        let partial_dir = job_partial_dir(&app.data_dir, job_id);
+        fs::create_dir_all(&partial_dir).unwrap();
+        fs::write(partial_dir.join("checkpoint.json"), b"{\"schemaVersion\":1}").unwrap();
+        fs::write(partial_dir.join("video-00000000.segment"), b"segment-data").unwrap();
+
+        let failed_job = json!({
+            "id": job_id,
+            "schemaVersion": 1,
+            "sourceType": "hls",
+            "status": "error",
+            "phase": "error",
+            "progress": 45,
+            "downloadedBytes": 500_000,
+            "completedSegments": 45,
+            "totalSegments": 100,
+            "elapsedMs": 12_000,
+            "fileName": "episode.mp4",
+            "outputName": "episode",
+            "createdAt": 1000,
+            "updatedAt": 2000,
+            "finishedAt": 2000,
+            "error": "Segmen gagal setelah 7 percobaan: HTTP request failed (status 429).",
+            "sourceUrl": "https://s11sg150.u9gbsaiobg.com/hls/abc/master.m3u8",
+            "selectedQualityId": "6",
+            "concurrency": 8,
+            "useProxy": false
+        });
+        persist(&app.job_dir, &failed_job).unwrap();
+        app.jobs.lock().unwrap().insert(job_id.into(), failed_job);
+
+        // Default retry on a failed job preserves partial checkpoint and progress.
+        let (task, retried) = prepare_retry_task(&app, job_id).unwrap();
+        assert!(partial_dir.join("checkpoint.json").is_file());
+        assert!(partial_dir.join("video-00000000.segment").is_file());
+        assert_eq!(retried["status"], "queued");
+        assert_eq!(retried["progress"], 45);
+        assert_eq!(retried["downloadedBytes"], 500_000);
+        assert_eq!(retried["completedSegments"], 45);
+        assert_eq!(retried["totalSegments"], 100);
+        assert_eq!(retried["fileName"], "episode.mp4");
+        assert_eq!(task.params.prior_elapsed_ms, 12_000);
+
+        // Explicit fresh=true retry wipes partial dir and resets progress to 0.
+        app.jobs.lock().unwrap().get_mut(job_id).unwrap()["status"] = json!("error");
+        release_job_reservation(&app, job_id);
+        let (fresh_task, fresh_retried, resume_partial) =
+            prepare_retry_task_with_options(&app, job_id, true, HashMap::new()).unwrap();
+        assert!(!resume_partial);
+        assert!(!partial_dir.exists());
+        assert_eq!(fresh_retried["progress"], 0);
+        assert_eq!(fresh_retried["downloadedBytes"], 0);
+        assert_eq!(fresh_retried["completedSegments"], 0);
+        assert_eq!(fresh_task.params.prior_elapsed_ms, 0);
+
+        // Cancelled job retry always starts fresh even if stray partial files exist.
+        fs::create_dir_all(&partial_dir).unwrap();
+        fs::write(partial_dir.join("checkpoint.json"), b"{\"schemaVersion\":1}").unwrap();
+        {
+            let mut jobs = app.jobs.lock().unwrap();
+            let job = jobs.get_mut(job_id).unwrap();
+            job["status"] = json!("cancelled");
+            job["progress"] = json!(30);
+        }
+        release_job_reservation(&app, job_id);
+        let (cancel_task, cancel_retried, cancel_resumed) =
+            prepare_retry_task_with_options(&app, job_id, false, HashMap::new()).unwrap();
+        assert!(!cancel_resumed);
+        assert!(!partial_dir.exists());
+        assert_eq!(cancel_retried["progress"], 0);
+        assert_eq!(cancel_task.params.prior_elapsed_ms, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_grouping_concurrency_budget_and_web_stagger() {
+        assert_eq!(
+            host_group_key("https://s11sg150.u9gbsaiobg.com/hls/a/master.m3u8"),
+            "u9gbsaiobg.com"
+        );
+        assert_eq!(
+            host_group_key("https://s12sg151.u9gbsaiobg.com/hls/b/master.m3u8"),
+            "u9gbsaiobg.com"
+        );
+        assert_eq!(host_group_key("https://youtu.be/abc123"), "youtube.com");
+        assert_eq!(
+            host_group_key("https://www.youtube.com/watch?v=abc123"),
+            "youtube.com"
+        );
+        assert_eq!(
+            host_group_key("https://m.youtube.com/watch?v=xyz"),
+            "youtube.com"
+        );
+        assert_eq!(host_group_key("https://cdn.example.co.id/stream.m3u8"), "example.co.id");
+        assert_eq!(host_group_key("http://127.0.0.1:8080/media.m3u8"), "127.0.0.1");
+
+        let root = temp_engine_dir("host-budget");
+        let app = test_app(&root, 4);
+
+        let (count1, lim1) = register_active_host(&app, 1, "u9gbsaiobg.com", 12);
+        assert_eq!(count1, 1);
+        assert_eq!(lim1.max_concurrency(), 12);
+
+        let (count2, lim2) = register_active_host(&app, 2, "u9gbsaiobg.com", 8);
+        assert_eq!(count2, 2);
+        assert!(Arc::ptr_eq(&lim1, &lim2));
+        assert_eq!(lim1.max_concurrency(), MULTI_JOB_SAME_HOST_CAP);
+
+        unregister_active_host(&app, 2);
+        assert_eq!(lim1.max_concurrency(), 12);
+        unregister_active_host(&app, 1);
+
+        assert_eq!(effective_web_concurrency(8, 1), 8);
+        assert_eq!(effective_web_concurrency(8, 2), 4);
+        assert_eq!(effective_web_concurrency(8, 4), 2);
+        assert_eq!(effective_web_concurrency(4, 4), 1);
+
+        let d1 = reserve_web_host_stagger_delay(&app, "youtube.com", Duration::from_millis(500));
+        let d2 = reserve_web_host_stagger_delay(&app, "youtube.com", Duration::from_millis(500));
+        let d3 = reserve_web_host_stagger_delay(&app, "youtube.com", Duration::from_millis(500));
+        assert!(d1.is_zero());
+        assert!(d2 >= Duration::from_millis(400) && d2 <= Duration::from_millis(550));
+        assert!(d3 >= Duration::from_millis(900) && d3 <= Duration::from_millis(1050));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -35,9 +35,22 @@
     return clean(video?.getAttribute("title") || video?.getAttribute("aria-label"));
   };
 
+  const findBestVideo = () => {
+    const videos = [...document.querySelectorAll("video")].filter(isPlayableVideo);
+    return videos.find(v => !v.paused && !v.ended) || videos[0] || null;
+  };
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message?.type === "GET_VIDEO_TIME") {
+      const video = findBestVideo();
+      if (!video) return;
+      const currentTime = Number.isFinite(video.currentTime) && video.currentTime >= 0 ? video.currentTime : null;
+      const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null;
+      sendResponse({ currentTime, duration });
+      return;
+    }
     if (message?.type !== "GET_VIDEO_INFO") return;
-    const video = [...document.querySelectorAll("video")].find(isPlayableVideo) || null;
+    const video = findBestVideo();
     // Let the top frame or a frame that actually hosts a playable <video> answer first.
     if (window !== window.top && !video) return;
     const title = extractPageTitle(video);
@@ -54,7 +67,9 @@
         videoFrame = canvas.toDataURL("image/jpeg", 0.72);
       } catch { /* Cross-origin media may prevent canvas capture; use the playlist sample instead. */ }
     }
-    sendResponse({ hasVideo: Boolean(video), title, poster, videoFrame });
+    const currentTime = video && Number.isFinite(video.currentTime) && video.currentTime >= 0 ? video.currentTime : null;
+    const duration = video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null;
+    sendResponse({ hasVideo: Boolean(video), title, poster, videoFrame, currentTime, duration });
   });
 
   function attach(video) {

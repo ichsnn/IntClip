@@ -2845,7 +2845,7 @@ async function checkAppUpdate(silent = false) {
       if (!silent) {
         feedback.classList.remove("error");
         feedback.classList.add("ok");
-        feedback.textContent = `You are running the latest version (v${info.currentVersion || "0.3.0"}).`;
+        feedback.textContent = `You are running the latest version (v${info.currentVersion || "0.3.1"}).`;
         feedback.hidden = false;
       }
     }
