@@ -104,6 +104,55 @@
         </div>
       </header>
 
+      <div id="update-banners" class="update-banners" role="region" aria-label="Available updates" hidden>
+        <div id="app-update-banner" class="update-banner update-banner--app" hidden>
+          <div class="update-banner-main">
+            <span class="update-banner-icon" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3v12m0 0-4-4m4 4 4-4"/>
+                <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+              </svg>
+            </span>
+            <div class="update-banner-text">
+              <strong id="app-update-banner-title" class="update-banner-title"></strong>
+              <span id="app-update-banner-desc" class="update-banner-desc"></span>
+            </div>
+          </div>
+          <div class="update-banner-actions">
+            <button id="app-update-banner-notes" class="subtle-btn compact-btn" type="button" hidden>Release notes</button>
+            <button id="app-update-banner-action" class="primary compact-btn" type="button">Update now</button>
+            <button id="app-update-banner-dismiss" class="icon-button update-banner-dismiss" type="button" title="Dismiss" aria-label="Dismiss app update banner">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+                <path d="M18 6 6 18M6 6l12 12"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="tools-update-banner" class="update-banner update-banner--tools" hidden>
+          <div class="update-banner-main">
+            <span class="update-banner-icon" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>
+              </svg>
+            </span>
+            <div class="update-banner-text">
+              <strong id="tools-update-banner-title" class="update-banner-title"></strong>
+              <span id="tools-update-banner-desc" class="update-banner-desc"></span>
+            </div>
+          </div>
+          <div class="update-banner-actions">
+            <button id="tools-update-banner-settings" class="subtle-btn compact-btn" type="button">Engine &amp; Tools</button>
+            <button id="tools-update-banner-action" class="primary compact-btn" type="button">Update tools</button>
+            <button id="tools-update-banner-dismiss" class="icon-button update-banner-dismiss" type="button" title="Dismiss" aria-label="Dismiss media tools update banner">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+                <path d="M18 6 6 18M6 6l12 12"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
       <main id="downloads-view" class="list-pane" aria-label="Downloads and history">
         <div id="list-header" class="list-header">
           <div class="check-cell">
@@ -179,6 +228,7 @@
                   <path d="M9 9h6v6H9zM9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/>
                 </svg>
                 <span>Engine &amp; Tools</span>
+                <span id="sidebar-engine-dot" class="nav-dot" hidden aria-hidden="true"></span>
               </button>
               <button class="settings-nav-item" type="button" data-settings-tab="updates">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -447,7 +497,10 @@
               </div>
 
               <div class="settings-section">
-                <h3 class="settings-section-title">Media Tools</h3>
+                <div class="settings-section-head">
+                  <h3 class="settings-section-title">Media Tools</h3>
+                  <button id="setting-check-tools-update" class="compact-btn" type="button">Check updates</button>
+                </div>
                 <dl class="settings-info">
                   <div class="settings-info-row">
                     <dt>FFmpeg</dt>
@@ -464,6 +517,7 @@
                     </dd>
                   </div>
                 </dl>
+                <p id="setting-tools-update-feedback" class="settings-feedback" role="status" hidden></p>
 
                 <p id="setting-ffmpeg-note" class="info-banner" hidden>
                   FFmpeg was not found. Click <strong>Install FFmpeg</strong> to download managed <code>ffmpeg.exe</code> and <code>ffprobe.exe</code> into <code>&lt;data_dir&gt;\bin\</code>, or install it on <code>PATH</code> / set <code>FFMPEG_PATH</code> to enable MP4 remuxing and thumbnails.
@@ -502,7 +556,7 @@
                 <dl class="settings-info">
                   <div class="settings-info-row">
                     <dt>Current version</dt>
-                    <dd id="setting-app-version" class="mono-dd">v0.3.3</dd>
+                    <dd id="setting-app-version" class="mono-dd">v0.3.4</dd>
                   </div>
                   <div class="settings-info-row">
                     <dt>Status</dt>
@@ -673,9 +727,28 @@
         <button id="add-fetch" type="submit">Fetch</button>
       </form>
 
-      <div id="add-loading" class="add-loading" role="status" hidden>
-        <span class="loading-spinner" aria-hidden="true"></span>
-        <span>Fetching stream information…</span>
+      <div id="add-loading" class="add-loading" role="status" aria-busy="true" hidden>
+        <span class="sr-only">Fetching stream information…</span>
+        <div class="add-stream-card add-skeleton-card" aria-hidden="true">
+          <div class="add-thumbnail skeleton"></div>
+          <div class="add-stream-meta add-skeleton-meta">
+            <div class="add-host-row">
+              <span class="skeleton-line skeleton-host skeleton"></span>
+              <span class="skeleton-pill skeleton"></span>
+            </div>
+            <span class="skeleton-line skeleton-summary skeleton"></span>
+          </div>
+        </div>
+        <div class="add-skeleton-fields" aria-hidden="true">
+          <div class="add-skeleton-field">
+            <span class="skeleton-line skeleton-label skeleton"></span>
+            <div class="skeleton-input skeleton"></div>
+          </div>
+          <div class="add-skeleton-field">
+            <span class="skeleton-line skeleton-label skeleton-label--short skeleton"></span>
+            <div class="skeleton-input skeleton"></div>
+          </div>
+        </div>
       </div>
 
       <div id="add-preview" class="add-preview" hidden>
@@ -686,7 +759,10 @@
             </svg>
           </div>
           <div class="add-stream-meta">
-            <span id="add-host" class="add-host"></span>
+            <div class="add-host-row">
+              <span id="add-host" class="add-host"></span>
+              <span id="add-engine-badge" class="engine-badge" hidden></span>
+            </div>
             <span id="add-quality-summary" class="add-quality-summary"></span>
           </div>
         </div>

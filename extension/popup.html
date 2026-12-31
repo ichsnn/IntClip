@@ -10,6 +10,7 @@
     <div class="brand"><h1>IntClip</h1></div>
     <span id="connection" class="connection" title="Connecting to local engine…">Connecting…</span>
     <button id="refreshStreams" class="icon-button" title="Refresh streams" aria-label="Refresh"><span id="refreshIcon" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg></span></button>
+    <button id="openSettings" class="icon-button" title="Settings" aria-label="Settings"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
   </header>
 
   <div id="updateBanner" class="update-banner hidden" role="status">
@@ -20,23 +21,31 @@
     </div>
   </div>
 
-  <section id="homeView">
-    <div class="section-title"><strong>Streams</strong><span id="detectState">Scanning this tab</span></div>
-    <div id="streamList" class="stream-list"><p class="empty">Looking for HLS playlists on this page…</p></div>
-    <div class="section-title jobs-heading"><strong>Downloads</strong><span id="jobCount">0</span></div>
-    <div id="jobList" class="job-list"><p class="empty">Your downloads will appear here.</p></div>
-  </section>
+  <nav id="popupTabs" class="popup-tabs" role="tablist" aria-label="Popup views">
+    <button id="tabStreams" class="popup-tab active" type="button" role="tab" aria-selected="true" data-tab="streams"><span>Streams</span><span id="streamCount" class="tab-badge hidden">0</span></button>
+    <button id="tabDownloads" class="popup-tab" type="button" role="tab" aria-selected="false" data-tab="downloads"><span>Downloads</span><span id="jobCount" class="tab-badge hidden">0</span></button>
+    <button id="tabHistory" class="popup-tab" type="button" role="tab" aria-selected="false" data-tab="history"><span>History</span><span id="historyTabCount" class="tab-badge hidden">0</span></button>
+  </nav>
+  <span id="detectState" class="sr-only" aria-live="polite">Scanning this tab</span>
 
-  <section id="historyView" class="hidden">
-    <div class="view-head">
-      <button id="historyBack" class="back-button" aria-label="Back"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button>
-      <div><strong>Download history</strong><span id="historyCount">0 completed</span></div>
-      <button id="clearHistory" class="remove-button">Clear history</button>
-    </div>
-    <div id="historyList" class="job-list"><p class="empty">Completed downloads will appear here.</p></div>
-  </section>
+  <div id="popupBody" class="popup-body">
+    <section id="streamsView" role="tabpanel" aria-labelledby="tabStreams">
+      <div id="streamList" class="stream-list"><p class="empty">Looking for HLS playlists on this page…</p></div>
+    </section>
 
-  <section id="settingsView" class="hidden">
+    <section id="downloadsView" class="hidden" role="tabpanel" aria-labelledby="tabDownloads">
+      <div id="jobList" class="job-list"><p class="empty">No active downloads.</p></div>
+    </section>
+
+    <section id="historyView" class="hidden" role="tabpanel" aria-labelledby="tabHistory">
+      <div id="historyBar" class="history-bar hidden">
+        <span id="historyCount">0 completed</span>
+        <button id="clearHistory" class="remove-button" type="button">Clear history</button>
+      </div>
+      <div id="historyList" class="job-list"><p class="empty">Completed downloads will appear here.</p></div>
+    </section>
+
+    <section id="settingsView" class="hidden">
     <div class="view-head"><button id="backHome" class="back-button" aria-label="Back"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button><div><strong>Download settings</strong><span>Choose how downloads connect</span></div></div>
     <div class="settings-card">
       <label for="workers">Parallel workers</label>
@@ -56,7 +65,7 @@
       <div class="update-head">
         <div>
           <span class="muted">Extension version</span>
-          <strong id="extUpdateVersion">v0.3.3</strong>
+          <strong id="extUpdateVersion">v0.3.4</strong>
         </div>
         <span id="extUpdateStatus" class="update-pill">Not checked</span>
       </div>
@@ -67,7 +76,16 @@
       <label class="session-option"><input id="autoCheckExtUpdates" type="checkbox"> Automatically check for updates</label>
       <p class="settings-note">Store/CRX builds auto-update in the background. Unpacked installs can download <code>IntClip-extension.zip</code> and click Reload in extensions.</p>
     </div>
-  </section>
+    </section>
+  </div>
+
+  <button id="activeDownloadBar" class="active-dl-bar hidden" type="button" title="Open Downloads">
+    <span id="activeDlDot" class="active-dl-dot" aria-hidden="true"></span>
+    <span id="activeDlTitle" class="active-dl-title"></span>
+    <span id="activeDlMeta" class="active-dl-meta"></span>
+    <svg class="active-dl-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+    <span class="active-dl-track" aria-hidden="true"><span id="activeDlFill" class="active-dl-fill"></span></span>
+  </button>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"><span id="toastText"></span><button id="toastHistory">History</button></div>
   <dialog id="removeDialog" class="remove-dialog" aria-labelledby="removeDialogTitle">
@@ -78,5 +96,5 @@
       <div class="dialog-actions"><button class="dialog-cancel" value="cancel">Cancel</button><button class="dialog-remove" value="remove">Remove</button></div>
     </form>
   </dialog>
-  <footer><span id="footerStatus"></span><div class="footer-actions"><button id="openHistory" class="footer-button">History</button><button id="openSettings" class="settings-button" title="Settings" aria-label="Settings"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button></div></footer>
+  <footer><span id="footerStatus"></span></footer>
 </main><script src="popup.js"></script></body></html>

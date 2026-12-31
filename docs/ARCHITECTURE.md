@@ -65,6 +65,15 @@ All routes are served on `http://127.0.0.1:8787`.
 | `GET /jobs/:id/file` | Serve a completed MP4, M4A, or MP3 file |
 | `DELETE /jobs/:id` | Remove terminal metadata; `?deleteFile=1` also deletes the media file |
 
+## HLS Stream Detection, Header Scoping & Resiliency
+
+- **MIME-first HLS detection & routing**: `extension/background.js` detects HLS playlists via `Content-Type` (`application/vnd.apple.mpegurl` / `mpegurl`) in addition to `.m3u8` URL patterns so extensionless or `.json`-disguised manifests route to Native HLS, and `intclip-engine` preserves explicit `sourceType: "hls"` rather than falling back to `yt-dlp`.
+- **Master/variant deduplication**: `inspect_hls_text` exposes both bare and parent-query-inherited `variantUrls` so the extension popup collapses master, video, and audio playlist entries into a single stream card.
+- **Disguised unencrypted payload handling**: `detect_segment_payload_offset` handles unencrypted MPEG-TS and fMP4 (`#EXT-X-MAP`, `styp`/`sidx`/`moof`/`moov`) payloads regardless of disguised segment file extensions (e.g., `.jpg`, `.webp`, `.html`, `.js`, `.css`), while `#EXT-X-KEY` encrypted and DRM-protected streams remain strictly rejected.
+- **Signed query-token inheritance**: `with_inherited_query` inherits the parent playlist's query string onto bare child playlists, init segments, media segments, subtitles, and preview probes upon `401`/`403` without overwriting existing query parameters. When child playlist resolution already requires inheritance (`inherited_query_used`), segment workers enable inherited queries immediately from segment 0 (zero untokenized startup burst), and untokenized fallback attempts fast-fail on `401`/`403`. `manifest_checksum` hashes raw playlist URIs so pause/resume checkpoints remain valid across token refreshes.
+- **Origin-safe cross-CDN header propagation & LRU pinning**: `headers_for_hls_request` propagates only non-credential headers (`Referer`, `Origin`, `User-Agent`) from the playlist origin to rotating CDN segment origins and never leaks `Cookie` or `Authorization` across origins. `extension/background.js` pins active stream origins (`getStreamOrigins` + `evictOriginHeaders`, cap 24, prioritized first in `GET_STREAMS`) and `intclip-engine` parses up to 32 origin entries so rotating segment hosts cannot evict playlist headers.
+- **Adaptive rate-limit recovery & `X-Auth-Reason` diagnostics**: `HostRateController` handles `429`, `503 + Retry-After`, and `401`/`403` responses carrying `Retry-After` or rate-limit/burst `X-Auth-Reason` headers by halving concurrency and backing off automatically; non-rate-limit rejections surface sanitized `X-Auth-Reason` diagnostics (max 64 ASCII chars) without leaking source URLs or credentials.
+
 ## Local API security
 
 - Binds strictly to `127.0.0.1` and validates loopback `Host`.

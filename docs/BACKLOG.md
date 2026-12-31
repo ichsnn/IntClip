@@ -106,14 +106,20 @@ Bring IntClip's fast, local, privacy-first media downloader experience to **Andr
 1. **Shared Rust core & in-process engine refactor**
    - On mobile, spawning a standalone `intclip-engine` executable over loopback is fragile (Android SELinux / W^X) or prohibited (iOS forbids `fork`/`exec` subprocesses).
    - Refactor shared job state, scheduler (`FifoQueue`), checkpointing, and orchestration out of `crates/intclip-engine/src/main.rs` into a reusable library crate (`intclip-engine` lib) with platform-agnostic traits (`SecretStore`, `MediaStorage`, `MuxerBackend`, `BackgroundHost`) so Android and future iOS embed the exact same engine **in-process**.
-2. **UI shell options**
-   - **Option A — Tauri v2 Mobile (`tauri android` & future `tauri ios`) *(Recommended for iOS flexibility)***: Single shared dark-first HTML/CSS/JS UI adapted into a mobile-first responsive layout (bottom navigation bar, touch-friendly cards/groups, swipe actions), with OS-specific capabilities isolated in thin Kotlin/Swift Tauri plugins.
-   - **Option B — Native Kotlin/Compose (+ SwiftUI for iOS) + Rust FFI (`UniFFI`)**: Best native platform ergonomics for Foreground Services, `MediaStore`/Photos, and battery behavior, at the cost of maintaining separate Android and iOS UI codebases.
+2. **Chosen UI shell: Tauri v2 Mobile (WebView + Rust)**
+   - Reuse IntClip's existing Tauri v2 + lightweight vanilla HTML/CSS/JS stack (`tauri android` first, `tauri ios` later) for fastest time-to-ship across Desktop, Android, and iOS, isolating OS-specific features in thin Kotlin/Swift Tauri plugins (with throttled progress updates and lazy thumbnails to keep scrolling smooth).
+   - Future upgrade path without rewriting Rust core: **Flutter + `flutter_rust_bridge`** (zero WebView, single mobile codebase) or Native Kotlin/Compose + SwiftUI (`UniFFI`), enabled cleanly by the M5 `intclip-engine` library refactor.
 3. **Background downloads via Android Foreground Service**
    - Run active downloads inside an Android **Foreground Service** (`foregroundServiceType="dataSync"`) with a live progress notification (speed, percentage, Pause/Cancel actions) so downloads continue reliably when the app is backgrounded or the screen turns off.
-4. **Mobile URL capture (replaces browser extension)**
-   - Register Android **Share Sheet** intent (`ACTION_SEND` for `text/plain`) so users can tap **Share → IntClip** from Chrome, Firefox, YouTube, or other apps to open the Add / Playlist / Clip dialog prefilled.
-   - Optional manual paste / opt-in clipboard prompt inside the app.
+4. **Mobile URL capture & privacy-first media browser (replaces browser extension)**
+   - **Share Sheet (`ACTION_SEND`)**: Register Android Share Sheet intent for `text/plain` so users can tap **Share → IntClip** from Chrome, Firefox, YouTube, or other apps to open Add / Playlist / Clip prefilled, plus manual paste / opt-in clipboard prompt.
+   - **Built-in Privacy-First Media Browser (Anti-Tracking, Anti-Ads & Stream Sniffer)**: Lightweight media browser tab (address bar, basic navigation, simple tabs, 1-tap **Burn / Clear Session**—not a full daily browser) running in a **separate isolated WebView** with **zero Tauri IPC / engine-token access**:
+     - Detects authorized unencrypted `.m3u8` / direct media streams via Android `WebViewClient.shouldInterceptRequest` and iOS `WKUserScript`.
+     - **Anti-tracking & Anti-ads (Shields — default ON, local, zero telemetry)**:
+       - Network blocking via local `EasyList` + `EasyPrivacy` (`adblock-rust` in Android `shouldInterceptRequest`, native `WKContentRuleList` on iOS — zero cloud lookup).
+       - Cosmetic CSS hiding for leftover ad banners, sticky ads, and overlays.
+       - Pop-up, fake-play pop-under, and external ad-redirect (`intent://` / `market://`) blocking (`onCreateWindow` / `shouldOverrideUrlLoading` on Android; `WKUIDelegate` / `WKNavigationDelegate` on iOS).
+       - Per-site Shields toggle + blocked counter, ephemeral session by default (`WKWebsiteDataStore.nonPersistent()`, 3rd-party cookies off, Safe Browsing telemetry off, auto-wipe on exit/Burn), tracking query-param stripping (`utm_*`, `fbclid`, `gclid`, etc.), blank start page, WebRTC IP-leak guard, and fail-closed WebView proxy (`ProxyController` / iOS 17+ `proxyConfigurations`).
 5. **Media remuxing (`FFmpeg` / `MediaMuxer`) & `yt-dlp` on Android**
    - Android 10+ blocks executing binaries downloaded into writable app storage (`W^X` / `noexec`); native binaries must be packaged as `jniLibs/<abi>/lib*.so` or linked natively.
    - **Phase 1 (MVP)**: Pure-Rust parallel HLS (`intclip-hls`) + direct HTTP downloads using Android's built-in `MediaMuxer` (or bundled lightweight FFmpeg native libs) for MP4/M4A remuxing, plus pause/resume checkpoints and fail-closed HTTP/SOCKS5 proxy support.
@@ -125,13 +131,14 @@ Bring IntClip's fast, local, privacy-first media downloader experience to **Andr
    - Build signed release APKs (`arm64-v8a` + universal) via GitHub Actions and publish directly on **GitHub Releases** alongside `SHA256SUMS.txt`, with an in-app GitHub Release update checker.
 8. **iOS expansion readiness (post-Android)**
    - **Zero-subprocess core**: Because iOS forbids spawning external CLI binaries (`yt-dlp` / `ffmpeg` processes) or downloading executable binaries at runtime, keep pure-Rust HLS/Direct HTTP independent and abstract remuxing behind `MuxerBackend` (`AVFoundation` via Swift plugin or statically linked FFmpeg `libav*`).
-   - **iOS plugin mappings**: Map the same Tauri/FFI plugin boundaries to **iOS Keychain** (`SecretStore`), **Share Extension + App Groups** (URL capture), **Files / Photos export** (`MediaStorage`), and `URLSession` background tasks / `BGProcessingTask` (`BackgroundHost`).
+   - **iOS plugin mappings**: Map the same Tauri mobile plugin boundaries to matching Swift plugins for **iOS Keychain** (`SecretStore`), **Share Extension + App Groups** (URL capture), **Files / Photos export** (`MediaStorage`), `URLSession` background tasks / `BGProcessingTask` (`BackgroundHost`), and `WKWebView` (`WKUserScript` stream detection + `WKContentRuleList` ad/tracker blocking + `WKUIDelegate`/`WKNavigationDelegate` pop-up/redirect blocking + `WKWebsiteDataStore.nonPersistent()` / iOS 17+ `proxyConfigurations`).
    - **Build & distribution**: Requires macOS + Xcode (e.g., GitHub Actions `macos-latest`) and Apple signing (TestFlight / signed IPA sideloading first; App Store review remains deferred).
 
 ---
 
 ## Other Future Ideas (Nice-to-Have / Later)
 
+- **External Standalone Subtitle Capture (`text/vtt`) & Extension Subtitle Picker**: Detect standalone `text/vtt` subtitle requests loaded outside HLS `#EXT-X-MEDIA:TYPE=SUBTITLES` manifests and expose subtitle download/embed options in the browser extension popup.
 - **Visual Clip Scrubber & Lightweight In-App Preview**: Timeline range slider for `Start`/`End` clip trimming and quick preview inside the Details panel.
 - **Export / Import Queue & Settings**: Backup/restore URL lists, presets, and history (excluding proxy credentials) as `.json` / `.txt`.
 - **Localization (i18n: EN / ID) & Theme Options**: Consistent English/Indonesian UI & engine error messages, plus Light / Dark / System theme support.

@@ -890,7 +890,21 @@ fn build_ytdlp_download_args(
 
 const MAX_YTDLP_TRANSIENT_ATTEMPTS: usize = 3;
 
+pub fn is_ffmpeg_section_http_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("ffmpeg exited with code 3436169992")
+        || lower.contains("ffmpeg exited with code -858797304")
+        || lower.contains("ffmpeg exited with code 3436169993")
+        || lower.contains("ffmpeg exited with code 3436169996")
+        || lower.contains("ffmpeg exited with code 3436169997")
+        || (lower.contains("ffmpeg")
+            && (lower.contains("403 forbidden") || lower.contains("http error 403")))
+}
+
 pub fn is_retryable_ytdlp_error(error: &str) -> bool {
+    if is_ffmpeg_section_http_error(error) {
+        return true;
+    }
     let lower = error.to_ascii_lowercase();
     if lower.contains("http error 429") || lower.contains("too many requests") {
         return true;
@@ -927,6 +941,114 @@ fn sleep_interruptible(
         thread::sleep(remaining.min(Duration::from_millis(100)));
     }
     Ok(())
+}
+
+fn build_local_trim_ffmpeg_args(
+    src: &Path,
+    dst: &Path,
+    clip: &ClipRange,
+    output_format: OutputFormat,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = ["-y", "-hide_banner", "-loglevel", "error"]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+    if let Some(start) = clip.start_seconds.filter(|s| *s > 0.0) {
+        args.push("-ss".into());
+        args.push(format!("{start:.3}").into());
+    }
+    args.push("-i".into());
+    args.push(src.as_os_str().to_owned());
+    if let Some(end) = clip.end_seconds {
+        let start = clip.start_seconds.unwrap_or(0.0).max(0.0);
+        let duration = (end - start).max(0.05);
+        args.push("-t".into());
+        args.push(format!("{duration:.3}").into());
+    }
+    match output_format {
+        OutputFormat::Mp4 => {
+            if clip.accurate {
+                args.push("-c:v".into());
+                args.push("libx264".into());
+                args.push("-c:a".into());
+                args.push("aac".into());
+            } else {
+                args.push("-c".into());
+                args.push("copy".into());
+            }
+            args.push("-movflags".into());
+            args.push("+faststart".into());
+        }
+        OutputFormat::M4a => {
+            args.push("-vn".into());
+            args.push("-c:a".into());
+            args.push(if clip.accurate { "aac" } else { "copy" }.into());
+        }
+        OutputFormat::Mp3 => {
+            args.push("-vn".into());
+            if clip.accurate {
+                args.push("-c:a".into());
+                args.push("libmp3lame".into());
+                args.push("-q:a".into());
+                args.push("2".into());
+            } else {
+                args.push("-c:a".into());
+                args.push("copy".into());
+            }
+        }
+    }
+    args.push(dst.as_os_str().to_owned());
+    args
+}
+
+fn trim_local_media_with_ffmpeg(
+    ffmpeg_path: &Path,
+    src: &Path,
+    dst: &Path,
+    clip: &ClipRange,
+    output_format: OutputFormat,
+) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create output folder: {e}"))?;
+    }
+    let args = build_local_trim_ffmpeg_args(src, dst, clip, output_format);
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    hide_window(&mut cmd);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run FFmpeg for clip trimming: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            "FFmpeg clip trimming failed.".to_owned()
+        } else {
+            format!("FFmpeg clip trimming failed: {stderr}")
+        });
+    }
+    Ok(())
+}
+
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let mut killer = Command::new("taskkill");
+        killer
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        hide_window(&mut killer);
+        let _ = killer.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -981,6 +1103,13 @@ pub fn download_ytdlp(
 
     let on_progress = Arc::new(on_progress);
     let last_bytes = Arc::new(Mutex::new(0u64));
+    let active_clip = clip.filter(|c| c.is_active());
+    let mut fallback_local_trim = false;
+    let full_temp_path = if let Some(pdir) = partial_dir {
+        pdir.join(format!("clip-full.{}", output_format.extension()))
+    } else {
+        out_path.with_extension(format!("clipfull.{}", output_format.extension()))
+    };
 
     for attempt in 0..MAX_YTDLP_TRANSIENT_ATTEMPTS {
         let attempt_concurrency = if attempt == 0 {
@@ -988,9 +1117,19 @@ pub fn download_ytdlp(
         } else {
             (concurrency / 2).max(1)
         };
+        let effective_out = if fallback_local_trim {
+            full_temp_path.as_path()
+        } else {
+            out_path
+        };
+        let effective_clip = if fallback_local_trim {
+            None
+        } else {
+            active_clip
+        };
         let args = build_ytdlp_download_args(
             url,
-            out_path,
+            effective_out,
             &selector,
             output_format,
             attempt_concurrency,
@@ -999,7 +1138,7 @@ pub fn download_ytdlp(
             use_proxy,
             proxy_url,
             partial_dir,
-            clip,
+            effective_clip,
             effective_subs.as_ref(),
         )
         .map_err(WebDownloadError::Failed)?;
@@ -1047,8 +1186,7 @@ pub fn download_ytdlp(
 
         let status = loop {
             if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_tree(&mut child);
                 if let Some(h) = stdout_handle {
                     let _ = h.join();
                 }
@@ -1056,14 +1194,14 @@ pub fn download_ytdlp(
                     let _ = h.join();
                 }
                 let _ = std::fs::remove_file(out_path);
+                let _ = std::fs::remove_file(&full_temp_path);
                 if let Some(pdir) = partial_dir {
                     let _ = std::fs::remove_dir_all(pdir);
                 }
                 return Err(WebDownloadError::Cancelled);
             }
             if pause.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_tree(&mut child);
                 if let Some(h) = stdout_handle {
                     let _ = h.join();
                 }
@@ -1077,8 +1215,7 @@ pub fn download_ytdlp(
                 Ok(Some(s)) => break s,
                 Ok(None) => thread::sleep(Duration::from_millis(120)),
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_tree(&mut child);
                     return Err(WebDownloadError::Failed(format!("Failed waiting for yt-dlp: {e}")));
                 }
             }
@@ -1093,6 +1230,7 @@ pub fn download_ytdlp(
 
         if cancel.load(Ordering::Relaxed) {
             let _ = std::fs::remove_file(out_path);
+            let _ = std::fs::remove_file(&full_temp_path);
             if let Some(pdir) = partial_dir {
                 let _ = std::fs::remove_dir_all(pdir);
             }
@@ -1106,13 +1244,19 @@ pub fn download_ytdlp(
             break;
         }
 
-        let _ = std::fs::remove_file(out_path);
+        let _ = std::fs::remove_file(effective_out);
         let cleaned = clean_ytdlp_error(&stderr_text);
+        if !fallback_local_trim && active_clip.is_some() && is_ffmpeg_section_http_error(&stderr_text)
+        {
+            fallback_local_trim = true;
+            continue;
+        }
         if attempt + 1 < MAX_YTDLP_TRANSIENT_ATTEMPTS && is_retryable_ytdlp_error(&cleaned) {
             let backoff = Duration::from_secs(if attempt == 0 { 2 } else { 5 });
             if let Err(stop_err) = sleep_interruptible(backoff, cancel, pause) {
                 if stop_err == WebDownloadError::Cancelled {
                     let _ = std::fs::remove_file(out_path);
+                    let _ = std::fs::remove_file(&full_temp_path);
                     if let Some(pdir) = partial_dir {
                         let _ = std::fs::remove_dir_all(pdir);
                     }
@@ -1122,6 +1266,30 @@ pub fn download_ytdlp(
             continue;
         }
         return Err(WebDownloadError::Failed(cleaned));
+    }
+
+    if fallback_local_trim
+        && let Some(clip_range) = active_clip
+    {
+        let ffmpeg_bin = ffmpeg.as_deref().ok_or_else(|| {
+            WebDownloadError::Failed("FFmpeg is required for clip trimming.".to_owned())
+        })?;
+        on_progress(WebProgress {
+            phase: "remuxing",
+            progress: 95,
+            downloaded_bytes: *last_bytes.lock().unwrap(),
+            total_bytes: 0,
+            speed_bytes_per_sec: 0,
+        });
+        trim_local_media_with_ffmpeg(
+            ffmpeg_bin,
+            &full_temp_path,
+            out_path,
+            clip_range,
+            output_format,
+        )
+        .map_err(WebDownloadError::Failed)?;
+        let _ = std::fs::remove_file(&full_temp_path);
     }
 
     let size_bytes = std::fs::metadata(out_path)
@@ -1323,7 +1491,18 @@ fn clean_ytdlp_error(stderr: &str) -> String {
         .find(|l| l.starts_with("ERROR:"))
         .or_else(|| stderr.lines().map(str::trim).filter(|l| !l.is_empty()).last());
     match line {
-        Some(msg) => msg.trim_start_matches("ERROR:").trim().to_owned(),
+        Some(msg) => {
+            let cleaned = msg.trim_start_matches("ERROR:").trim();
+            let lower = cleaned.to_ascii_lowercase();
+            if lower.contains("ffmpeg exited with code 3436169992")
+                || lower.contains("ffmpeg exited with code -858797304")
+            {
+                "FFmpeg received HTTP 403 Forbidden while fetching the clip section (code 3436169992)."
+                    .to_owned()
+            } else {
+                cleaned.to_owned()
+            }
+        }
         None => "yt-dlp could not extract video information from this URL.".to_owned(),
     }
 }
@@ -2335,5 +2514,78 @@ mod tests {
 
         assert!(parsed.entries[2].unavailable);
         assert_eq!(parsed.entries[2].thumbnail_url, None);
+    }
+
+    #[test]
+    fn ffmpeg_section_http_error_detects_403_exit_code_and_cleans_message() {
+        let stderr = "ERROR: ffmpeg exited with code 3436169992";
+        assert!(is_ffmpeg_section_http_error(stderr));
+        assert!(is_retryable_ytdlp_error(stderr));
+        let cleaned = clean_ytdlp_error(stderr);
+        assert!(cleaned.contains("HTTP 403 Forbidden"));
+        assert!(cleaned.contains("3436169992"));
+    }
+
+    #[test]
+    fn local_trim_ffmpeg_args_support_mp4_fast_accurate_and_audio_formats() {
+        let clip_fast = ClipRange {
+            start_seconds: Some(306.0),
+            end_seconds: Some(1107.0),
+            accurate: false,
+        };
+        let fast_args: Vec<String> = build_local_trim_ffmpeg_args(
+            Path::new("src.mp4"),
+            Path::new("out.mp4"),
+            &clip_fast,
+            OutputFormat::Mp4,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(fast_args.windows(2).any(|w| w == ["-ss", "306.000"]));
+        assert!(fast_args.windows(2).any(|w| w == ["-t", "801.000"]));
+        assert!(fast_args.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(fast_args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+
+        let clip_acc = ClipRange {
+            start_seconds: Some(10.0),
+            end_seconds: Some(25.0),
+            accurate: true,
+        };
+        let acc_args: Vec<String> = build_local_trim_ffmpeg_args(
+            Path::new("src.mp4"),
+            Path::new("out.mp4"),
+            &clip_acc,
+            OutputFormat::Mp4,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(acc_args.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        assert!(acc_args.windows(2).any(|w| w == ["-c:a", "aac"]));
+
+        let m4a_args: Vec<String> = build_local_trim_ffmpeg_args(
+            Path::new("src.m4a"),
+            Path::new("out.m4a"),
+            &clip_fast,
+            OutputFormat::M4a,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(m4a_args.contains(&"-vn".to_owned()));
+        assert!(m4a_args.windows(2).any(|w| w == ["-c:a", "copy"]));
+
+        let mp3_args: Vec<String> = build_local_trim_ffmpeg_args(
+            Path::new("src.mp3"),
+            Path::new("out.mp3"),
+            &clip_acc,
+            OutputFormat::Mp3,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(mp3_args.contains(&"-vn".to_owned()));
+        assert!(mp3_args.windows(2).any(|w| w == ["-c:a", "libmp3lame"]));
     }
 }

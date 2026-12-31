@@ -6,6 +6,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-31
+
+### Added
+- **Direct video detection & resumable download (`intclip-engine`, `extension`, `intclip-desktop`)**:
+  - Added `sourceType: "direct"` (`crates/intclip-engine/src/direct.rs`) for direct HTTP video URLs (`.mp4`, `.webm`, `.m4v`, `.mov`, `.mkv`, and `video/*` responses such as `tapecontent.net` and `googlevideo.com/videoplayback`), with `HEAD` / `Range: bytes=0-0` inspection, IPv4/IPv6 family matching for `&ip=` signed URLs, multi-connection parallel bounded HTTP `Range` chunking (`direct-checkpoint.json`) with automatic single-stream fallback, percent-decoded URL/`Content-Disposition` title extraction, speed limiting, pause/resume/cancel support, and optional FFmpeg clip trimming.
+  - Updated the browser extension (`extension/background.js`, `extension/popup.js`) to detect direct video responses via `webRequest.onHeadersReceived` (filtering out small previews/media segments), forward `sourceType: "direct"` for extensionless direct streams (e.g. `googlevideo.com/videoplayback`) with page-title fallback, capture browser session headers on media requests (including cross-origin iframes), and display direct streams without requiring `yt-dlp`.
+  - Updated `intclip-desktop` (`app.js`) to preserve `"direct"` in Add Download, Batch URLs, Playlist queues, and job details.
+- **Desktop update banners & media tools update checker (`intclip-desktop`)**:
+  - Added `check_media_tools_updates` Tauri command to compare installed `yt-dlp` and `FFmpeg` versions against latest GitHub releases (respecting `YTDLP_PATH`/`FFMPEG_PATH` overrides and skipping non-semver FFmpeg git builds).
+  - Added dismissible update banners on the desktop Downloads view for both IntClip application updates and media tool updates (`yt-dlp`/`FFmpeg`) with live download progress, synced with Settings indicators and a manual **Check updates** button under **Engine & Tools**.
+- **Single-scroll tabbed extension popup & skeleton loading (`extension`, `intclip-desktop`)**:
+  - Redesigned the extension popup into a single-scroll tabbed layout (**Streams** | **Downloads** | **History**) with Settings moved to the header, a compact 1-line clickable active-download strip when viewing other tabs, an auto-hiding idle footer, and a single layout-matched shimmer skeleton card while streams are inspecting (plus matching shimmer skeleton loading in desktop Add Download).
+
+### Fixed
+- **Windows `yt-dlp` Pause/Resume queue stall (`intclip-engine`)**:
+  - Terminated the full `yt-dlp` child process tree via `taskkill /PID <pid> /T /F` on Pause/Cancel so inherited pipes close immediately and resumed jobs dispatch without getting stuck in `Queued`.
+- **YouTube/web clip trimming HTTP 403 (`ffmpeg exited with code 3436169992`) (`intclip-engine`)**:
+  - Detected FFmpeg `AVERROR_HTTP_FORBIDDEN` (`3436169992` / `-858797304`) during `yt-dlp --download-sections` and automatically fell back to native `yt-dlp` download followed by local FFmpeg trimming (`build_local_trim_ffmpeg_args` / `trim_local_media_with_ffmpeg`).
+- **Stream deduplication, UI polish & engine badges (`intclip-engine`, `extension`, `intclip-desktop`)**:
+  - Exposed `isMaster` and `variantUrls` from `/qualities` and tracked HTTP redirects via `webRequest.onBeforeRedirect` (`redirectTarget` / `resolvedUrl`) so duplicate HLS Master+Media cards and redirector+target cards (e.g. `get_video` -> `.mp4?stream=1`) merge into a single stream card.
+  - Added color-coded `Native` vs `yt-dlp` engine badges, `<optgroup>` dropdown headers, cleaner quality copywriting, and a full-width Trim Clip accordion bar with scissors and chevron icons.
+- **Extension popup per-tab state persistence (`extension`)**:
+  - Persisted loaded stream qualities, selected quality, and clip trim draft (`clipStart`, `clipEnd`, `clipAccurate`, `clipOpen`) per tab in `chrome.storage.session` across popup close/focus loss while remaining on the same URL, clearing them on tab navigation, reload, or close and pruning stale stream cards/drafts when switching video resources or iframes on the same page.
+- **HLS `User-Agent` preservation & header propagation (`intclip-engine`, `intclip-hls`, `extension`)**:
+  - Stopped overwriting browser `User-Agent` with `HLS-Parallel-Downloader/1.1` in `fetch_playlist()` and updated `intclip-hls` default `User-Agent` to a standard browser UA with safe cross-origin `User-Agent`-only fallback (keeping cookies/referer/origin strictly origin-scoped).
+  - Forwarded `browserHeadersByOrigin` into HLS thumbnail previews (`preview_with_ffmpeg_and_headers`) and ignored `OPTIONS` CORS preflights in `extension/background.js` `onBeforeSendHeaders`.
+- **Extensionless HLS MIME routing, signed query-token inheritance, cross-CDN headers & `401` rate-limit recovery (`intclip-hls`, `intclip-engine`, `extension`)**:
+  - Preserved explicit `sourceType: "hls"` routing for MIME-detected (`application/vnd.apple.mpegurl`) non-`.m3u8` manifests and exposed parent-query-inherited `variantUrls` in `inspect_hls_text` for master/media popup deduplication.
+  - Added parent-to-child query-token inheritance (`with_inherited_query`, immediate activation via `inherited_query_used`, and fast-fail on untokenized `401`/`403`) across child playlists, `#EXT-X-MAP` init segments, media segments, subtitles, and preview probes while keeping `manifest_checksum` computed on raw URIs.
+  - Propagated only non-credential headers (`Referer`, `Origin`, `User-Agent`) from playlist origins to rotating CDN segment origins (`headers_for_hls_request`, never leaking `Cookie`/`Authorization`), pinned active stream origins against LRU eviction in `extension/background.js`, and raised `browser_headers` origin intake to 32 in `intclip-engine`.
+  - Surfaced sanitized `X-Auth-Reason` diagnostics on HTTP rejections without leaking source URLs and handled `401`/`403` rate-limit/burst responses (`Retry-After` or rate-limit `X-Auth-Reason`) via `HostRateController` adaptive backoff.
+
+### Changed
+- Aligned version `0.3.4` across `Cargo.toml`, `crates/intclip-desktop/Cargo.toml`, `crates/intclip-desktop/tauri.conf.json`, `extension/manifest.json`, UI fallback labels, and `website/index.html`.
+- Documented HLS stream detection, header scoping, and resiliency mechanisms in `docs/ARCHITECTURE.md` and added external standalone `text/vtt` subtitle capture to `docs/BACKLOG.md`.
+
 ## [0.3.3] - 2026-12-31
 
 ### Fixed
@@ -173,7 +209,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Removed
 - Retired the legacy Node.js backend (`server.mjs`, `hls-playlist.mjs`, `job-metadata.mjs`, `package.json`, `test/`) while retaining shared `fixtures/hls/` for Rust tests.
 
-[Unreleased]: https://github.com/ichsnn/IntClip/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/ichsnn/IntClip/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/ichsnn/IntClip/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/ichsnn/IntClip/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/ichsnn/IntClip/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/ichsnn/IntClip/compare/v0.3.0...v0.3.1

@@ -1,5 +1,6 @@
 use intclip_core::{NetworkRoute, OperationContext, RoutingConfig, SourceAdapter, SubtitleMode};
 use intclip_hls::{DownloadRequest, HlsAdapter};
+use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -572,6 +573,196 @@ fn downloads_fmp4_init_and_fragment_and_remuxes_playable_mp4() {
     );
     let result = result.unwrap();
     assert_eq!(server.join().unwrap(), 3);
+    assert_eq!(
+        result.downloaded_bytes,
+        (FMP4_INIT.len() + FMP4_SEGMENT.len()) as u64
+    );
+    assert_playable_mp4(&result.path, false);
+    let _ = std::fs::remove_dir_all(output_dir);
+}
+
+#[test]
+fn downloads_fmp4_hls_with_inherited_query_token_and_playlist_origin_headers() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdn_addr = cdn_listener.local_addr().unwrap();
+    let cdn_base = format!("http://{cdn_addr}");
+    cdn_listener.set_nonblocking(true).unwrap();
+
+    let playlist_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let playlist_addr = playlist_listener.local_addr().unwrap();
+    let playlist_origin = format!("http://{playlist_addr}");
+    playlist_listener.set_nonblocking(true).unwrap();
+
+    let master_body = format!(
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n/v/z1/data-video.json\n"
+    );
+    let media_body = format!(
+        "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:2\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MAP:URI=\"{cdn_base}/cdn/runtime.js\"\n#EXTINF:1,\n{cdn_base}/cdn/photo-1.jpg\n#EXT-X-ENDLIST\n"
+    );
+
+    let parse_req = |stream: &mut std::net::TcpStream| -> (String, HashMap<String, String>) {
+        let mut buf = [0u8; 4096];
+        let len = stream.read(&mut buf).unwrap_or(0);
+        let raw = String::from_utf8_lossy(&buf[..len]);
+        let mut lines = raw.lines();
+        let req_line = lines.next().unwrap_or("");
+        let target = req_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+        let mut hdrs = HashMap::new();
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        (target, hdrs)
+    };
+
+    let write_resp = |stream: &mut std::net::TcpStream, status: &str, ct: &str, body: &[u8]| {
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        stream.write_all(body).unwrap();
+        let _ = stream.flush();
+    };
+
+    let playlist_server = std::thread::spawn(move || {
+        let mut ok_count = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // Expect: 1 master (200), 1 child without query (403), 1 child with inherited query (200)
+        while ok_count < 2 && std::time::Instant::now() < deadline {
+            let Ok((mut stream, _)) = playlist_listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let (target, hdrs) = parse_req(&mut stream);
+            let has_hdrs = hdrs.get("referer").map(String::as_str) == Some("https://z4.idlixku.com/")
+                && hdrs.get("origin").map(String::as_str) == Some("https://z4.idlixku.com")
+                && hdrs.get("user-agent").map(String::as_str) == Some("Mozilla/5.0 IdlixTest/1.0");
+            if !has_hdrs {
+                write_resp(&mut stream, "403 Forbidden", "text/plain", b"missing headers");
+                continue;
+            }
+            match target.as_str() {
+                "/v/z1/config.json?t=signed123&pm=browser" => {
+                    write_resp(
+                        &mut stream,
+                        "200 OK",
+                        "application/vnd.apple.mpegurl",
+                        master_body.as_bytes(),
+                    );
+                    ok_count += 1;
+                }
+                "/v/z1/data-video.json?t=signed123&pm=browser" => {
+                    write_resp(
+                        &mut stream,
+                        "200 OK",
+                        "application/vnd.apple.mpegurl",
+                        media_body.as_bytes(),
+                    );
+                    ok_count += 1;
+                }
+                "/v/z1/data-video.json" => {
+                    write_resp(&mut stream, "403 Forbidden", "text/plain", b"missing token");
+                }
+                _ => {
+                    write_resp(&mut stream, "404 Not Found", "text/plain", b"not found");
+                }
+            }
+        }
+        ok_count
+    });
+
+    let cdn_server = std::thread::spawn(move || {
+        let mut ok_count = 0usize;
+        let mut rejected_count = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // Expect 2 successful CDN fetches (init + segment) and 0 untokenized requests
+        while ok_count < 2 && std::time::Instant::now() < deadline {
+            let Ok((mut stream, _)) = cdn_listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let (target, hdrs) = parse_req(&mut stream);
+            assert!(
+                !hdrs.contains_key("cookie"),
+                "cookie must never be leaked to CDN origin"
+            );
+            assert!(
+                !hdrs.contains_key("authorization"),
+                "authorization must never be leaked to CDN origin"
+            );
+            let has_hdrs = hdrs.get("referer").map(String::as_str) == Some("https://z4.idlixku.com/")
+                && hdrs.get("origin").map(String::as_str) == Some("https://z4.idlixku.com")
+                && hdrs.get("user-agent").map(String::as_str) == Some("Mozilla/5.0 IdlixTest/1.0");
+            if !has_hdrs {
+                rejected_count += 1;
+                write_resp(&mut stream, "403 Forbidden", "text/plain", b"missing headers");
+                continue;
+            }
+            match target.as_str() {
+                "/cdn/runtime.js?t=signed123&pm=browser" => {
+                    write_resp(&mut stream, "200 OK", "application/octet-stream", FMP4_INIT);
+                    ok_count += 1;
+                }
+                "/cdn/photo-1.jpg?t=signed123&pm=browser" => {
+                    write_resp(
+                        &mut stream,
+                        "200 OK",
+                        "application/octet-stream",
+                        FMP4_SEGMENT,
+                    );
+                    ok_count += 1;
+                }
+                "/cdn/runtime.js" | "/cdn/photo-1.jpg" => {
+                    rejected_count += 1;
+                    write_resp(&mut stream, "403 Forbidden", "text/plain", b"missing token");
+                }
+                _ => {
+                    write_resp(&mut stream, "404 Not Found", "text/plain", b"not found");
+                }
+            }
+        }
+        (ok_count, rejected_count)
+    });
+
+    let mut origin_headers = HeaderMap::new();
+    origin_headers.insert(REFERER, HeaderValue::from_static("https://z4.idlixku.com/"));
+    origin_headers.insert(ORIGIN, HeaderValue::from_static("https://z4.idlixku.com"));
+    origin_headers.insert(
+        USER_AGENT,
+        HeaderValue::from_static("Mozilla/5.0 IdlixTest/1.0"),
+    );
+    origin_headers.insert(COOKIE, HeaderValue::from_static("secret=1"));
+    origin_headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer secret"));
+    let browser_headers = HashMap::from([(playlist_origin.clone(), origin_headers)]);
+
+    let output_dir = output_dir();
+    let request = download_request(
+        format!("{playlist_origin}/v/z1/config.json?t=signed123&pm=browser"),
+        output_dir.clone(),
+    );
+    let result = HlsAdapter
+        .download_to_with_browser_headers(
+            &request,
+            &direct_context(),
+            &AtomicBool::new(false),
+            &browser_headers,
+            Arc::new(|_, _, _| {}),
+        )
+        .unwrap();
+
+    assert_eq!(playlist_server.join().unwrap(), 2);
+    assert_eq!(cdn_server.join().unwrap(), (2, 0));
     assert_eq!(
         result.downloaded_bytes,
         (FMP4_INIT.len() + FMP4_SEGMENT.len()) as u64
@@ -1952,6 +2143,126 @@ fn download_recovers_from_http_429_with_retry_after_and_adaptive_limit() {
         limiter.effective_limit()
     );
     let _ = std::fs::remove_dir_all(out_dir);
+}
+
+#[test]
+fn download_recovers_from_http_401_with_rate_limit_auth_reason_and_surfaces_non_rate_limit_reason() {
+    if !ffmpeg_available() {
+        return;
+    }
+    // Part 1: 401 with X-Auth-Reason: rate_limited + Retry-After: 0 triggers adaptive backoff and recovers.
+    let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    let server1 = std::thread::spawn(move || {
+        let mut segment_attempts = 0usize;
+        for _ in 0..3 {
+            let (mut stream, _) = listener1.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let length = stream.read(&mut request).unwrap();
+            let path = String::from_utf8_lossy(&request[..length]);
+            if path.contains("/media.m3u8") {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    MEDIA_PLAYLIST.len(),
+                    MEDIA_PLAYLIST
+                )
+                .unwrap();
+            } else {
+                segment_attempts += 1;
+                if segment_attempts == 1 {
+                    let body = b"rate limited";
+                    write!(
+                        stream,
+                        "HTTP/1.1 401 Unauthorized\r\nX-Auth-Reason: rate_limited\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .unwrap();
+                    stream.write_all(body).unwrap();
+                } else {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        VIDEO_SEGMENT.len()
+                    )
+                    .unwrap();
+                    stream.write_all(VIDEO_SEGMENT).unwrap();
+                }
+            }
+        }
+        segment_attempts
+    });
+
+    let out_dir1 = output_dir();
+    let result1 = HlsAdapter
+        .download_to(
+            &download_request(format!("http://{addr1}/media.m3u8"), out_dir1.clone()),
+            &direct_context(),
+            &AtomicBool::new(false),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+    assert_eq!(server1.join().unwrap(), 2);
+    assert_eq!(result1.downloaded_bytes, VIDEO_SEGMENT.len() as u64);
+    assert_playable_mp4(&result1.path, false);
+    let _ = std::fs::remove_dir_all(out_dir1);
+
+    // Part 2: Non-rate-limit 401 surfaces X-Auth-Reason without leaking source URL.
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let base_url2 = format!("http://{addr2}");
+    let server2 = std::thread::spawn(move || {
+        // 1 playlist + 3 standard segment attempts
+        for _ in 0..4 {
+            let (mut stream, _) = listener2.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let length = stream.read(&mut request).unwrap();
+            let path = String::from_utf8_lossy(&request[..length]);
+            if path.contains("/media.m3u8") {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    MEDIA_PLAYLIST.len(),
+                    MEDIA_PLAYLIST
+                )
+                .unwrap();
+            } else {
+                let body = b"quota exceeded";
+                write!(
+                    stream,
+                    "HTTP/1.1 401 Unauthorized\r\nX-Auth-Reason: token_quota_exceeded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(body).unwrap();
+            }
+        }
+    });
+
+    let out_dir2 = output_dir();
+    let err2 = HlsAdapter
+        .download_to(
+            &download_request(format!("{base_url2}/media.m3u8"), out_dir2.clone()),
+            &direct_context(),
+            &AtomicBool::new(false),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap_err();
+    server2.join().unwrap();
+    let _ = std::fs::remove_dir_all(out_dir2);
+    match err2 {
+        intclip_hls::HlsError::Network(msg) => {
+            assert!(
+                msg.contains("status 401, reason: token_quota_exceeded"),
+                "unexpected error message: {msg}"
+            );
+            assert!(
+                !msg.contains(&base_url2),
+                "error message leaked source URL: {msg}"
+            );
+        }
+        other => panic!("expected Network error, got {other:?}"),
+    }
 }
 
 #[test]
