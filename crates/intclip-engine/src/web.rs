@@ -417,8 +417,12 @@ pub fn parse_ytdlp_playlist_json(
 
     if let Some(arr) = meta["entries"].as_array() {
         let raw_len = arr.len();
+        // build_ytdlp_playlist_args requests `limit + 1` lookahead entries. If yt-dlp returned
+        // fewer than `clamped` entries, we reached the real end even when playlist_count includes
+        // deleted/private videos omitted by the site.
         let has_more = raw_len > clamped
-            || total_count.is_some_and(|t| ((offset + raw_len.min(clamped)) as u64) < t);
+            || (raw_len == clamped
+                && total_count.is_some_and(|t| ((offset + clamped) as u64) < t));
         let page = &arr[..raw_len.min(clamped)];
         let mut skipped_count = 0usize;
         let mut entries = Vec::new();
@@ -2218,5 +2222,27 @@ mod tests {
         assert!(!is_retryable_ytdlp_error(
             "Unsupported URL: https://example.com/nope"
         ));
+    }
+
+    #[test]
+    fn playlist_pagination_stops_when_short_page_returned_despite_higher_total_count() {
+        // Simulates YouTube reporting playlist_count=100 while omitting 10 deleted videos,
+        // so yt-dlp's lookahead query (1..=101) only yields 3 entries (< limit=5).
+        let meta = json!({
+            "title": "Playlist With Hidden Deleted Entries",
+            "extractor_key": "YoutubeTab",
+            "playlist_count": 100,
+            "entries": [
+                { "id": "vid1", "url": "vid1", "title": "Ep 1", "ie_key": "Youtube" },
+                { "id": "vid2", "url": "vid2", "title": "Ep 2", "ie_key": "Youtube" },
+                { "id": "vid3", "url": "vid3", "title": "Ep 3", "ie_key": "Youtube" }
+            ]
+        });
+        let parsed = parse_ytdlp_playlist_json(&meta, 0, 5).unwrap();
+        assert_eq!(parsed.entries.len(), 3);
+        assert!(
+            !parsed.has_more,
+            "short page must stop pagination instead of looping Load more"
+        );
     }
 }

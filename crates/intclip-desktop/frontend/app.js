@@ -2181,7 +2181,7 @@ async function submitBatchDownloads() {
   const errors = [];
   for (const item of valid) {
     const isM3u8 = /\.m3u8(?:$|[?#])/i.test(item.url);
-    const sourceType = isM3u8 ? "hls" : (ytdlpAvailable ? "web" : "hls");
+    const sourceType = isM3u8 ? "hls" : "web";
     const outputName = suggestFileName(item.url);
     try {
       const result = await call("POST", "/download", {
@@ -2615,6 +2615,7 @@ async function fetchPlaylistEntries(append = false) {
     const incoming = Array.isArray(res?.entries) ? res.entries : [];
     const totalSkipped = (append && playlistState ? Number(playlistState.skippedCount) || 0 : 0)
       + (Number(res?.skippedCount) || 0);
+    let addedCount = 0;
     if (!append) {
       playlistEntries = incoming;
       playlistSelected.clear();
@@ -2623,7 +2624,10 @@ async function fetchPlaylistEntries(append = false) {
       byId("add-playlist-range").value = "";
       byId("add-playlist-range-error").hidden = true;
       for (const item of incoming) {
-        if (item?.url) playlistSelected.add(item.url);
+        if (item?.url) {
+          playlistSelected.add(item.url);
+          addedCount++;
+        }
       }
     } else {
       const wasAllSelected = playlistEntries.length > 0 && playlistSelected.size === playlistEntries.length;
@@ -2632,6 +2636,7 @@ async function fetchPlaylistEntries(append = false) {
         if (item?.url && !seen.has(item.url)) {
           seen.add(item.url);
           playlistEntries.push(item);
+          addedCount++;
           if (wasAllSelected) playlistSelected.add(item.url);
         }
       }
@@ -2640,7 +2645,7 @@ async function fetchPlaylistEntries(append = false) {
       title: res?.title || check.parsed.hostname,
       totalCount: res?.totalCount ?? null,
       nextOffset: Number(res?.nextOffset) || playlistEntries.length,
-      hasMore: res?.hasMore === true,
+      hasMore: res?.hasMore === true && (!append || addedCount > 0),
       skippedCount: totalSkipped
     };
     byId("add-playlist-title").textContent = playlistState.title;

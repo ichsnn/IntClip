@@ -10,6 +10,10 @@ function apiFetch(path, init = {}) {
 let currentTabId = null;
 const launching = new Set();
 let clipDragging = false;
+const releaseClipDrag = () => { clipDragging = false; };
+window.addEventListener("pointerup", releaseClipDrag);
+window.addEventListener("pointercancel", releaseClipDrag);
+window.addEventListener("blur", releaseClipDrag);
 let toastTimer = null;
 let streamRefreshPromise = null;
 let ytdlpAvailable = null;
@@ -787,7 +791,12 @@ function buildClipControls(item, qualityState, actionButton) {
     }
     if (!qualityState.durationSecs && Number.isFinite(info.duration) && info.duration > 0) {
       qualityState.durationSecs = info.duration;
-      refreshStreams();
+      const cardState = streamCards.get(item.url);
+      if (cardState) {
+        updateStreamCardState(cardState, cardState.item, qualityState, 0);
+      } else {
+        refreshStreams(true);
+      }
       return;
     }
     syncUI();
