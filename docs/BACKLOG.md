@@ -138,6 +138,7 @@ Bring IntClip's fast, local, privacy-first media downloader experience to **Andr
 
 ## Other Future Ideas (Nice-to-Have / Later)
 
+- **External Standalone Subtitle Capture (`text/vtt`) & Extension Subtitle Picker**: Detect standalone `text/vtt` subtitle requests loaded outside HLS `#EXT-X-MEDIA:TYPE=SUBTITLES` manifests and expose subtitle download/embed options in the browser extension popup.
 - **Visual Clip Scrubber & Lightweight In-App Preview**: Timeline range slider for `Start`/`End` clip trimming and quick preview inside the Details panel.
 - **Export / Import Queue & Settings**: Backup/restore URL lists, presets, and history (excluding proxy credentials) as `.json` / `.txt`.
 - **Localization (i18n: EN / ID) & Theme Options**: Consistent English/Indonesian UI & engine error messages, plus Light / Dark / System theme support.

@@ -32,9 +32,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **HLS `User-Agent` preservation & header propagation (`intclip-engine`, `intclip-hls`, `extension`)**:
   - Stopped overwriting browser `User-Agent` with `HLS-Parallel-Downloader/1.1` in `fetch_playlist()` and updated `intclip-hls` default `User-Agent` to a standard browser UA with safe cross-origin `User-Agent`-only fallback (keeping cookies/referer/origin strictly origin-scoped).
   - Forwarded `browserHeadersByOrigin` into HLS thumbnail previews (`preview_with_ffmpeg_and_headers`) and ignored `OPTIONS` CORS preflights in `extension/background.js` `onBeforeSendHeaders`.
+- **Extensionless HLS MIME routing, signed query-token inheritance, cross-CDN headers & `401` rate-limit recovery (`intclip-hls`, `intclip-engine`, `extension`)**:
+  - Preserved explicit `sourceType: "hls"` routing for MIME-detected (`application/vnd.apple.mpegurl`) non-`.m3u8` manifests and exposed parent-query-inherited `variantUrls` in `inspect_hls_text` for master/media popup deduplication.
+  - Added parent-to-child query-token inheritance (`with_inherited_query`, immediate activation via `inherited_query_used`, and fast-fail on untokenized `401`/`403`) across child playlists, `#EXT-X-MAP` init segments, media segments, subtitles, and preview probes while keeping `manifest_checksum` computed on raw URIs.
+  - Propagated only non-credential headers (`Referer`, `Origin`, `User-Agent`) from playlist origins to rotating CDN segment origins (`headers_for_hls_request`, never leaking `Cookie`/`Authorization`), pinned active stream origins against LRU eviction in `extension/background.js`, and raised `browser_headers` origin intake to 32 in `intclip-engine`.
+  - Surfaced sanitized `X-Auth-Reason` diagnostics on HTTP rejections without leaking source URLs and handled `401`/`403` rate-limit/burst responses (`Retry-After` or rate-limit `X-Auth-Reason`) via `HostRateController` adaptive backoff.
 
 ### Changed
 - Aligned version `0.3.4` across `Cargo.toml`, `crates/intclip-desktop/Cargo.toml`, `crates/intclip-desktop/tauri.conf.json`, `extension/manifest.json`, UI fallback labels, and `website/index.html`.
+- Documented HLS stream detection, header scoping, and resiliency mechanisms in `docs/ARCHITECTURE.md` and added external standalone `text/vtt` subtitle capture to `docs/BACKLOG.md`.
 
 ## [0.3.3] - 2026-12-31
 
@@ -203,7 +209,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Removed
 - Retired the legacy Node.js backend (`server.mjs`, `hls-playlist.mjs`, `job-metadata.mjs`, `package.json`, `test/`) while retaining shared `fixtures/hls/` for Rust tests.
 
-[Unreleased]: https://github.com/ichsnn/IntClip/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/ichsnn/IntClip/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/ichsnn/IntClip/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/ichsnn/IntClip/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/ichsnn/IntClip/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/ichsnn/IntClip/compare/v0.3.0...v0.3.1
