@@ -1582,9 +1582,21 @@ fn engine_conn(state: &DesktopState) -> Result<(String, String), String> {
         .ok_or_else(|| "Engine is offline.".into())
 }
 
+fn request_timeout_for(url: &str) -> Duration {
+    let path = reqwest::Url::parse(url)
+        .ok()
+        .map(|u| u.path().to_owned())
+        .unwrap_or_default();
+    match path.as_str() {
+        "/playlist" => Duration::from_secs(120),
+        "/qualities" => Duration::from_secs(60),
+        _ => Duration::from_secs(30),
+    }
+}
+
 fn request(method: &str, url: &str, token: &str, body: Option<Value>) -> Result<Value, String> {
     let client = Client::builder()
-        .timeout(Duration::from_secs(30))
+        .timeout(request_timeout_for(url))
         .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
@@ -1602,7 +1614,13 @@ fn request(method: &str, url: &str, token: &str, body: Option<Value>) -> Result<
     } else {
         builder
     };
-    let response = builder.send().map_err(|e| e.to_string())?;
+    let response = builder.send().map_err(|e| {
+        if e.is_timeout() {
+            "Engine request timed out. Try again or check your connection/proxy.".to_owned()
+        } else {
+            e.to_string()
+        }
+    })?;
     let status = response.status();
     let value: Value = response.json().map_err(|e| e.to_string())?;
     if !status.is_success() {
@@ -3326,6 +3344,26 @@ mod tests {
         assert!(!allowed_route("GET", "/jobs/12345-abc/pause"));
         assert!(allowed_route("GET", "/settings"));
         assert!(allowed_route("POST", "/settings"));
+    }
+
+    #[test]
+    fn request_timeout_scales_for_slow_inspection_endpoints() {
+        assert_eq!(
+            request_timeout_for("http://127.0.0.1:8787/playlist"),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            request_timeout_for("http://127.0.0.1:8787/qualities"),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            request_timeout_for("http://127.0.0.1:8787/jobs"),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            request_timeout_for("http://127.0.0.1:8787/ip-check?proxy=1"),
+            Duration::from_secs(30)
+        );
     }
 
     #[test]

@@ -982,7 +982,7 @@ fn clear_partial_cache(app: &Arc<App>) -> Value {
         let now_ts = now();
         for id in &removed_ids {
             if let Some(job) = jobs.get_mut(id) {
-                if job["status"] == "paused" {
+                if matches!(job["status"].as_str(), Some("paused" | "error")) {
                     job["progress"] = json!(0);
                     job["downloadedBytes"] = json!(0);
                     job["completedSegments"] = json!(0);
@@ -2170,6 +2170,18 @@ fn subtitle_options_from_job(job: &Value) -> Option<SubtitleOptions> {
     opts.is_active().then_some(opts)
 }
 
+fn resolve_download_source_type(
+    raw_source_type: Option<&str>,
+    quality_id: Option<&str>,
+) -> String {
+    match raw_source_type {
+        Some("web") => "web".to_owned(),
+        Some("hls") => "hls".to_owned(),
+        _ if quality_id.is_some_and(|q| q.starts_with("web-")) => "web".to_owned(),
+        _ => "hls".to_owned(),
+    }
+}
+
 fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io::Result<()> {
     let Some(url) = p["url"].as_str() else {
         return response(
@@ -2240,13 +2252,7 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
     );
     let (file_name, res_key) =
         reserve_unique_file_name(app, &effective_dir, &templated_stem, output_format.extension());
-    let source_type = if p["sourceType"].as_str() == Some("web")
-        || quality_id.as_deref().is_some_and(|q| q.starts_with("web-"))
-    {
-        "web".to_owned()
-    } else {
-        "hls".to_owned()
-    };
+    let source_type = resolve_download_source_type(p["sourceType"].as_str(), quality_id.as_deref());
     let parsed_headers = browser_headers(p);
     let requires_browser_session = !parsed_headers.is_empty();
     let job = json!({
@@ -5148,6 +5154,70 @@ mod tests {
         assert!(d1.is_zero());
         assert!(d2 >= Duration::from_millis(400) && d2 <= Duration::from_millis(550));
         assert!(d3 >= Duration::from_millis(900) && d3 <= Duration::from_millis(1050));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_hls_source_type_is_preserved_with_web_height_presets() {
+        assert_eq!(
+            resolve_download_source_type(Some("hls"), Some("web-h720")),
+            "hls"
+        );
+        assert_eq!(
+            resolve_download_source_type(Some("hls"), Some("web-h1080")),
+            "hls"
+        );
+        assert_eq!(
+            resolve_download_source_type(Some("web"), Some("web-h720")),
+            "web"
+        );
+        assert_eq!(resolve_download_source_type(None, Some("web-h720")), "web");
+        assert_eq!(resolve_download_source_type(None, Some("3")), "hls");
+    }
+
+    #[test]
+    fn clear_partial_cache_resets_both_paused_and_error_job_progress() {
+        let root = temp_engine_dir("clear-cache-error");
+        let app = test_app(&root, 2);
+
+        let err_id = "88888-222";
+        let partial_dir = job_partial_dir(&app.data_dir, err_id);
+        fs::create_dir_all(&partial_dir).unwrap();
+        fs::write(partial_dir.join("checkpoint.json"), b"{\"schemaVersion\":1}").unwrap();
+
+        let err_job = json!({
+            "id": err_id,
+            "schemaVersion": 1,
+            "sourceType": "hls",
+            "status": "error",
+            "phase": "error",
+            "progress": 60,
+            "downloadedBytes": 123_456,
+            "completedSegments": 60,
+            "totalSegments": 100,
+            "elapsedMs": 9_000,
+            "fileName": "clip.mp4",
+            "outputName": "clip",
+            "createdAt": 1000,
+            "updatedAt": 2000,
+            "error": "HTTP 429"
+        });
+        persist(&app.job_dir, &err_job).unwrap();
+        app.jobs.lock().unwrap().insert(err_id.into(), err_job);
+
+        let result = clear_partial_cache(&app);
+        assert_eq!(result["removedEntries"], 1);
+        assert!(!partial_dir.exists());
+
+        let jobs = app.jobs.lock().unwrap();
+        let updated = &jobs[err_id];
+        assert_eq!(updated["status"], "error");
+        assert_eq!(updated["progress"], 0);
+        assert_eq!(updated["downloadedBytes"], 0);
+        assert_eq!(updated["completedSegments"], 0);
+        assert_eq!(updated["totalSegments"], 0);
+        assert_eq!(updated["elapsedMs"], 0);
 
         let _ = fs::remove_dir_all(&root);
     }

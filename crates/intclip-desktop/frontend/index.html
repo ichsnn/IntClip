@@ -502,7 +502,7 @@
                 <dl class="settings-info">
                   <div class="settings-info-row">
                     <dt>Current version</dt>
-                    <dd id="setting-app-version" class="mono-dd">v0.3.1</dd>
+                    <dd id="setting-app-version" class="mono-dd">v0.3.2</dd>
                   </div>
                   <div class="settings-info-row">
                     <dt>Status</dt>
@@ -878,13 +878,27 @@
           <span id="add-playlist-meta" class="playlist-meta"></span>
         </div>
 
-        <div class="playlist-toolbar">
-          <input id="add-playlist-filter" class="text-input playlist-filter-input" type="search" placeholder="Filter by title…" autocomplete="off" spellcheck="false">
-          <button id="add-playlist-select-all" class="subtle-btn compact-btn" type="button">Select all</button>
-          <button id="add-playlist-select-none" class="subtle-btn compact-btn" type="button">None</button>
+        <div class="playlist-selection-bar">
+          <span id="add-playlist-selection-summary" class="playlist-selection-summary">All videos selected</span>
+          <button id="add-playlist-toggle-picker" class="subtle-btn compact-btn playlist-picker-toggle" type="button" aria-expanded="false" aria-controls="add-playlist-picker">Select videos</button>
         </div>
 
-        <div id="add-playlist-list" class="playlist-list" role="list" aria-label="Playlist entries"></div>
+        <div id="add-playlist-picker" class="playlist-picker" hidden>
+          <div class="playlist-toolbar">
+            <input id="add-playlist-filter" class="text-input playlist-filter-input" type="search" placeholder="Filter by title…" autocomplete="off" spellcheck="false">
+            <button id="add-playlist-select-all" class="subtle-btn compact-btn" type="button">Select all</button>
+            <button id="add-playlist-select-none" class="subtle-btn compact-btn" type="button">None</button>
+            <button id="add-playlist-only-selected" class="subtle-btn compact-btn playlist-filter-toggle" type="button" aria-pressed="false">Selected (0)</button>
+          </div>
+
+          <div class="playlist-range-row">
+            <input id="add-playlist-range" class="text-input playlist-range-input mono-input" type="text" placeholder="Range (e.g. 1-5, 8, 12-15)" autocomplete="off" spellcheck="false">
+            <button id="add-playlist-apply-range" class="subtle-btn compact-btn" type="button">Select range</button>
+          </div>
+          <p id="add-playlist-range-error" class="field-hint error-hint" hidden></p>
+
+          <div id="add-playlist-list" class="playlist-list" role="list" aria-label="Playlist entries"></div>
+        </div>
 
         <div id="add-playlist-more-row" class="playlist-more-row" hidden>
           <button id="add-playlist-load-more" class="subtle-btn compact-btn" type="button">Load more</button>

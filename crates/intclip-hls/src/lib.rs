@@ -752,18 +752,8 @@ impl HlsAdapter {
                         })
                         .cloned()
                         .ok_or(HlsError::MissingVariantUri)?
-                } else if let Some(id) = request.selected_quality_id.as_deref() {
-                    qualities
-                        .iter()
-                        .find(|item| item.id == id)
-                        .cloned()
-                        .ok_or_else(|| HlsError::UnknownQuality(id.to_owned()))?
                 } else {
-                    qualities
-                        .iter()
-                        .max_by_key(|item| item.bandwidth.unwrap_or(0))
-                        .cloned()
-                        .ok_or(HlsError::MissingVariantUri)?
+                    select_hls_quality_variant(&qualities, request.selected_quality_id.as_deref())?
                 };
                 let video = resolve_url(&master_url, &quality.uri)?;
                 let audio = default_audio_for_quality(&quality, &audio_renditions)
@@ -792,7 +782,7 @@ impl HlsAdapter {
                     && request
                         .selected_quality_id
                         .as_deref()
-                        .is_some_and(|id| id != "source")
+                        .is_some_and(|id| !is_media_playlist_compatible_quality_id(id))
                 {
                     return Err(HlsError::NoSelectableQuality);
                 }
@@ -2843,6 +2833,57 @@ fn ffmpeg_start_message(error: io::Error) -> String {
     }
 }
 
+fn is_media_playlist_compatible_quality_id(id: &str) -> bool {
+    id == "source" || id == "web-best" || parse_max_height_preset(id).is_some()
+}
+
+fn parse_max_height_preset(id: &str) -> Option<u32> {
+    let raw = id.strip_prefix("web-h")?;
+    let h = raw.parse::<u32>().ok()?;
+    (144..=8640).contains(&h).then_some(h)
+}
+
+fn select_hls_quality_variant(
+    qualities: &[Quality],
+    selected_id: Option<&str>,
+) -> Result<Quality, HlsError> {
+    match selected_id {
+        None | Some("web-best") => qualities
+            .iter()
+            .max_by_key(|item| item.bandwidth.unwrap_or(0))
+            .cloned()
+            .ok_or(HlsError::MissingVariantUri),
+        Some(id) => {
+            if let Some(max_h) = parse_max_height_preset(id) {
+                let under_cap = qualities
+                    .iter()
+                    .filter(|item| item.height.is_some_and(|h| h <= max_h))
+                    .max_by_key(|item| (item.height.unwrap_or(0), item.bandwidth.unwrap_or(0)));
+                if let Some(found) = under_cap {
+                    return Ok(found.clone());
+                }
+                let smallest_known = qualities
+                    .iter()
+                    .filter(|item| item.height.is_some())
+                    .min_by_key(|item| (item.height.unwrap_or(u32::MAX), item.bandwidth.unwrap_or(0)));
+                if let Some(found) = smallest_known {
+                    return Ok(found.clone());
+                }
+                return qualities
+                    .iter()
+                    .max_by_key(|item| item.bandwidth.unwrap_or(0))
+                    .cloned()
+                    .ok_or(HlsError::MissingVariantUri);
+            }
+            qualities
+                .iter()
+                .find(|item| item.id == id)
+                .cloned()
+                .ok_or_else(|| HlsError::UnknownQuality(id.to_owned()))
+        }
+    }
+}
+
 fn tail_chars(text: &str, limit: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     chars[chars.len().saturating_sub(limit)..].iter().collect()
@@ -2880,7 +2921,7 @@ impl SourceAdapter for HlsAdapter {
         context.validate().map_err(HlsError::Core)?;
         match parse_playlist(playlist)? {
             Inspection::Media(media_playlist) => {
-                if selected_quality_id.is_some_and(|id| id != "source") {
+                if selected_quality_id.is_some_and(|id| !is_media_playlist_compatible_quality_id(id)) {
                     return Err(HlsError::NoSelectableQuality);
                 }
                 Ok(DownloadPlan {
@@ -2894,19 +2935,10 @@ impl SourceAdapter for HlsAdapter {
                 audio_renditions,
                 ..
             } => {
-                let selected_quality = if let Some(id) = selected_quality_id {
-                    Some(
-                        qualities
-                            .iter()
-                            .find(|quality| quality.id == id)
-                            .cloned()
-                            .ok_or_else(|| HlsError::UnknownQuality(id.to_owned()))?,
-                    )
+                let selected_quality = if qualities.is_empty() {
+                    None
                 } else {
-                    qualities
-                        .iter()
-                        .max_by_key(|quality| quality.bandwidth.unwrap_or(0))
-                        .cloned()
+                    Some(select_hls_quality_variant(&qualities, selected_quality_id)?)
                 };
                 Ok(DownloadPlan {
                     default_audio_uri: selected_quality
@@ -3964,5 +3996,33 @@ video.m3u8
         assert_eq!(parse_retry_after(&headers), Some(RATE_LIMIT_MAX_RETRY_AFTER));
         headers.insert(reqwest::header::RETRY_AFTER, "invalid".parse().unwrap());
         assert_eq!(parse_retry_after(&headers), None);
+    }
+
+    #[test]
+    fn hls_quality_selector_handles_batch_height_presets_and_media_playlists() {
+        let master = "#EXTM3U\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\n360p.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\n720p.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n1080p.m3u8\n";
+        let ctx = context();
+
+        let plan_720 = HlsAdapter.download(master, Some("web-h720"), &ctx).unwrap();
+        assert_eq!(plan_720.selected_quality.as_ref().unwrap().height, Some(720));
+
+        let plan_1080 = HlsAdapter.download(master, Some("web-h1080"), &ctx).unwrap();
+        assert_eq!(plan_1080.selected_quality.as_ref().unwrap().height, Some(1080));
+
+        // Height cap below lowest variant falls back to lowest available variant cleanly.
+        let plan_240 = HlsAdapter.download(master, Some("web-h240"), &ctx).unwrap();
+        assert_eq!(plan_240.selected_quality.as_ref().unwrap().height, Some(360));
+
+        // Single media playlist accepts shared batch presets (web-h720 / web-best) cleanly.
+        let media = "#EXTM3U\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+        assert!(HlsAdapter.download(media, Some("web-h720"), &ctx).is_ok());
+        assert!(HlsAdapter.download(media, Some("web-best"), &ctx).is_ok());
+        assert_eq!(
+            HlsAdapter.download(media, Some("99"), &ctx),
+            Err(HlsError::NoSelectableQuality)
+        );
     }
 }

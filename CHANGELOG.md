@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-31
+
+### Added
+- **Custom Playlist Video Picker (`intclip-desktop`)**:
+  - Defaults to selecting all loaded playlist entries with a compact summary bar and a **Select videos** / **Hide videos** toggle.
+  - Added a **Selected (N)** filter toggle, **Select range** input (`1-5, 8, 12-15`), Shift+Click range selection, highlighted selected rows, and smart **Load more** selection inheritance.
+
+### Fixed
+- **Playlist duration crash (`intclip-desktop`)**: Fixed `ReferenceError: formatClipTime is not defined` in `renderPlaylistEntries()` by using the existing `formatDuration()` helper.
+- **Playlist pagination & slow inspection timeouts (`intclip-engine`, `intclip-desktop`)**:
+  - Stopped `Load more` from looping when sites report a higher `playlist_count` than playable entries (e.g., omitted deleted/private videos), and added a frontend guard when append returns no new entries.
+  - Increased desktop IPC request timeouts for slow inspections (`120s` for `/playlist`, `60s` for `/qualities`, `30s` default) with cleaner timeout error messages.
+- **Batch URLs HLS routing (`intclip-engine`, `intclip-hls`, `intclip-desktop`)**:
+  - Preserved explicit `sourceType: "hls"` when shared batch height presets (`web-h1080`, `web-h720`, etc.) are used, added HLS height-cap variant selection and single media-playlist compatibility, and stopped falling back non-`.m3u8` batch URLs to `"hls"` when `yt-dlp` is missing.
+- **Extension clip drawer (`extension`)**:
+  - Attached global `pointerup` / `pointercancel` / `blur` listeners so `clipDragging` cannot get stuck `true`.
+  - Immediately rebuilt the clip drawer when **`Now`** discovers video duration for the first time so the range slider appears without requiring a manual refresh.
+- **Partial cache cleanup (`intclip-engine`)**: Reset saved progress, downloaded bytes, segment counts, and elapsed time for both `paused` and `error` jobs when **Clear partial cache** removes their partial directories.
+
+### Changed
+- Aligned version `0.3.2` across `Cargo.toml`, `crates/intclip-desktop/Cargo.toml`, `crates/intclip-desktop/tauri.conf.json`, `extension/manifest.json`, UI fallback labels, and `website/index.html`.
+- Documented seamless in-app update options in `docs/BACKLOG.md`.
+
 ## [0.3.1] - 2026-12-31
 
 ### Fixed
@@ -136,7 +159,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Removed
 - Retired the legacy Node.js backend (`server.mjs`, `hls-playlist.mjs`, `job-metadata.mjs`, `package.json`, `test/`) while retaining shared `fixtures/hls/` for Rust tests.
 
-[Unreleased]: https://github.com/ichsnn/IntClip/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/ichsnn/IntClip/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/ichsnn/IntClip/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/ichsnn/IntClip/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ichsnn/IntClip/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ichsnn/IntClip/compare/v0.1.0...v0.2.0

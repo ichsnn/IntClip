@@ -58,6 +58,9 @@ let playlistFetchSeq = 0;
 let playlistState = null;
 let playlistEntries = [];
 const playlistSelected = new Set();
+let playlistPickerOpen = false;
+let playlistOnlySelected = false;
+let playlistLastCheckedUrl = null;
 const playlistThumbCache = new Map();
 const playlistThumbPending = new Set();
 const playlistThumbQueue = [];
@@ -1762,6 +1765,9 @@ function resetPlaylistState() {
   playlistState = null;
   playlistEntries = [];
   playlistSelected.clear();
+  playlistPickerOpen = false;
+  playlistOnlySelected = false;
+  playlistLastCheckedUrl = null;
   playlistThumbQueue.length = 0;
   if (playlistThumbObserver) {
     playlistThumbObserver.disconnect();
@@ -1774,7 +1780,22 @@ function resetPlaylistState() {
   byId("add-playlist-results").hidden = true;
   byId("add-playlist-title").textContent = "Playlist";
   byId("add-playlist-meta").textContent = "";
+  const summaryEl = byId("add-playlist-selection-summary");
+  summaryEl.textContent = "All videos selected";
+  summaryEl.classList.remove("is-custom", "is-empty");
+  const pickerToggle = byId("add-playlist-toggle-picker");
+  pickerToggle.textContent = "Select videos";
+  pickerToggle.classList.remove("active");
+  pickerToggle.setAttribute("aria-expanded", "false");
+  byId("add-playlist-picker").hidden = true;
   byId("add-playlist-filter").value = "";
+  const onlySelectedBtn = byId("add-playlist-only-selected");
+  onlySelectedBtn.textContent = "Selected (0)";
+  onlySelectedBtn.classList.remove("active");
+  onlySelectedBtn.setAttribute("aria-pressed", "false");
+  byId("add-playlist-range").value = "";
+  byId("add-playlist-range-error").hidden = true;
+  byId("add-playlist-range-error").textContent = "";
   byId("add-playlist-list").replaceChildren();
   byId("add-playlist-more-row").hidden = true;
   byId("add-playlist-load-more").disabled = false;
@@ -2160,7 +2181,7 @@ async function submitBatchDownloads() {
   const errors = [];
   for (const item of valid) {
     const isM3u8 = /\.m3u8(?:$|[?#])/i.test(item.url);
-    const sourceType = isM3u8 ? "hls" : (ytdlpAvailable ? "web" : "hls");
+    const sourceType = isM3u8 ? "hls" : "web";
     const outputName = suggestFileName(item.url);
     try {
       const result = await call("POST", "/download", {
@@ -2304,7 +2325,7 @@ function updatePlaylistSubtitleUI() {
   return { ok: !missingFfmpeg, mode, languages: parsePlaylistSubtitleLangs(), isAudioOnly };
 }
 
-function getFilteredPlaylistEntries() {
+function getTitleFilteredPlaylistEntries() {
   const query = byId("add-playlist-filter").value.trim().toLowerCase();
   if (!query) return playlistEntries;
   return playlistEntries.filter(entry =>
@@ -2312,10 +2333,106 @@ function getFilteredPlaylistEntries() {
   );
 }
 
+function getFilteredPlaylistEntries() {
+  const matches = getTitleFilteredPlaylistEntries();
+  if (!playlistOnlySelected) return matches;
+  return matches.filter(entry => playlistSelected.has(entry.url));
+}
+
+function setPlaylistPickerOpen(open) {
+  playlistPickerOpen = Boolean(open);
+  byId("add-playlist-picker").hidden = !playlistPickerOpen;
+  const toggleBtn = byId("add-playlist-toggle-picker");
+  toggleBtn.textContent = playlistPickerOpen ? "Hide videos" : "Select videos";
+  toggleBtn.classList.toggle("active", playlistPickerOpen);
+  toggleBtn.setAttribute("aria-expanded", String(playlistPickerOpen));
+  if (playlistPickerOpen) {
+    renderPlaylistEntries();
+  }
+}
+
+function parsePlaylistRangeSpec(rawText, entries) {
+  const cleaned = String(rawText || "").trim();
+  if (!cleaned) {
+    return { ok: false, error: "Enter video numbers or ranges, e.g. 1-5, 8, 12-15." };
+  }
+  const tokens = cleaned.split(/[\s,;]+/).filter(Boolean);
+  const ranges = [];
+  for (const token of tokens) {
+    const single = token.match(/^(\d+)$/);
+    if (single) {
+      const n = Number(single[1]);
+      if (n < 1) return { ok: false, error: `Invalid index "${token}". Use positive numbers.` };
+      ranges.push([n, n]);
+      continue;
+    }
+    const pair = token.match(/^(\d+)-(\d+)$/);
+    if (pair) {
+      const a = Number(pair[1]);
+      const b = Number(pair[2]);
+      if (a < 1 || b < 1) return { ok: false, error: `Invalid range "${token}". Use positive numbers.` };
+      ranges.push(a <= b ? [a, b] : [b, a]);
+      continue;
+    }
+    return { ok: false, error: `Invalid range syntax "${token}". Example: 1-5, 8, 12-15.` };
+  }
+  const matched = new Set();
+  for (const entry of entries) {
+    const idx = Number(entry.index);
+    if (!Number.isFinite(idx)) continue;
+    if (ranges.some(([lo, hi]) => idx >= lo && idx <= hi)) {
+      matched.add(entry.url);
+    }
+  }
+  if (!matched.size) {
+    return { ok: false, error: "No loaded videos match that range." };
+  }
+  return { ok: true, urls: matched };
+}
+
+function applyPlaylistRangeSelection() {
+  const input = byId("add-playlist-range");
+  const errEl = byId("add-playlist-range-error");
+  const parsed = parsePlaylistRangeSpec(input.value, playlistEntries);
+  if (!parsed.ok) {
+    errEl.textContent = parsed.error;
+    errEl.hidden = false;
+    return;
+  }
+  errEl.hidden = true;
+  errEl.textContent = "";
+  playlistSelected.clear();
+  for (const url of parsed.urls) playlistSelected.add(url);
+  playlistLastCheckedUrl = null;
+  renderPlaylistEntries();
+}
+
 function updatePlaylistSummary() {
   if (addMode !== "playlist") return;
   const sub = updatePlaylistSubtitleUI();
   const count = playlistSelected.size;
+  const total = playlistEntries.length;
+  const summaryEl = byId("add-playlist-selection-summary");
+  if (summaryEl) {
+    summaryEl.classList.remove("is-custom", "is-empty");
+    if (total === 0) {
+      summaryEl.textContent = "No videos loaded";
+    } else if (count === total) {
+      summaryEl.textContent = `All ${total} video${total === 1 ? "" : "s"} selected`;
+    } else if (count === 0) {
+      summaryEl.textContent = `0 of ${total} videos selected`;
+      summaryEl.classList.add("is-empty");
+    } else {
+      summaryEl.textContent = `${count} of ${total} videos selected`;
+      summaryEl.classList.add("is-custom");
+    }
+  }
+  const onlySelectedBtn = byId("add-playlist-only-selected");
+  if (onlySelectedBtn) {
+    onlySelectedBtn.textContent = `Selected (${count})`;
+    onlySelectedBtn.classList.toggle("active", playlistOnlySelected);
+    onlySelectedBtn.setAttribute("aria-pressed", String(playlistOnlySelected));
+  }
   byId("add-start").disabled = !online || count === 0 || !sub.ok;
   byId("add-start-label").textContent = count > 0 ? `Queue selected (${count})` : "Queue selected";
 }
@@ -2376,7 +2493,12 @@ function renderPlaylistEntries() {
   }
   const visible = getFilteredPlaylistEntries();
   if (!visible.length) {
-    list.append(element("div", playlistEntries.length ? "No entries match your filter." : "No playable entries found.", "playlist-empty"));
+    const emptyMsg = !playlistEntries.length
+      ? "No playable entries found."
+      : playlistOnlySelected && playlistSelected.size === 0
+      ? "No videos selected. Turn off Selected filter or choose videos."
+      : "No entries match your filter.";
+    list.append(element("div", emptyMsg, "playlist-empty"));
     updatePlaylistSummary();
     return;
   }
@@ -2394,18 +2516,38 @@ function renderPlaylistEntries() {
     }, { root: list, rootMargin: "80px" });
   }
 
+  const visibleUrls = visible.map(e => e.url);
   for (const entry of visible) {
     const row = document.createElement("label");
-    row.className = "playlist-item";
+    const isChecked = playlistSelected.has(entry.url);
+    row.className = isChecked ? "playlist-item is-selected" : "playlist-item";
     row.setAttribute("role", "listitem");
 
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
-    checkbox.checked = playlistSelected.has(entry.url);
-    checkbox.addEventListener("change", () => {
+    checkbox.checked = isChecked;
+    checkbox.addEventListener("click", event => {
+      if (event.shiftKey && playlistLastCheckedUrl && visibleUrls.includes(playlistLastCheckedUrl)) {
+        const from = visibleUrls.indexOf(playlistLastCheckedUrl);
+        const to = visibleUrls.indexOf(entry.url);
+        const [start, end] = from < to ? [from, to] : [to, from];
+        for (let i = start; i <= end; i++) {
+          if (checkbox.checked) playlistSelected.add(visibleUrls[i]);
+          else playlistSelected.delete(visibleUrls[i]);
+        }
+        playlistLastCheckedUrl = entry.url;
+        renderPlaylistEntries();
+        return;
+      }
       if (checkbox.checked) playlistSelected.add(entry.url);
       else playlistSelected.delete(entry.url);
-      updatePlaylistSummary();
+      playlistLastCheckedUrl = entry.url;
+      row.classList.toggle("is-selected", checkbox.checked);
+      if (playlistOnlySelected && !checkbox.checked) {
+        renderPlaylistEntries();
+      } else {
+        updatePlaylistSummary();
+      }
     });
 
     const thumbBox = element("div", undefined, "playlist-thumb");
@@ -2426,7 +2568,8 @@ function renderPlaylistEntries() {
     title.title = entry.title || "";
     const metaParts = [`#${entry.index}`];
     if (Number.isFinite(entry.durationSeconds) && entry.durationSeconds > 0) {
-      metaParts.push(formatClipTime(entry.durationSeconds));
+      const durText = formatDuration(entry.durationSeconds);
+      if (durText) metaParts.push(durText);
     }
     const meta = element("span", metaParts.join(" · "), "playlist-item-meta");
     body.append(title, meta);
@@ -2472,19 +2615,29 @@ async function fetchPlaylistEntries(append = false) {
     const incoming = Array.isArray(res?.entries) ? res.entries : [];
     const totalSkipped = (append && playlistState ? Number(playlistState.skippedCount) || 0 : 0)
       + (Number(res?.skippedCount) || 0);
+    let addedCount = 0;
     if (!append) {
       playlistEntries = incoming;
       playlistSelected.clear();
+      playlistOnlySelected = false;
+      playlistLastCheckedUrl = null;
+      byId("add-playlist-range").value = "";
+      byId("add-playlist-range-error").hidden = true;
       for (const item of incoming) {
-        if (item?.url) playlistSelected.add(item.url);
+        if (item?.url) {
+          playlistSelected.add(item.url);
+          addedCount++;
+        }
       }
     } else {
+      const wasAllSelected = playlistEntries.length > 0 && playlistSelected.size === playlistEntries.length;
       const seen = new Set(playlistEntries.map(e => e.url));
       for (const item of incoming) {
         if (item?.url && !seen.has(item.url)) {
           seen.add(item.url);
           playlistEntries.push(item);
-          playlistSelected.add(item.url);
+          addedCount++;
+          if (wasAllSelected) playlistSelected.add(item.url);
         }
       }
     }
@@ -2492,7 +2645,7 @@ async function fetchPlaylistEntries(append = false) {
       title: res?.title || check.parsed.hostname,
       totalCount: res?.totalCount ?? null,
       nextOffset: Number(res?.nextOffset) || playlistEntries.length,
-      hasMore: res?.hasMore === true,
+      hasMore: res?.hasMore === true && (!append || addedCount > 0),
       skippedCount: totalSkipped
     };
     byId("add-playlist-title").textContent = playlistState.title;
@@ -2502,7 +2655,14 @@ async function fetchPlaylistEntries(append = false) {
     byId("add-playlist-meta").textContent = metaParts.join(" · ");
     byId("add-playlist-more-row").hidden = !playlistState.hasMore;
     byId("add-playlist-results").hidden = false;
-    renderPlaylistEntries();
+    if (!append) {
+      setPlaylistPickerOpen(false);
+      updatePlaylistSummary();
+    } else if (playlistPickerOpen) {
+      renderPlaylistEntries();
+    } else {
+      updatePlaylistSummary();
+    }
   } catch (error) {
     if (seq !== playlistFetchSeq) return;
     byId("add-error").textContent = String(error);
@@ -2845,7 +3005,7 @@ async function checkAppUpdate(silent = false) {
       if (!silent) {
         feedback.classList.remove("error");
         feedback.classList.add("ok");
-        feedback.textContent = `You are running the latest version (v${info.currentVersion || "0.3.1"}).`;
+        feedback.textContent = `You are running the latest version (v${info.currentVersion || "0.3.2"}).`;
         feedback.hidden = false;
       }
     }
@@ -3066,14 +3226,33 @@ byId("add-playlist-fetch-form").addEventListener("submit", event => {
   event.preventDefault();
   fetchPlaylistEntries(false);
 });
+byId("add-playlist-toggle-picker").addEventListener("click", () => {
+  setPlaylistPickerOpen(!playlistPickerOpen);
+});
 byId("add-playlist-filter").addEventListener("input", renderPlaylistEntries);
 byId("add-playlist-select-all").addEventListener("click", () => {
-  for (const entry of getFilteredPlaylistEntries()) playlistSelected.add(entry.url);
+  for (const entry of getTitleFilteredPlaylistEntries()) playlistSelected.add(entry.url);
+  byId("add-playlist-range-error").hidden = true;
   renderPlaylistEntries();
 });
 byId("add-playlist-select-none").addEventListener("click", () => {
-  for (const entry of getFilteredPlaylistEntries()) playlistSelected.delete(entry.url);
+  for (const entry of getTitleFilteredPlaylistEntries()) playlistSelected.delete(entry.url);
+  byId("add-playlist-range-error").hidden = true;
   renderPlaylistEntries();
+});
+byId("add-playlist-only-selected").addEventListener("click", () => {
+  playlistOnlySelected = !playlistOnlySelected;
+  renderPlaylistEntries();
+});
+byId("add-playlist-apply-range").addEventListener("click", applyPlaylistRangeSelection);
+byId("add-playlist-range").addEventListener("input", () => {
+  byId("add-playlist-range-error").hidden = true;
+});
+byId("add-playlist-range").addEventListener("keydown", event => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    applyPlaylistRangeSelection();
+  }
 });
 byId("add-playlist-load-more").addEventListener("click", () => fetchPlaylistEntries(true));
 byId("add-playlist-preset").addEventListener("change", updatePlaylistSummary);
