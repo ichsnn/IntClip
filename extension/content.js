@@ -3,10 +3,13 @@
   if (window.__hlsAutoDetectInstalled) return;
   window.__hlsAutoDetectInstalled = true;
 
-  const notify = (type) => {
-    try { chrome.runtime.sendMessage({ type }).catch(() => {}); } catch {}
+  const notify = (type, extra = {}) => {
+    try { chrome.runtime.sendMessage({ type, ...extra }).catch(() => {}); } catch {}
   };
   const playing = new WeakSet();
+  const DIRECT_VIDEO_URL_RE = /\.(?:mp4|webm|m4v|mov|mkv)(?:$|[?#])/i;
+  const IGNORED_MEDIA_SEGMENT_RE = /\.(?:m4s|m4f|ts|mts|m2ts|cmfv|cmfa|cmft|f4f)(?:$|[?#])|(?:^|\/)(?:init(?:[_-]|[^/]*)\.mp4|seg(?:ment)?[-_]?\d+[^/?#]*\.mp4|chunk[-_]?\d+[^/?#]*\.mp4|frag[-_]?\d+[^/?#]*\.mp4)(?:$|[?#])/i;
+  const reportedDirectUrls = new Set();
 
   const isPlayableVideo = (v) => {
     if (!v) return false;
@@ -40,7 +43,42 @@
     return videos.find(v => !v.paused && !v.ended) || videos[0] || null;
   };
 
+  const clearLastReported = (video) => {
+    const prev = video?.__lastReportedDirectUrl || "";
+    if (!prev) return;
+    reportedDirectUrls.delete(prev);
+    delete video.__lastReportedDirectUrl;
+    notify("DIRECT_VIDEO_REMOVED", { url: prev });
+  };
+
+  const reportDirectVideo = (video, force = false) => {
+    if (!video || video.error || video.networkState === 3) {
+      clearLastReported(video);
+      return;
+    }
+    const src = video.currentSrc
+      || (video.readyState >= 1 ? (video.src || video.querySelector("source[src]")?.src || "") : "");
+    if (!src || !/^https?:\/\//i.test(src) || IGNORED_MEDIA_SEGMENT_RE.test(src)) {
+      if (video.__lastReportedDirectUrl) clearLastReported(video);
+      return;
+    }
+    if (!DIRECT_VIDEO_URL_RE.test(src) && !isPlayableVideo(video)) return;
+    if (video.__lastReportedDirectUrl && video.__lastReportedDirectUrl !== src) {
+      clearLastReported(video);
+    }
+    if (!force && reportedDirectUrls.has(src)) return;
+    reportedDirectUrls.add(src);
+    video.__lastReportedDirectUrl = src;
+    const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null;
+    notify("DIRECT_VIDEO_FOUND", { url: src, duration });
+  };
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message?.type === "SCAN_DIRECT_VIDEOS") {
+      document.querySelectorAll("video").forEach(v => reportDirectVideo(v, true));
+      sendResponse({ ok: true });
+      return;
+    }
     if (message?.type === "GET_VIDEO_TIME") {
       const video = findBestVideo();
       if (!video) return;
@@ -75,7 +113,12 @@
   function attach(video) {
     if (video.__hlsDetectAttached) return;
     video.__hlsDetectAttached = true;
+    reportDirectVideo(video);
+    for (const evt of ["loadedmetadata", "loadeddata", "canplay", "emptied", "loadstart"]) {
+      video.addEventListener(evt, () => reportDirectVideo(video), true);
+    }
     video.addEventListener("playing", () => {
+      reportDirectVideo(video);
       if (!isPlayableVideo(video)) return;
       playing.add(video);
       notify("VIDEO_PLAYING");
@@ -101,7 +144,17 @@
         if (node.tagName === "VIDEO") attach(node);
         node.querySelectorAll?.("video").forEach(attach);
       }
+      for (const node of record.removedNodes) {
+        if (node.nodeType !== 1) continue;
+        if (node.tagName === "VIDEO" && !node.isConnected) clearLastReported(node);
+        node.querySelectorAll?.("video").forEach(v => {
+          if (!v.isConnected) clearLastReported(v);
+        });
+      }
     }
   });
   observer.observe(document.documentElement, { childList: true, subtree: true });
+  if (window !== window.top) {
+    window.addEventListener("pagehide", () => notify("FRAME_UNLOADED"));
+  }
 })();

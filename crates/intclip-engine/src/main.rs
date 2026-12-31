@@ -1,3 +1,4 @@
+mod direct;
 mod web;
 
 use intclip_core::{
@@ -1554,6 +1555,42 @@ fn request_client(app: &App, use_proxy: bool, timeout: u64) -> Result<Client, St
     b.build()
         .map_err(|_| "Invalid proxy configuration.".to_owned())
 }
+fn streaming_request_client_for_url(
+    app: &App,
+    use_proxy: bool,
+    url: &str,
+) -> Result<Client, String> {
+    let mut b = Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::limited(10));
+    if use_proxy {
+        let p = app
+            .effective_proxy_url()?
+            .ok_or("Proxy mode dipilih, tetapi HLS_PROXY_URL belum dikonfigurasi.")?;
+        b = b.proxy(reqwest::Proxy::all(p).map_err(|_| "Proxy URL tidak valid.")?);
+    } else if let Some(ip) = direct::preferred_local_ip_for_url(url) {
+        b = b.local_address(ip);
+    }
+    b.build()
+        .map_err(|_| "Invalid proxy configuration.".to_owned())
+}
+fn direct_inspect_client(app: &App, use_proxy: bool, url: &str) -> Result<Client, String> {
+    let mut b = Client::builder()
+        .timeout(Duration::from_secs(20))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::limited(10));
+    if use_proxy {
+        let p = app
+            .effective_proxy_url()?
+            .ok_or("Proxy mode dipilih, tetapi HLS_PROXY_URL belum dikonfigurasi.")?;
+        b = b.proxy(reqwest::Proxy::all(p).map_err(|_| "Proxy URL tidak valid.")?);
+    } else if let Some(ip) = direct::preferred_local_ip_for_url(url) {
+        b = b.local_address(ip);
+    }
+    b.build()
+        .map_err(|_| "Invalid proxy configuration.".to_owned())
+}
 fn fetch_playlist(
     url: &str,
     use_proxy: bool,
@@ -1605,29 +1642,69 @@ fn network_error(e: &reqwest::Error) -> String {
         "Network request failed.".into()
     }
 }
+struct HlsInspectResult {
+    qualities: Vec<Value>,
+    selected_id: String,
+    duration_secs: Option<f64>,
+    subtitles: Vec<Value>,
+    is_master: bool,
+    variant_urls: Vec<String>,
+}
+
 fn inspect_hls_text(
     text: &str,
     base_url: &str,
     use_proxy: bool,
     headers: &HashMap<String, HeaderMap>,
     app: &App,
-) -> Result<(Vec<Value>, String, Option<f64>, Vec<Value>), String> {
+) -> Result<HlsInspectResult, String> {
     let ctx = context(app, use_proxy, 8)?;
     let parsed = HlsAdapter.inspect(text, &ctx).map_err(|e| e.message())?;
     let mut duration_secs: Option<f64> = None;
     let mut subtitles: Vec<Value> = Vec::new();
+    let mut is_master = false;
+    let mut variant_urls: Vec<String> = Vec::new();
+    let mut seen_variants = HashSet::new();
+    let base_parsed = reqwest::Url::parse(base_url).ok();
+    let mut push_variant = |raw_uri: &str| {
+        let resolved = base_parsed
+            .as_ref()
+            .and_then(|b| b.join(raw_uri).ok())
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| raw_uri.to_owned());
+        if seen_variants.insert(resolved.clone()) {
+            variant_urls.push(resolved);
+        }
+    };
     let mut qualities = match parsed {
         intclip_hls::Inspection::Master {
             qualities,
+            audio_renditions,
             subtitle_renditions,
-            ..
         } => {
+            is_master = true;
+            for q in &qualities {
+                push_variant(&q.uri);
+            }
+            for audio in &audio_renditions {
+                if let Some(uri) = audio.uri.as_deref() {
+                    push_variant(uri);
+                }
+            }
+            for sub in &subtitle_renditions {
+                if let Some(uri) = sub.uri.as_deref() {
+                    push_variant(uri);
+                }
+            }
             if let Some(first) = qualities.first() {
-                if let Ok(base) = reqwest::Url::parse(base_url) {
+                if let Some(base) = base_parsed.as_ref() {
                     if let Ok(variant_url) = base.join(&first.uri) {
-                        if let Ok((variant_text, _)) =
+                        if let Ok((variant_text, final_variant_url)) =
                             fetch_playlist(variant_url.as_str(), use_proxy, headers, app)
                         {
+                            if seen_variants.insert(final_variant_url.clone()) {
+                                variant_urls.push(final_variant_url);
+                            }
                             if let Ok(intclip_hls::Inspection::Media(media)) =
                                 HlsAdapter.inspect(&variant_text, &ctx)
                             {
@@ -1699,7 +1776,14 @@ fn inspect_hls_text(
         "height": 0,
         "format": "mp3"
     }));
-    Ok((qualities, selected, duration_secs, subtitles))
+    Ok(HlsInspectResult {
+        qualities,
+        selected_id: selected,
+        duration_secs,
+        subtitles,
+        is_master,
+        variant_urls,
+    })
 }
 
 fn qualities(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()> {
@@ -1727,16 +1811,31 @@ fn qualities(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()
     let result: Result<Value, String> = (|| {
         if web::is_m3u8_url(url) {
             let (text, final_url) = fetch_playlist(url, use_proxy, &headers, app)?;
-            let (q, selected, duration_secs, subtitles) =
-                inspect_hls_text(&text, &final_url, use_proxy, &headers, app)?;
+            let hls = inspect_hls_text(&text, &final_url, use_proxy, &headers, app)?;
             return Ok(json!({
                 "sourceType": "hls",
                 "resolvedUrl": final_url,
-                "durationSecs": duration_secs,
-                "qualities": q,
-                "selectedId": selected,
-                "subtitles": subtitles
+                "durationSecs": hls.duration_secs,
+                "qualities": hls.qualities,
+                "selectedId": hls.selected_id,
+                "subtitles": hls.subtitles,
+                "isMaster": hls.is_master,
+                "variantUrls": hls.variant_urls
             }));
+        }
+
+        if p["sourceType"].as_str() == Some("direct") || direct::is_direct_media_url(url) {
+            let client = direct_inspect_client(app, use_proxy, url)?;
+            if let Ok(info) = direct::inspect_direct_media(url, &client, &headers) {
+                return Ok(json!({
+                    "sourceType": "direct",
+                    "resolvedUrl": info.resolved_url,
+                    "title": info.title,
+                    "qualities": [{ "id": "direct-source", "label": info.quality_label }],
+                    "selectedId": "direct-source",
+                    "subtitles": []
+                }));
+            }
         }
 
         let try_html_or_hls = |fallback_err: Option<String>| -> Result<Value, String> {
@@ -1745,21 +1844,21 @@ fn qualities(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()
                 Err(e) => return Err(fallback_err.unwrap_or(e)),
             };
             if web::is_hls_body(&text) {
-                let (q, selected, duration_secs, subtitles) =
-                    inspect_hls_text(&text, &final_url, use_proxy, &headers, app)?;
+                let hls = inspect_hls_text(&text, &final_url, use_proxy, &headers, app)?;
                 return Ok(json!({
                     "sourceType": "hls",
                     "resolvedUrl": final_url,
-                    "durationSecs": duration_secs,
-                    "qualities": q,
-                    "selectedId": selected,
-                    "subtitles": subtitles
+                    "durationSecs": hls.duration_secs,
+                    "qualities": hls.qualities,
+                    "selectedId": hls.selected_id,
+                    "subtitles": hls.subtitles,
+                    "isMaster": hls.is_master,
+                    "variantUrls": hls.variant_urls
                 }));
             }
             if let Some(found) = web::extract_hls_from_html(&text, &final_url) {
                 let (hls_text, resolved) = fetch_playlist(&found.m3u8_url, use_proxy, &headers, app)?;
-                let (q, selected, duration_secs, subtitles) =
-                    inspect_hls_text(&hls_text, &resolved, use_proxy, &headers, app)?;
+                let hls = inspect_hls_text(&hls_text, &resolved, use_proxy, &headers, app)?;
                 let thumbnail = found.poster_url.as_deref().and_then(|poster| {
                     let client = request_client(app, use_proxy, 10).ok()?;
                     web::fetch_thumbnail_data_url(&client, poster)
@@ -1769,10 +1868,12 @@ fn qualities(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()
                     "resolvedUrl": resolved,
                     "title": found.title,
                     "thumbnail": thumbnail,
-                    "durationSecs": duration_secs,
-                    "qualities": q,
-                    "selectedId": selected,
-                    "subtitles": subtitles
+                    "durationSecs": hls.duration_secs,
+                    "qualities": hls.qualities,
+                    "selectedId": hls.selected_id,
+                    "subtitles": hls.subtitles,
+                    "isMaster": hls.is_master,
+                    "variantUrls": hls.variant_urls
                 }));
             }
             Err(fallback_err.unwrap_or_else(|| {
@@ -1883,6 +1984,9 @@ fn thumbnail(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()
             json!({"error":"URL sumber harus HTTP/HTTPS tanpa kredensial tertanam."}),
         );
     };
+    if p["sourceType"].as_str() == Some("direct") || direct::is_direct_media_url(url) {
+        return response(stream, 200, json!({"thumbnail": null}));
+    }
     let result = context(app, proxy, 8)
         .map_err(|e| e)
         .and_then(|ctx| {
@@ -2177,7 +2281,9 @@ fn resolve_download_source_type(
 ) -> String {
     match raw_source_type {
         Some("web") => "web".to_owned(),
+        Some("direct") => "direct".to_owned(),
         Some("hls") => "hls".to_owned(),
+        _ if quality_id == Some("direct-source") => "direct".to_owned(),
         _ if quality_id.is_some_and(|q| q.starts_with("web-")) => "web".to_owned(),
         _ => "hls".to_owned(),
     }
@@ -2255,7 +2361,9 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         reserve_unique_file_name(app, &effective_dir, &templated_stem, output_format.extension());
     let source_type = resolve_download_source_type(p["sourceType"].as_str(), quality_id.as_deref());
     let parsed_headers = browser_headers(p);
-    let requires_browser_session = !parsed_headers.is_empty();
+    let requires_browser_session = parsed_headers
+        .values()
+        .any(|h| h.contains_key("cookie") || h.contains_key("authorization"));
     let job = json!({
         "id": id,
         "schemaVersion": 1,
@@ -2301,7 +2409,7 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
     });
     persist(&app.job_dir, &job).map_err(|_| std::io::Error::other("job persistence failed"))?;
     app.jobs.lock().unwrap().insert(id.clone(), job);
-    if requires_browser_session {
+    if !parsed_headers.is_empty() {
         // Strictly memory-only; never persisted to disk.
         app.session_headers
             .lock()
@@ -2377,7 +2485,9 @@ fn prepare_retry_task_with_options(
     let output_format = OutputFormat::from_quality_id(quality_id.as_deref());
     let source_type = match job["sourceType"].as_str() {
         Some("web") => "web".to_owned(),
+        Some("direct") => "direct".to_owned(),
         Some("hls") => "hls".to_owned(),
+        _ if quality_id.as_deref() == Some("direct-source") => "direct".to_owned(),
         _ if quality_id.as_deref().is_some_and(|q| q.starts_with("web-")) => "web".to_owned(),
         _ => "hls".to_owned(),
     };
@@ -2655,7 +2765,9 @@ fn prepare_resume_task(
     let output_format = OutputFormat::from_quality_id(quality_id.as_deref());
     let source_type = match job["sourceType"].as_str() {
         Some("web") => "web".to_owned(),
+        Some("direct") => "direct".to_owned(),
         Some("hls") => "hls".to_owned(),
+        _ if quality_id.as_deref() == Some("direct-source") => "direct".to_owned(),
         _ if quality_id.as_deref().is_some_and(|q| q.starts_with("web-")) => "web".to_owned(),
         _ => "hls".to_owned(),
     };
@@ -2837,6 +2949,97 @@ fn run_download(task: PendingTask, app: Arc<App>) {
             .unwrap_or_else(|| app.output_dir());
         let _ = fs::create_dir_all(&target_output_dir);
         let out = target_output_dir.join(&params.file_name);
+        if params.source_type == "direct" {
+            let client = streaming_request_client_for_url(&app, proxy, &params.url)
+                .map_err(RunOutcome::Failed)?;
+            let last_persist = Arc::new(Mutex::new(std::time::Instant::now()));
+            let last_emit = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(1)));
+            let out_res = direct::download_direct(
+                &params.url,
+                &out,
+                &partial_dir,
+                &client,
+                &browser_headers,
+                params.concurrency,
+                speed_limit_kbps,
+                params.clip.as_ref(),
+                web::find_ffmpeg().as_deref(),
+                &cancel,
+                &pause,
+                {
+                    let app = Arc::clone(&app);
+                    let id = id.clone();
+                    move |dp| {
+                        if !is_current_run(&app, &id, run_id) {
+                            return;
+                        }
+                        let now_instant = std::time::Instant::now();
+                        let persist_now = {
+                            let mut last = last_persist.lock().unwrap();
+                            if now_instant.duration_since(*last) >= Duration::from_secs(1) {
+                                *last = now_instant;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        let emit_now = {
+                            let mut last = last_emit.lock().unwrap();
+                            if now_instant.duration_since(*last) >= Duration::from_millis(200) {
+                                *last = now_instant;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        let mut changed = false;
+                        if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
+                            if matches!(
+                                j["status"].as_str(),
+                                Some("cancelled" | "error" | "completed" | "paused")
+                            ) {
+                                return;
+                            }
+                            j["status"] = json!(dp.phase);
+                            j["phase"] = json!(dp.phase);
+                            j["progress"] = json!(dp.progress);
+                            if dp.downloaded_bytes > 0 {
+                                j["downloadedBytes"] = json!(dp.downloaded_bytes);
+                            }
+                            if dp.total_bytes > 0 {
+                                j["fileSize"] = json!(dp.total_bytes);
+                            }
+                            if dp.speed_bytes_per_sec > 0 {
+                                j["speedBytesPerSec"] = json!(dp.speed_bytes_per_sec);
+                            }
+                            j["elapsedMs"] =
+                                json!(prior_elapsed_ms.saturating_add(started.elapsed().as_millis() as u64));
+                            j["updatedAt"] = json!(now());
+                            if persist_now {
+                                let _ = persist(&app.job_dir, j);
+                            }
+                            changed = true;
+                        }
+                        if changed && emit_now {
+                            app.notify_jobs();
+                        }
+                    }
+                },
+            )
+            .map_err(|err| match err {
+                direct::DirectDownloadError::Cancelled => RunOutcome::Cancelled,
+                direct::DirectDownloadError::Paused => RunOutcome::Paused,
+                direct::DirectDownloadError::Failed(msg) => RunOutcome::Failed(msg),
+            })?;
+            return Ok(intclip_hls::DownloadResult {
+                path: out_res.path,
+                size_bytes: out_res.size_bytes,
+                downloaded_bytes: out_res.downloaded_bytes,
+                selected_quality_label: Some(out_res.quality_label),
+                subtitle_files: Vec::new(),
+                subtitle_languages: Vec::new(),
+            });
+        }
         if params.source_type == "web" {
             wait_web_host_stagger(&app, &host_key, &cancel, &pause, &id, run_id)?;
             let web_concurrency = effective_web_concurrency(
@@ -5219,6 +5422,89 @@ mod tests {
         assert_eq!(updated["completedSegments"], 0);
         assert_eq!(updated["totalSegments"], 0);
         assert_eq!(updated["elapsedMs"], 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_start_download_creates_job_with_direct_source_type() {
+        let root = temp_engine_dir("direct-start");
+        let app = test_app(&root, 2);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server_stream, _) = listener.accept().unwrap();
+
+        let payload = json!({
+            "url": "https://cdn.example.com/clip.mp4?stream=1",
+            "sourceType": "direct",
+            "outputName": "clip"
+        });
+        start_download(&mut server_stream, &payload, &app).unwrap();
+        drop(server_stream);
+
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 202 "), "expected 202, got: {raw}");
+        let body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        let job_id = parsed["id"].as_str().expect("response must include job id");
+        assert!(parsed.get("thumbnail").is_none());
+
+        let jobs = app.jobs.lock().unwrap();
+        let job = &jobs[job_id];
+        assert_eq!(job["sourceType"], "direct");
+        assert_eq!(job["outputName"], "clip");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inspect_hls_text_exposes_master_variant_urls_and_media_flag() {
+        let root = temp_engine_dir("hls-variants");
+        let app = test_app(&root, 2);
+        let headers = HashMap::new();
+
+        let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Default\",DEFAULT=YES,URI=\"audio/main.m3u8\"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",LANGUAGE=\"en\",URI=\"subs/en.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,AUDIO=\"aud\",SUBTITLES=\"subs\"
+720p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO=\"aud\",SUBTITLES=\"subs\"
+360p/index.m3u8
+";
+        let master_res = inspect_hls_text(
+            master,
+            "https://cdn.example.com/hls/master.m3u8",
+            false,
+            &headers,
+            &app,
+        )
+        .unwrap();
+        assert!(master_res.is_master);
+        assert_eq!(
+            master_res.variant_urls,
+            vec![
+                "https://cdn.example.com/hls/720p/index.m3u8",
+                "https://cdn.example.com/hls/360p/index.m3u8",
+                "https://cdn.example.com/hls/audio/main.m3u8",
+                "https://cdn.example.com/hls/subs/en.m3u8",
+            ]
+        );
+
+        let media = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+        let media_res = inspect_hls_text(
+            media,
+            "https://cdn.example.com/hls/720p/index.m3u8",
+            false,
+            &headers,
+            &app,
+        )
+        .unwrap();
+        assert!(!media_res.is_master);
+        assert!(media_res.variant_urls.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

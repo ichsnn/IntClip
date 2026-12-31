@@ -8,6 +8,7 @@ function apiFetch(path, init = {}) {
   });
 }
 let currentTabId = null;
+let currentTabUrl = "";
 const launching = new Set();
 let clipDragging = false;
 const releaseClipDrag = () => { clipDragging = false; };
@@ -30,6 +31,8 @@ const FALLBACK_KEY = "hlsDownloaderState";
 const DL_ICON = `<svg class="btn-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m6 11 6 6 6-6"/><path d="M4 21h16"/></svg>`;
 const PLAY_ICON = `<svg class="btn-icon" width="11" height="11" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M4.5 3.6c0-.8.87-1.3 1.56-.88l7.06 4.4c.65.4.65 1.36 0 1.76l-7.06 4.4c-.69.43-1.56-.07-1.56-.88z"/></svg>`;
 const FOLDER_ICON = `<svg class="btn-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
+const CLIP_ICON = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><path d="M8.12 8.12 12 12"/><path d="M20 4 8.12 15.88"/><circle cx="6" cy="18" r="3"/><path d="M14.8 14.8 20 20"/></svg>`;
+const CHEVRON_ICON = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>`;
 const qualityCache = new Map();
 const qualityRequests = new Map();
 const thumbnailCache = new Map();
@@ -121,13 +124,125 @@ async function localSet(values) {
   localStorage.setItem(FALLBACK_KEY, JSON.stringify({ ...saved, ...values }));
 }
 
+async function sessionGet(key) {
+  return chrome.storage?.session ? chrome.storage.session.get(key) : {};
+}
+async function sessionSet(values) {
+  if (chrome.storage?.session) return chrome.storage.session.set(values);
+}
+async function sessionRemove(key) {
+  if (chrome.storage?.session) return chrome.storage.session.remove(key);
+}
+const popupStateKey = tabId => `popupState:${tabId}`;
+
+function persistTabPopupState() {
+  if (currentTabId == null || !currentTabUrl) return;
+  const route = $("route")?.value || DEFAULTS.networkRoute;
+  const useBrowserSession = Boolean($("useBrowserSession")?.checked);
+  const streams = {};
+  let count = 0;
+  for (const [url, qs] of qualityCache.entries()) {
+    if (count >= 30) break;
+    const thumb = thumbnailCache.get(url);
+    streams[url] = {
+      loading: Boolean(qs.loading),
+      qualities: Array.isArray(qs.qualities) ? qs.qualities : [],
+      selectedId: qs.selectedId ?? null,
+      selected: qs.selected ?? null,
+      sourceType: qs.sourceType || undefined,
+      resolvedUrl: qs.resolvedUrl || undefined,
+      isMaster: qs.isMaster === true,
+      variantUrls: Array.isArray(qs.variantUrls) ? qs.variantUrls : undefined,
+      durationSecs: Number.isFinite(qs.durationSecs) && qs.durationSecs > 0 ? qs.durationSecs : undefined,
+      title: qs.title || undefined,
+      error: qs.error || undefined,
+      clipOpen: Boolean(qs.clipOpen),
+      clipStart: typeof qs.clipStart === "string" ? qs.clipStart : "",
+      clipEnd: typeof qs.clipEnd === "string" ? qs.clipEnd : "",
+      clipAccurate: qs.clipAccurate === true,
+      thumbnail: typeof thumb === "string" && thumb.length <= 200_000 ? thumb : undefined
+    };
+    count++;
+  }
+  sessionSet({
+    [popupStateKey(currentTabId)]: {
+      tabUrl: currentTabUrl,
+      route,
+      useBrowserSession,
+      savedAt: Date.now(),
+      streams
+    }
+  }).catch(() => {});
+}
+
+async function restoreTabPopupState() {
+  if (currentTabId == null || !currentTabUrl) return;
+  try {
+    const [settings, stored] = await Promise.all([
+      localGet(DEFAULTS),
+      sessionGet(popupStateKey(currentTabId))
+    ]);
+    const saved = stored?.[popupStateKey(currentTabId)];
+    if (
+      !saved ||
+      saved.tabUrl !== currentTabUrl ||
+      saved.route !== settings.networkRoute ||
+      saved.useBrowserSession !== (settings.useBrowserSession === true) ||
+      !saved.streams ||
+      typeof saved.streams !== "object"
+    ) {
+      if (saved) sessionRemove(popupStateKey(currentTabId)).catch(() => {});
+      return;
+    }
+    for (const [url, entry] of Object.entries(saved.streams)) {
+      if (!entry || typeof entry !== "object") continue;
+      const hasLoadedQualities = !entry.loading && Array.isArray(entry.qualities) && entry.qualities.length > 0 && !entry.error;
+      const hasUserState = Boolean(entry.clipOpen || entry.clipStart || entry.clipEnd || entry.clipAccurate || entry.selected);
+      if (!hasLoadedQualities && !hasUserState) continue;
+      if (hasLoadedQualities) {
+        qualityCache.set(url, {
+          loading: false,
+          qualities: entry.qualities,
+          selectedId: entry.selectedId ?? null,
+          selected: entry.selected ?? null,
+          sourceType: entry.sourceType,
+          resolvedUrl: typeof entry.resolvedUrl === "string" ? entry.resolvedUrl : undefined,
+          isMaster: entry.isMaster === true,
+          variantUrls: Array.isArray(entry.variantUrls) ? entry.variantUrls : undefined,
+          durationSecs: Number.isFinite(entry.durationSecs) && entry.durationSecs > 0 ? entry.durationSecs : undefined,
+          title: entry.title,
+          clipOpen: Boolean(entry.clipOpen),
+          clipStart: typeof entry.clipStart === "string" ? entry.clipStart : "",
+          clipEnd: typeof entry.clipEnd === "string" ? entry.clipEnd : "",
+          clipAccurate: entry.clipAccurate === true
+        });
+      } else {
+        qualityCache.set(url, {
+          loading: true,
+          qualities: [],
+          selected: entry.selected ?? null,
+          durationSecs: Number.isFinite(entry.durationSecs) && entry.durationSecs > 0 ? entry.durationSecs : undefined,
+          clipOpen: Boolean(entry.clipOpen),
+          clipStart: typeof entry.clipStart === "string" ? entry.clipStart : "",
+          clipEnd: typeof entry.clipEnd === "string" ? entry.clipEnd : "",
+          clipAccurate: entry.clipAccurate === true
+        });
+      }
+      if (typeof entry.thumbnail === "string" && entry.thumbnail) {
+        thumbnailCache.set(url, entry.thumbnail);
+      }
+    }
+  } catch { /* Ignore corrupt session state */ }
+}
+
 async function getCurrentTab() {
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
   currentTabId = tabs[0]?.id ?? null;
+  currentTabUrl = tabs[0]?.url ?? "";
 }
 
 function hostOf(rawUrl) {
-  try { return new URL(rawUrl).hostname; } catch { return "Detected HLS"; }
+  try { return new URL(rawUrl).hostname.replace(/^www\./i, ""); } catch { return "Detected stream"; }
 }
 
 function createStreamCardState(item, qualityState) {
@@ -142,9 +257,14 @@ function createStreamCardState(item, qualityState) {
   detail.className = "card-detail";
   const title = document.createElement("strong");
   title.className = "video-title";
+  const metaRow = document.createElement("div");
+  metaRow.className = "stream-meta-row";
+  const sourceBadge = document.createElement("span");
+  sourceBadge.className = "source-badge native";
   const meta = document.createElement("span");
   meta.className = "stream-meta";
   meta.textContent = hostOf(item.url);
+  metaRow.append(sourceBadge, meta);
   const url = document.createElement("span");
   url.className = "stream-url";
   url.textContent = item.url;
@@ -165,6 +285,7 @@ function createStreamCardState(item, qualityState) {
     thumbnailSource: "",
     detail,
     title,
+    sourceBadge,
     meta,
     urlEl: url,
     select,
@@ -178,10 +299,11 @@ function createStreamCardState(item, qualityState) {
 
   select.addEventListener("change", () => {
     state.qualityState.selected = select.value;
+    persistTabPopupState();
   });
   action.addEventListener("click", () => startDownload(state.item, action));
 
-  detail.append(title, meta, url);
+  detail.append(title, metaRow, url);
   row.append(thumbnail, detail, action);
   return state;
 }
@@ -228,24 +350,39 @@ function updateStreamCardState(state, item, qualityState, streamIndex) {
 
   const needsYtdlp = requiresYtdlp(item, qualityState);
   const ytdlpMissing = needsYtdlp && ytdlpAvailable === false;
-  if (streamIndex < 3 && item.sourceType !== "web" && !thumbnailCache.has(item.url) && !thumbnailRequests.has(item.url)) {
+  if (streamIndex < 3 && item.sourceType !== "web" && item.sourceType !== "direct" && !thumbnailCache.has(item.url) && !thumbnailRequests.has(item.url)) {
     loadPlaylistThumbnail(item);
   }
 
+  const effectiveSourceType = qualityState?.sourceType || item?.sourceType || "hls";
+  const engineMeta = sourceEngineMeta(effectiveSourceType);
+  setText(state.sourceBadge, engineMeta.badge);
+  state.sourceBadge.className = `source-badge ${engineMeta.kind}`;
+  if (state.sourceBadge.title !== engineMeta.title) state.sourceBadge.title = engineMeta.title;
+  setText(state.meta, hostOf(item.url));
+
+  const tagOptions = !qualityState.loading && !ytdlpMissing;
   const choices = ytdlpMissing && (!qualityState.qualities.length || qualityState.error)
-    ? [{ id: "", label: "yt-dlp required" }]
-    : qualityState.loading ? [{ id: "", label: "Loading qualities…" }]
-    : qualityState.qualities.length ? qualityState.qualities : [{ id: "", label: "Auto · engine default" }];
-  const choicesKey = choices.map(q => `${q.id == null ? "" : String(q.id)}\x00${q.label}`).join("\x01");
+    ? [{ id: "", label: "Install yt-dlp" }]
+    : qualityState.loading ? [{ id: "", label: "Loading…" }]
+    : qualityState.qualities.length ? qualityState.qualities : [{ id: "", label: "Auto" }];
+  const choicesKey = `${tagOptions ? effectiveSourceType : ""}\x02` + choices.map(q => `${q.id == null ? "" : String(q.id)}\x00${q.label}`).join("\x01");
   if (state.choicesKey !== choicesKey) {
     state.choicesKey = choicesKey;
     const options = choices.map(quality => {
       const option = document.createElement("option");
       option.value = quality.id == null ? "" : String(quality.id);
-      option.textContent = quality.label;
+      option.textContent = tagOptions ? formatCleanQualityLabel(quality.label) : quality.label;
       return option;
     });
-    state.select.replaceChildren(...options);
+    if (tagOptions) {
+      const group = document.createElement("optgroup");
+      group.label = engineMeta.group;
+      group.append(...options);
+      state.select.replaceChildren(group);
+    } else {
+      state.select.replaceChildren(...options);
+    }
   }
   const nextVal = String(qualityState.selected ?? (qualityState.selectedId == null ? (choices[0]?.id ?? "") : String(qualityState.selectedId)));
   if (state.select.value !== nextVal) state.select.value = nextVal;
@@ -270,8 +407,7 @@ function updateStreamCardState(state, item, qualityState, streamIndex) {
   if (ytdlpMissing) {
     if (state.select.parentNode === state.detail) state.select.remove();
     if (state.clipControls) {
-      state.clipControls.toggle.remove();
-      state.clipControls.drawer.remove();
+      state.clipControls.section.remove();
       state.clipControls = null;
       state.clipQualityState = null;
       state.clipDur = null;
@@ -293,18 +429,155 @@ function updateStreamCardState(state, item, qualityState, streamIndex) {
     const dur = Number.isFinite(qualityState.durationSecs) && qualityState.durationSecs > 0 ? qualityState.durationSecs : null;
     if (!state.clipControls || state.clipQualityState !== qualityState || state.clipDur !== dur) {
       if (state.clipControls) {
-        state.clipControls.toggle.remove();
-        state.clipControls.drawer.remove();
+        state.clipControls.section.remove();
       }
       state.clipControls = buildClipControls(item, qualityState, state.action);
       state.clipQualityState = qualityState;
       state.clipDur = dur;
-      state.detail.insertBefore(state.clipControls.toggle, state.urlEl);
-      state.row.append(state.clipControls.drawer);
+      state.row.append(state.clipControls.section);
     } else {
       state.clipControls.syncUI();
     }
   }
+}
+
+function normalizeStreamUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  const hashIdx = s.indexOf("#");
+  return hashIdx >= 0 ? s.slice(0, hashIdx) : s;
+}
+
+function isGenericStreamTitle(title) {
+  const t = String(title || "").trim().toLowerCase();
+  return !t || t === "hls video" || t === "direct video" || t === "web video" || t === "videoplayback" || t === "get_video";
+}
+
+function streamPriority(item, qs, canonicalTarget) {
+  let score = 0;
+  if (qs?.isMaster === true || (qs?.variantUrls?.length || 0) > 0) score += 100;
+  if (qs && !qs.loading && !qs.error && (qs.qualities?.length || 0) > 0) score += 50;
+  if ((qs?.clipStart || "").trim() || (qs?.clipEnd || "").trim()) score += 40;
+  if ((qs?.sourceType || item.sourceType) !== "web") score += 25;
+  if (normalizeStreamUrl(item.url) === canonicalTarget) score += 15;
+  score += Math.min(10, qs?.qualities?.length || 0);
+  return score;
+}
+
+function collectMasterChildMap(rawStreams) {
+  const masterChildUrls = new Map();
+  for (const item of rawStreams) {
+    const qs = qualityCache.get(item.url);
+    if (!qs?.isMaster && !(qs?.variantUrls?.length > 0)) continue;
+    const masterNorm = normalizeStreamUrl(qs.resolvedUrl || item.url);
+    for (const vUrl of qs.variantUrls || []) {
+      const childNorm = normalizeStreamUrl(vUrl);
+      if (childNorm && childNorm !== masterNorm && !masterChildUrls.has(childNorm)) {
+        masterChildUrls.set(childNorm, item);
+      }
+    }
+  }
+  return masterChildUrls;
+}
+
+function mergeStreamMetadata(winner, loser) {
+  if (!loser || loser === winner) return winner;
+  const merged = { ...winner };
+  if (!merged.thumbnail && loser.thumbnail) {
+    merged.thumbnail = loser.thumbnail;
+    merged.thumbnailKind = loser.thumbnailKind;
+  }
+  if (!merged.durationSecs && loser.durationSecs) {
+    merged.durationSecs = loser.durationSecs;
+  }
+  if (isGenericStreamTitle(merged.title) && !isGenericStreamTitle(loser.title)) {
+    merged.title = loser.title;
+  }
+  if (loser.browserHeadersByOrigin && Object.keys(loser.browserHeadersByOrigin).length) {
+    merged.browserHeadersByOrigin = {
+      ...(loser.browserHeadersByOrigin || {}),
+      ...(merged.browserHeadersByOrigin || {})
+    };
+  }
+  return merged;
+}
+
+function dedupeStreams(rawStreams) {
+  if (!Array.isArray(rawStreams) || rawStreams.length <= 1) return rawStreams || [];
+
+  // Pass 1: Suppress HLS media/audio/subtitle variants covered by a Master playlist.
+  const masterChildUrls = collectMasterChildMap(rawStreams);
+  const afterMaster = [];
+  for (const item of rawStreams) {
+    const qs = qualityCache.get(item.url);
+    const parent = masterChildUrls.get(normalizeStreamUrl(item.url))
+      || (qs?.resolvedUrl ? masterChildUrls.get(normalizeStreamUrl(qs.resolvedUrl)) : null)
+      || (item.redirectTarget ? masterChildUrls.get(normalizeStreamUrl(item.redirectTarget)) : null);
+    if (parent && parent.url !== item.url && !qs?.isMaster) {
+      if (!parent.durationSecs && item.durationSecs) parent.durationSecs = item.durationSecs;
+      if (!parent.thumbnail && item.thumbnail) {
+        parent.thumbnail = item.thumbnail;
+        parent.thumbnailKind = item.thumbnailKind;
+      }
+      continue;
+    }
+    afterMaster.push(item);
+  }
+
+  // Pass 2: Merge redirect chains (resolvedUrl / redirectTarget -> canonical target).
+  const directTargetOf = new Map();
+  for (const item of afterMaster) {
+    const qs = qualityCache.get(item.url);
+    const target = normalizeStreamUrl(qs?.resolvedUrl || item.redirectTarget || item.url);
+    const selfNorm = normalizeStreamUrl(item.url);
+    if (target && target !== selfNorm) {
+      directTargetOf.set(selfNorm, target);
+    }
+  }
+  const canonicalOf = (rawUrl) => {
+    let cur = normalizeStreamUrl(rawUrl);
+    const seen = new Set([cur]);
+    for (let i = 0; i < 4; i++) {
+      const next = directTargetOf.get(cur);
+      if (!next || seen.has(next)) break;
+      seen.add(next);
+      cur = next;
+    }
+    return cur;
+  };
+
+  const groups = new Map();
+  for (const item of afterMaster) {
+    const key = canonicalOf(item.url);
+    let group = groups.get(key);
+    if (!group) groups.set(key, group = []);
+    group.push(item);
+  }
+
+  const deduped = [];
+  for (const [canonicalTarget, group] of groups.entries()) {
+    if (group.length === 1) {
+      deduped.push(group[0]);
+      continue;
+    }
+    let winner = group[0];
+    let bestScore = streamPriority(winner, qualityCache.get(winner.url), canonicalTarget);
+    for (let i = 1; i < group.length; i++) {
+      const candidate = group[i];
+      const score = streamPriority(candidate, qualityCache.get(candidate.url), canonicalTarget);
+      if (score > bestScore) {
+        winner = candidate;
+        bestScore = score;
+      }
+    }
+    let mergedWinner = { ...winner };
+    for (const item of group) {
+      if (item !== winner) {
+        mergedWinner = mergeStreamMetadata(mergedWinner, item);
+      }
+    }
+    deduped.push(mergedWinner);
+  }
+  return deduped;
 }
 
 function refreshStreams(manual = false, fromAutoPoll = false) {
@@ -313,8 +586,7 @@ function refreshStreams(manual = false, fromAutoPoll = false) {
   const refreshButton = $("refreshStreams");
   if (!manual && (
     clipDragging ||
-    (fromAutoPoll && list.querySelector(".clip-drawer:not(.hidden)")) ||
-    (list.contains(document.activeElement) && document.activeElement.matches(".quality-select, .clip-toggle, .clip-drawer, .clip-drawer *"))
+    (list.contains(document.activeElement) && document.activeElement.matches(".quality-select, .clip-input, .clip-range"))
   )) {
     return Promise.resolve();
   }
@@ -353,13 +625,47 @@ function refreshStreams(manual = false, fromAutoPoll = false) {
       const data = await chrome.runtime.sendMessage({ type: "GET_STREAMS", tabId: currentTabId, useBrowserSession: settings.useBrowserSession === true });
       if (manual) await new Promise(resolve => setTimeout(resolve, 350));
       const streams = data?.streams || [];
-      setText($("detectState"), streams.length ? `${streams.length} found` : "Scanning this tab");
       if (!streams.length) {
+        setText($("detectState"), "Scanning this tab");
         streamCards.clear();
-        renderEmptyState(list, "HLS playlists will show up here when this page requests them. Video playback is not required.");
+        qualityCache.clear();
+        thumbnailCache.clear();
+        sessionRemove(popupStateKey(currentTabId)).catch(() => {});
+        renderEmptyState(list, "HLS playlists and direct videos will show up here when this page requests them. Video playback is not required.");
         return;
       }
-      const nextUrls = new Set(streams.map(item => item.url));
+      const liveRawUrls = new Set(streams.map(s => s.url));
+      let prunedStale = false;
+      for (const cachedUrl of [...qualityCache.keys()]) {
+        if (!liveRawUrls.has(cachedUrl)) {
+          qualityCache.delete(cachedUrl);
+          prunedStale = true;
+        }
+      }
+      for (const cachedUrl of [...thumbnailCache.keys()]) {
+        if (!liveRawUrls.has(cachedUrl)) {
+          thumbnailCache.delete(cachedUrl);
+        }
+      }
+      if (prunedStale) persistTabPopupState();
+      const knownChildren = collectMasterChildMap(streams);
+      for (const item of streams) {
+        const isKnownChild = knownChildren.has(normalizeStreamUrl(item.url));
+        let qualityState = qualityCache.get(item.url);
+        if (!qualityState && !isKnownChild) {
+          qualityState = { loading: true, qualities: [], selected: null };
+          qualityCache.set(item.url, qualityState);
+          loadQualityOptions(item);
+        } else if (qualityState?.loading && !qualityRequests.has(item.url) && !isKnownChild) {
+          loadQualityOptions(item);
+        }
+        if (qualityState && !qualityState.durationSecs && Number.isFinite(Number(item.durationSecs)) && Number(item.durationSecs) > 0) {
+          qualityState.durationSecs = Number(item.durationSecs);
+        }
+      }
+      const visibleStreams = dedupeStreams(streams);
+      setText($("detectState"), visibleStreams.length ? `${visibleStreams.length} found` : "Scanning this tab");
+      const nextUrls = new Set(visibleStreams.map(item => item.url));
       for (const [url, state] of streamCards) {
         if (!nextUrls.has(url)) {
           state.row.remove();
@@ -371,7 +677,7 @@ function refreshStreams(manual = false, fromAutoPoll = false) {
           child.remove();
         }
       }
-      for (const [streamIndex, item] of streams.entries()) {
+      for (const [streamIndex, item] of visibleStreams.entries()) {
         let qualityState = qualityCache.get(item.url);
         if (!qualityState) {
           qualityState = { loading: true, qualities: [], selected: null };
@@ -419,7 +725,7 @@ function loadQualityOptions(item) {
     const settings = await localGet(DEFAULTS);
     const response = await apiFetch("/qualities", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, useProxy: settings.networkRoute === "proxy", browserHeadersByOrigin: settings.useBrowserSession ? item.browserHeadersByOrigin : undefined })
+      body: JSON.stringify({ url, sourceType: item?.sourceType, useProxy: settings.networkRoute === "proxy", browserHeadersByOrigin: item.browserHeadersByOrigin && Object.keys(item.browserHeadersByOrigin).length ? item.browserHeadersByOrigin : undefined })
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Could not read playlist qualities.");
@@ -429,6 +735,9 @@ function loadQualityOptions(item) {
     state.qualities = data.qualities || [];
     state.selectedId = data.selectedId;
     if (data.sourceType) state.sourceType = data.sourceType;
+    if (typeof data.resolvedUrl === "string" && data.resolvedUrl) state.resolvedUrl = data.resolvedUrl;
+    if (typeof data.isMaster === "boolean") state.isMaster = data.isMaster;
+    if (Array.isArray(data.variantUrls)) state.variantUrls = data.variantUrls;
     if (Number.isFinite(Number(data.durationSecs)) && Number(data.durationSecs) > 0) {
       state.durationSecs = Number(data.durationSecs);
     }
@@ -439,6 +748,7 @@ function loadQualityOptions(item) {
     if (state) { state.loading = false; state.error = error.message; state.qualities = [{ id: "", label: "Auto · engine default" }]; }
   }).finally(() => {
     qualityRequests.delete(url);
+    persistTabPopupState();
     refreshStreams();
   });
   qualityRequests.set(url, request);
@@ -451,7 +761,7 @@ function loadPlaylistThumbnail(item) {
     const settings = await localGet(DEFAULTS);
     const response = await apiFetch("/thumbnail", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, useProxy: settings.networkRoute === "proxy", browserHeadersByOrigin: settings.useBrowserSession ? item.browserHeadersByOrigin : undefined })
+      body: JSON.stringify({ url, sourceType: item?.sourceType, useProxy: settings.networkRoute === "proxy", browserHeadersByOrigin: item.browserHeadersByOrigin && Object.keys(item.browserHeadersByOrigin).length ? item.browserHeadersByOrigin : undefined })
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Preview unavailable");
@@ -460,6 +770,7 @@ function loadPlaylistThumbnail(item) {
     thumbnailCache.set(url, null);
   }).finally(() => {
     thumbnailRequests.delete(url);
+    persistTabPopupState();
     refreshStreams();
   });
   thumbnailRequests.set(url, request);
@@ -521,17 +832,39 @@ $("speedLimit").addEventListener("change", () => {
 });
 $("route").addEventListener("change", async () => {
   await localSet({ networkRoute: $("route").value });
-  qualityCache.clear(); qualityRequests.clear();
+  qualityCache.clear(); qualityRequests.clear(); thumbnailCache.clear();
+  if (currentTabId != null) sessionRemove(popupStateKey(currentTabId)).catch(() => {});
   refreshStreams();
 });
 $("useBrowserSession").addEventListener("change", async () => {
   const enabled = $("useBrowserSession").checked;
   await localSet({ useBrowserSession: enabled });
   chrome.runtime.sendMessage({ type: "SET_BROWSER_SESSION", enabled }).catch(() => {});
-  qualityCache.clear(); qualityRequests.clear();
+  qualityCache.clear(); qualityRequests.clear(); thumbnailCache.clear();
+  if (currentTabId != null) sessionRemove(popupStateKey(currentTabId)).catch(() => {});
   if (enabled) $("footerStatus").textContent = "Play or refresh the stream to capture session headers";
   refreshStreams();
 });
+
+function sourceEngineMeta(sourceType) {
+  if (sourceType === "web") {
+    return { badge: "yt-dlp", group: "yt-dlp", kind: "ytdlp", title: "Handled by yt-dlp" };
+  }
+  if (sourceType === "direct") {
+    return { badge: "Native", group: "Native · Direct", kind: "native", title: "Handled by native parallel HTTP downloader" };
+  }
+  return { badge: "Native", group: "Native · HLS", kind: "native", title: "Handled by native HLS downloader" };
+}
+
+function formatCleanQualityLabel(rawLabel) {
+  const text = String(rawLabel || "Auto").trim();
+  if (/^best available$/i.test(text)) return "Best quality";
+  if (/^auto\s*[·-]\s*engine default$/i.test(text)) return "Auto";
+  if (/^source playlist quality$/i.test(text)) return "Source quality";
+  const audioMatch = /^audio only\s*\((m4a|mp3)\)$/i.exec(text);
+  if (audioMatch) return `Audio · ${audioMatch[1].toUpperCase()}`;
+  return text.replace(/^direct\s+(?=(?:mp4|webm|mov|mkv|video)\b)/i, "");
+}
 
 function requiresYtdlp(item, qualityState) {
   return (qualityState?.sourceType || item?.sourceType) === "web";
@@ -667,20 +1000,33 @@ function buildClipControls(item, qualityState, actionButton) {
   const isOpen = Boolean(qualityState.clipOpen || qualityState.clipStart || qualityState.clipEnd);
   qualityState.clipOpen = isOpen;
 
+  const section = document.createElement("div");
+  section.className = "clip-section";
+
   const toggle = document.createElement("button");
   toggle.type = "button";
   toggle.className = "clip-toggle";
   toggle.setAttribute("aria-expanded", String(isOpen));
 
-  const toggleArrow = document.createElement("span");
-  toggleArrow.className = "clip-toggle-arrow";
-  const toggleText = document.createElement("span");
-  toggleText.className = "clip-toggle-text";
-  toggle.append(toggleArrow, toggleText);
+  const toggleIcon = document.createElement("span");
+  toggleIcon.className = "clip-toggle-icon";
+  toggleIcon.setAttribute("aria-hidden", "true");
+  toggleIcon.innerHTML = CLIP_ICON;
+  const toggleLabel = document.createElement("span");
+  toggleLabel.className = "clip-toggle-label";
+  toggleLabel.textContent = "Trim clip";
+  const toggleBadge = document.createElement("span");
+  toggleBadge.className = "clip-toggle-badge";
+  const toggleChevron = document.createElement("span");
+  toggleChevron.className = "clip-toggle-chevron";
+  toggleChevron.setAttribute("aria-hidden", "true");
+  toggleChevron.innerHTML = CHEVRON_ICON;
+  toggle.append(toggleIcon, toggleLabel, toggleBadge, toggleChevron);
 
   const drawer = document.createElement("div");
   drawer.className = "clip-drawer";
   drawer.classList.toggle("hidden", !isOpen);
+  section.append(toggle, drawer);
 
   // Header: live status / range summary + Reset button
   const head = document.createElement("div");
@@ -791,6 +1137,7 @@ function buildClipControls(item, qualityState, actionButton) {
     }
     if (!qualityState.durationSecs && Number.isFinite(info.duration) && info.duration > 0) {
       qualityState.durationSecs = info.duration;
+      persistTabPopupState();
       const cardState = streamCards.get(item.url);
       if (cardState) {
         updateStreamCardState(cardState, cardState.item, qualityState, 0);
@@ -799,6 +1146,7 @@ function buildClipControls(item, qualityState, actionButton) {
       }
       return;
     }
+    persistTabPopupState();
     syncUI();
   };
 
@@ -838,16 +1186,20 @@ function buildClipControls(item, qualityState, actionButton) {
     const st = evaluateClipState(qualityState);
     const hasAnyValue = Boolean((qualityState.clipStart || "").trim() || (qualityState.clipEnd || "").trim() || qualityState.clipAccurate);
 
-    toggleArrow.textContent = qualityState.clipOpen ? "▾" : "▸";
+    section.classList.toggle("active", st.active && st.ok);
+    section.classList.toggle("error", !st.ok);
     toggle.setAttribute("aria-expanded", String(Boolean(qualityState.clipOpen)));
     toggle.classList.toggle("active", st.active && st.ok);
     toggle.classList.toggle("error", !st.ok);
     if (!st.ok) {
-      toggleText.textContent = "Trim clip · invalid range";
+      toggleBadge.className = "clip-toggle-badge error";
+      toggleBadge.textContent = "Invalid range";
     } else if (st.active) {
-      toggleText.textContent = `Trim clip · ${st.rangeText} (${st.lengthText})`;
+      toggleBadge.className = "clip-toggle-badge pill";
+      toggleBadge.textContent = `${st.rangeText} · ${st.lengthText}`;
     } else {
-      toggleText.textContent = "Trim clip";
+      toggleBadge.className = "clip-toggle-badge";
+      toggleBadge.textContent = dur !== null ? formatClipTime(dur) : "Optional";
     }
 
     statusEl.classList.toggle("error", !st.ok);
@@ -897,6 +1249,7 @@ function buildClipControls(item, qualityState, actionButton) {
   toggle.addEventListener("click", () => {
     qualityState.clipOpen = !qualityState.clipOpen;
     drawer.classList.toggle("hidden", !qualityState.clipOpen);
+    persistTabPopupState();
     syncUI();
   });
 
@@ -906,15 +1259,18 @@ function buildClipControls(item, qualityState, actionButton) {
     qualityState.clipAccurate = false;
     startField.input.value = "";
     endField.input.value = "";
+    persistTabPopupState();
     syncUI();
   });
 
   startField.input.addEventListener("input", () => {
     qualityState.clipStart = startField.input.value;
+    persistTabPopupState();
     syncUI();
   });
   endField.input.addEventListener("input", () => {
     qualityState.clipEnd = endField.input.value;
+    persistTabPopupState();
     syncUI();
   });
 
@@ -924,14 +1280,15 @@ function buildClipControls(item, qualityState, actionButton) {
       const formatted = formatClipTime(parsed.value);
       input.value = formatted;
       qualityState[key] = formatted;
+      persistTabPopupState();
       syncUI();
     }
   };
   startField.input.addEventListener("blur", () => normalizeOnBlur(startField.input, "clipStart"));
   endField.input.addEventListener("blur", () => normalizeOnBlur(endField.input, "clipEnd"));
 
-  fastBtn.addEventListener("click", () => { qualityState.clipAccurate = false; syncUI(); });
-  exactBtn.addEventListener("click", () => { qualityState.clipAccurate = true; syncUI(); });
+  fastBtn.addEventListener("click", () => { qualityState.clipAccurate = false; persistTabPopupState(); syncUI(); });
+  exactBtn.addEventListener("click", () => { qualityState.clipAccurate = true; persistTabPopupState(); syncUI(); });
 
   if (startRange && endRange) {
     const startDrag = () => { clipDragging = true; };
@@ -948,6 +1305,7 @@ function buildClipControls(item, qualityState, actionButton) {
       startRange.value = String(val);
       qualityState.clipStart = val <= 0 ? "" : formatClipTime(val);
       startField.input.value = qualityState.clipStart;
+      persistTabPopupState();
       syncUI();
     });
     endRange.addEventListener("input", () => {
@@ -956,12 +1314,13 @@ function buildClipControls(item, qualityState, actionButton) {
       endRange.value = String(val);
       qualityState.clipEnd = val >= sliderMax ? "" : formatClipTime(val);
       endField.input.value = qualityState.clipEnd;
+      persistTabPopupState();
       syncUI();
     });
   }
 
   syncUI();
-  return { toggle, drawer, syncUI };
+  return { section, toggle, drawer, syncUI };
 }
 
 async function startDownload(item, button) {
@@ -985,11 +1344,11 @@ async function startDownload(item, button) {
       url: item.url,
       sourceType: qualityState?.sourceType || item.sourceType,
       concurrency: Number(settings.workerCount) || 8,
-      outputName: qualityState?.title || item.title || "HLS video",
+      outputName: qualityState?.title || item.title || (item.sourceType === "direct" ? "Direct video" : "HLS video"),
       qualityId,
       qualityLabel: selectedChoice?.label || undefined,
       useProxy: settings.networkRoute === "proxy",
-      browserHeadersByOrigin: settings.useBrowserSession ? item.browserHeadersByOrigin : undefined
+      browserHeadersByOrigin: item.browserHeadersByOrigin && Object.keys(item.browserHeadersByOrigin).length ? item.browserHeadersByOrigin : undefined
     };
     if (clipState.active) {
       if (clipState.startSeconds !== null) payload.clipStartSeconds = clipState.startSeconds;
@@ -1003,6 +1362,7 @@ async function startDownload(item, button) {
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Could not start download.");
+    if (!result?.id) throw new Error(result?.error || "Engine did not create a download job.");
     const stored = await localGet(["trackedJobIds", "jobStatuses"]);
     const nextJobStatuses = { ...(stored.jobStatuses || {}), [result.id]: "queued" };
     if (lastJobStatuses !== null) lastJobStatuses = { ...lastJobStatuses, [result.id]: "queued" };
@@ -1336,7 +1696,7 @@ function updateJobCardState(state, job) {
   }
 
   const canPlay = job.status === "completed" && Boolean(job.fileAvailable);
-  const isRunning = ["queued", "downloading_playlist", "downloading_segments", "merging", "remuxing", "running"].includes(job.status);
+  const isRunning = ["queued", "downloading_playlist", "downloading_segments", "downloading_media", "merging", "remuxing", "running"].includes(job.status);
   const isPausedStatus = job.status === "paused";
   const canResume = isPausedStatus && job.canResume !== false;
   const canRetry = ["error", "cancelled"].includes(job.status) && job.canRetry !== false;
@@ -1581,6 +1941,10 @@ async function connectEvents() {
   }
 }
 
+window.addEventListener("pagehide", () => {
+  persistTabPopupState();
+});
+
 window.addEventListener("unload", () => {
   stopEvents();
   for (const url of historyThumbCache.values()) {
@@ -1626,7 +1990,7 @@ $("refreshStreams").addEventListener("click", () => {
 
 async function renderExtUpdateInfo(info) {
   extUpdateInfo = info || null;
-  const manifestVersion = chrome.runtime?.getManifest?.().version || "0.3.3";
+  const manifestVersion = chrome.runtime?.getManifest?.().version || "0.3.4";
   $("extUpdateVersion").textContent = `v${info?.currentVersion || manifestVersion}`;
   const pill = $("extUpdateStatus");
   const installBtn = $("installExtUpdate");
@@ -1727,6 +2091,12 @@ $("autoCheckExtUpdates").addEventListener("change", event => {
   localSet({ [AUTO_UPDATE_KEY]: event.target.checked });
 });
 
-loadSettings(); initExtUpdates(); checkEngine(); setInterval(() => { if (!sseConnected) checkEngine(); }, 5000); getCurrentTab().then(() => { refreshStreams(); setInterval(() => refreshStreams(false, true), 1800); });
+initExtUpdates(); checkEngine(); setInterval(() => { if (!sseConnected) checkEngine(); }, 5000);
+Promise.all([loadSettings(), getCurrentTab()])
+  .then(() => restoreTabPopupState())
+  .then(() => {
+    refreshStreams();
+    setInterval(() => refreshStreams(false, true), 1800);
+  });
 connectEvents(); refreshJobs(); setInterval(() => { if (!sseConnected) refreshJobs(); }, 4000);
 setInterval(tickElapsedTimes, 1000);

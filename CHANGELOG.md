@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-31
+
+### Added
+- **Direct video detection & resumable download (`intclip-engine`, `extension`, `intclip-desktop`)**:
+  - Added `sourceType: "direct"` (`crates/intclip-engine/src/direct.rs`) for direct HTTP video URLs (`.mp4`, `.webm`, `.m4v`, `.mov`, `.mkv`, and `video/*` responses such as `tapecontent.net` and `googlevideo.com/videoplayback`), with `HEAD` / `Range: bytes=0-0` inspection, IPv4/IPv6 family matching for `&ip=` signed URLs, multi-connection parallel bounded HTTP `Range` chunking (`direct-checkpoint.json`) with automatic single-stream fallback, percent-decoded URL/`Content-Disposition` title extraction, speed limiting, pause/resume/cancel support, and optional FFmpeg clip trimming.
+  - Updated the browser extension (`extension/background.js`, `extension/popup.js`) to detect direct video responses via `webRequest.onHeadersReceived` (filtering out small previews/media segments), forward `sourceType: "direct"` for extensionless direct streams (e.g. `googlevideo.com/videoplayback`) with page-title fallback, capture browser session headers on media requests (including cross-origin iframes), and display direct streams without requiring `yt-dlp`.
+  - Updated `intclip-desktop` (`app.js`) to preserve `"direct"` in Add Download, Batch URLs, Playlist queues, and job details.
+
+### Fixed
+- **Windows `yt-dlp` Pause/Resume queue stall (`intclip-engine`)**:
+  - Terminated the full `yt-dlp` child process tree via `taskkill /PID <pid> /T /F` on Pause/Cancel so inherited pipes close immediately and resumed jobs dispatch without getting stuck in `Queued`.
+- **YouTube/web clip trimming HTTP 403 (`ffmpeg exited with code 3436169992`) (`intclip-engine`)**:
+  - Detected FFmpeg `AVERROR_HTTP_FORBIDDEN` (`3436169992` / `-858797304`) during `yt-dlp --download-sections` and automatically fell back to native `yt-dlp` download followed by local FFmpeg trimming (`build_local_trim_ffmpeg_args` / `trim_local_media_with_ffmpeg`).
+- **Stream deduplication, UI polish & engine badges (`intclip-engine`, `extension`, `intclip-desktop`)**:
+  - Exposed `isMaster` and `variantUrls` from `/qualities` and tracked HTTP redirects via `webRequest.onBeforeRedirect` (`redirectTarget` / `resolvedUrl`) so duplicate HLS Master+Media cards and redirector+target cards (e.g. `get_video` -> `.mp4?stream=1`) merge into a single stream card.
+  - Added color-coded `Native` vs `yt-dlp` engine badges, `<optgroup>` dropdown headers, cleaner quality copywriting, and a full-width Trim Clip accordion bar with scissors and chevron icons.
+- **Extension popup per-tab state persistence (`extension`)**:
+  - Persisted loaded stream qualities, selected quality, and clip trim draft (`clipStart`, `clipEnd`, `clipAccurate`, `clipOpen`) per tab in `chrome.storage.session` across popup close/focus loss while remaining on the same URL, clearing them on tab navigation, reload, or close and pruning stale stream cards/drafts when switching video resources or iframes on the same page.
+
+### Changed
+- Aligned version `0.3.4` across `Cargo.toml`, `crates/intclip-desktop/Cargo.toml`, `crates/intclip-desktop/tauri.conf.json`, `extension/manifest.json`, UI fallback labels, and `website/index.html`.
+
 ## [0.3.3] - 2026-12-31
 
 ### Fixed

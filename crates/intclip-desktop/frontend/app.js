@@ -557,7 +557,7 @@ function renderSelection() {
     ["Size", formatSize(job.fileSize ?? job.output?.sizeBytes)],
     ["Downloaded", formatSize(job.downloadedBytes)],
     ["Speed", isActive && !isQueued && !isPostProcess ? `${formatSize(job.speedBytesPerSec || 0)}/s` : "—"],
-    ["Segments", job.sourceType === "web" && !job.totalSegments ? "—" : `${job.completedSegments || 0} / ${job.totalSegments || 0}`],
+    ["Segments", job.sourceType !== "hls" && !job.totalSegments ? "—" : `${job.completedSegments || 0} / ${job.totalSegments || 0}`],
     ["Quality", job.qualityLabel || "—"],
     ...(job.clipLabel ? [["Clip", job.clipAccurate ? `${job.clipLabel} (exact)` : job.clipLabel]] : []),
     ...(job.subtitleLabel || job.subtitleLanguages?.length ? [[
@@ -2044,6 +2044,26 @@ function openAddDialog() {
   byId("add-url").focus();
 }
 
+function sourceEngineMeta(sourceType) {
+  if (sourceType === "web") {
+    return { badge: "yt-dlp", group: "yt-dlp", kind: "ytdlp" };
+  }
+  if (sourceType === "direct") {
+    return { badge: "Native · Direct", group: "Native · Direct", kind: "native" };
+  }
+  return { badge: "Native · HLS", group: "Native · HLS", kind: "native" };
+}
+
+function formatCleanQualityLabel(rawLabel) {
+  const text = String(rawLabel || "Auto").trim();
+  if (/^best available$/i.test(text)) return "Best quality";
+  if (/^auto\s*[·-]\s*engine default$/i.test(text)) return "Auto";
+  if (/^source playlist quality$/i.test(text)) return "Source quality";
+  const audioMatch = /^audio only\s*\((m4a|mp3)\)$/i.exec(text);
+  if (audioMatch) return `Audio · ${audioMatch[1].toUpperCase()}`;
+  return text.replace(/^direct\s+(?=(?:mp4|webm|mov|mkv|video)\b)/i, "");
+}
+
 async function fetchStreamInfo() {
   const url = byId("add-url").value.trim();
   const check = validateStreamUrl(url);
@@ -2074,7 +2094,7 @@ async function fetchStreamInfo() {
     const data = (await call("POST", "/qualities", { url, useProxy })) || {};
     if (seq !== addFetchSeq) return;
 
-    const sourceType = data.sourceType === "web" ? "web" : "hls";
+    const sourceType = data.sourceType === "web" ? "web" : data.sourceType === "direct" ? "direct" : "hls";
     const resolvedUrl = typeof data.resolvedUrl === "string" && data.resolvedUrl ? data.resolvedUrl : url;
     let thumbData = typeof data.thumbnail === "string" && data.thumbnail.startsWith("data:image/")
       ? data.thumbnail
@@ -2105,12 +2125,25 @@ async function fetchStreamInfo() {
       thumbBox.replaceChildren(createThumbPlaceholder(false, 18));
     }
 
+    const engineMeta = sourceEngineMeta(sourceType);
+    const badgeEl = byId("add-engine-badge");
+    if (badgeEl) {
+      badgeEl.textContent = engineMeta.badge;
+      badgeEl.className = `engine-badge engine-badge--${engineMeta.kind}`;
+      badgeEl.hidden = false;
+    }
+
     const select = byId("add-quality");
-    select.replaceChildren(...qualities.map(q => {
-      const opt = element("option", q.label || q.id || "Auto");
+    const group = element("optgroup");
+    group.label = engineMeta.group;
+    for (const q of qualities) {
+      const rawLabel = q.label || q.id || "Auto";
+      const opt = element("option", formatCleanQualityLabel(rawLabel));
+      opt.dataset.rawLabel = rawLabel;
       opt.value = q.id == null ? "" : String(q.id);
-      return opt;
-    }));
+      group.append(opt);
+    }
+    select.replaceChildren(group);
     select.value = defaultQualityId;
     select.disabled = qualities.length < 2;
 
@@ -2129,7 +2162,7 @@ async function fetchStreamInfo() {
     if (duration) summaryParts.push(duration);
     summaryParts.push(
       qualities.length === 1
-        ? qualities[0].label || "Source playlist"
+        ? formatCleanQualityLabel(qualities[0].label || "Source playlist")
         : `${qualities.length} qualities available`
     );
     byId("add-quality-summary").textContent = summaryParts.join(" · ");
@@ -2183,7 +2216,8 @@ async function submitBatchDownloads() {
   const errors = [];
   for (const item of valid) {
     const isM3u8 = /\.m3u8(?:$|[?#])/i.test(item.url);
-    const sourceType = isM3u8 ? "hls" : "web";
+    const isDirectMedia = /\.(?:mp4|webm|m4v|mov|mkv)(?:$|[?#])/i.test(item.url);
+    const sourceType = isM3u8 ? "hls" : isDirectMedia ? "direct" : "web";
     const outputName = suggestFileName(item.url);
     try {
       const result = await call("POST", "/download", {
@@ -2729,7 +2763,8 @@ async function submitPlaylistDownloads() {
   const errors = [];
   for (const entry of selected) {
     const isM3u8 = /\.m3u8(?:$|[?#])/i.test(entry.url);
-    const sourceType = isM3u8 ? "hls" : "web";
+    const isDirectMedia = /\.(?:mp4|webm|m4v|mov|mkv)(?:$|[?#])/i.test(entry.url);
+    const sourceType = isM3u8 ? "hls" : isDirectMedia ? "direct" : "web";
     const payload = {
       url: entry.url,
       sourceType,
@@ -2779,7 +2814,8 @@ async function submitAddDownload() {
   const outputName = byId("add-name").value.trim() || suggestFileName(url);
   const qualitySelect = byId("add-quality");
   const qualityId = qualitySelect.value || undefined;
-  const qualityLabel = qualitySelect.selectedOptions?.[0]?.textContent?.trim() || undefined;
+  const selectedOpt = qualitySelect.selectedOptions?.[0];
+  const qualityLabel = selectedOpt?.dataset?.rawLabel || selectedOpt?.textContent?.trim() || undefined;
   const useProxy = byId("add-route").value === "proxy";
   const concurrency = Number(byId("add-workers").value) || 8;
 
@@ -3024,7 +3060,7 @@ async function checkAppUpdate(silent = false) {
       if (!silent) {
         feedback.classList.remove("error");
         feedback.classList.add("ok");
-        feedback.textContent = `You are running the latest version (v${info.currentVersion || "0.3.3"}).`;
+        feedback.textContent = `You are running the latest version (v${info.currentVersion || "0.3.4"}).`;
         feedback.hidden = false;
       }
     }
