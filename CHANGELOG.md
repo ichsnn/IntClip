@@ -13,6 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added `sourceType: "direct"` (`crates/intclip-engine/src/direct.rs`) for direct HTTP video URLs (`.mp4`, `.webm`, `.m4v`, `.mov`, `.mkv`, and `video/*` responses such as `tapecontent.net` and `googlevideo.com/videoplayback`), with `HEAD` / `Range: bytes=0-0` inspection, IPv4/IPv6 family matching for `&ip=` signed URLs, multi-connection parallel bounded HTTP `Range` chunking (`direct-checkpoint.json`) with automatic single-stream fallback, percent-decoded URL/`Content-Disposition` title extraction, speed limiting, pause/resume/cancel support, and optional FFmpeg clip trimming.
   - Updated the browser extension (`extension/background.js`, `extension/popup.js`) to detect direct video responses via `webRequest.onHeadersReceived` (filtering out small previews/media segments), forward `sourceType: "direct"` for extensionless direct streams (e.g. `googlevideo.com/videoplayback`) with page-title fallback, capture browser session headers on media requests (including cross-origin iframes), and display direct streams without requiring `yt-dlp`.
   - Updated `intclip-desktop` (`app.js`) to preserve `"direct"` in Add Download, Batch URLs, Playlist queues, and job details.
+- **Desktop update banners & media tools update checker (`intclip-desktop`)**:
+  - Added `check_media_tools_updates` Tauri command to compare installed `yt-dlp` and `FFmpeg` versions against latest GitHub releases (respecting `YTDLP_PATH`/`FFMPEG_PATH` overrides and skipping non-semver FFmpeg git builds).
+  - Added dismissible update banners on the desktop Downloads view for both IntClip application updates and media tool updates (`yt-dlp`/`FFmpeg`) with live download progress, synced with Settings indicators and a manual **Check updates** button under **Engine & Tools**.
+- **Single-scroll tabbed extension popup & skeleton loading (`extension`, `intclip-desktop`)**:
+  - Redesigned the extension popup into a single-scroll tabbed layout (**Streams** | **Downloads** | **History**) with Settings moved to the header, a compact 1-line clickable active-download strip when viewing other tabs, an auto-hiding idle footer, and a single layout-matched shimmer skeleton card while streams are inspecting (plus matching shimmer skeleton loading in desktop Add Download).
 
 ### Fixed
 - **Windows `yt-dlp` Pause/Resume queue stall (`intclip-engine`)**:
@@ -24,6 +29,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added color-coded `Native` vs `yt-dlp` engine badges, `<optgroup>` dropdown headers, cleaner quality copywriting, and a full-width Trim Clip accordion bar with scissors and chevron icons.
 - **Extension popup per-tab state persistence (`extension`)**:
   - Persisted loaded stream qualities, selected quality, and clip trim draft (`clipStart`, `clipEnd`, `clipAccurate`, `clipOpen`) per tab in `chrome.storage.session` across popup close/focus loss while remaining on the same URL, clearing them on tab navigation, reload, or close and pruning stale stream cards/drafts when switching video resources or iframes on the same page.
+- **HLS `User-Agent` preservation & header propagation (`intclip-engine`, `intclip-hls`, `extension`)**:
+  - Stopped overwriting browser `User-Agent` with `HLS-Parallel-Downloader/1.1` in `fetch_playlist()` and updated `intclip-hls` default `User-Agent` to a standard browser UA with safe cross-origin `User-Agent`-only fallback (keeping cookies/referer/origin strictly origin-scoped).
+  - Forwarded `browserHeadersByOrigin` into HLS thumbnail previews (`preview_with_ffmpeg_and_headers`) and ignored `OPTIONS` CORS preflights in `extension/background.js` `onBeforeSendHeaders`.
 
 ### Changed
 - Aligned version `0.3.4` across `Cargo.toml`, `crates/intclip-desktop/Cargo.toml`, `crates/intclip-desktop/tauri.conf.json`, `extension/manifest.json`, UI fallback labels, and `website/index.html`.

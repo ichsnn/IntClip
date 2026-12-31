@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub(crate) const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const STREAM_BUFFER_SIZE: usize = 64 * 1024;
 const MIN_PARALLEL_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CHUNK_RETRIES: usize = 3;
@@ -321,7 +321,11 @@ fn build_origin_headers(url: &str, browser_headers: &HashMap<String, HeaderMap>)
         })
         .unwrap_or_default();
     if !headers.contains_key(USER_AGENT) {
-        headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
+        let fallback_ua = browser_headers
+            .values()
+            .find_map(|map| map.get(USER_AGENT).cloned())
+            .unwrap_or_else(|| HeaderValue::from_static(DEFAULT_USER_AGENT));
+        headers.insert(USER_AGENT, fallback_ua);
     }
     headers
 }

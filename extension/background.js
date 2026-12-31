@@ -482,7 +482,7 @@ function recordOriginHeaders(tabId, origin, nonCredHeaders, fullHeaders) {
 }
 
 chrome.webRequest.onBeforeSendHeaders.addListener(details => {
-  if (details.tabId < 0) return;
+  if (details.tabId < 0 || details.method === "OPTIONS") return;
   if (details.type === "image" || details.type === "stylesheet" || details.type === "font" || details.type === "script") return;
   let origin;
   try { origin = new URL(details.url).origin; } catch { return; }

@@ -44,6 +44,16 @@ const activeJobCards = new Map();
 const historyJobCards = new Map();
 let lastJobStatuses = null;
 let pendingStatusSync = null;
+let currentPage = "streams";
+let lastMainTab = "streams";
+let latestActiveJobs = [];
+
+function updateStreamCountBadge(count) {
+  const badge = $("streamCount");
+  if (!badge) return;
+  setText(badge, String(count));
+  badge.classList.toggle("hidden", count <= 0);
+}
 
 function setText(el, text) {
   const next = String(text ?? "");
@@ -399,7 +409,7 @@ function updateStreamCardState(state, item, qualityState, streamIndex) {
       state.action.dataset.label = "Starting…";
       state.action.textContent = "Starting…";
     }
-  } else if (ytdlpMissing && state.action.dataset.label !== "Download") {
+  } else if ((ytdlpMissing || !state.action.dataset.label) && state.action.dataset.label !== "Download") {
     state.action.dataset.label = "Download";
     state.action.innerHTML = `${DL_ICON}<span>Download</span>`;
   }
@@ -627,6 +637,7 @@ function refreshStreams(manual = false, fromAutoPoll = false) {
       const streams = data?.streams || [];
       if (!streams.length) {
         setText($("detectState"), "Scanning this tab");
+        updateStreamCountBadge(0);
         streamCards.clear();
         qualityCache.clear();
         thumbnailCache.clear();
@@ -664,29 +675,39 @@ function refreshStreams(manual = false, fromAutoPoll = false) {
         }
       }
       const visibleStreams = dedupeStreams(streams);
-      setText($("detectState"), visibleStreams.length ? `${visibleStreams.length} found` : "Scanning this tab");
-      const nextUrls = new Set(visibleStreams.map(item => item.url));
-      for (const [url, state] of streamCards) {
-        if (!nextUrls.has(url)) {
-          state.row.remove();
-          streamCards.delete(url);
-        }
-      }
-      for (const child of [...list.children]) {
-        if (!child.classList.contains("stream-card") || !nextUrls.has(child.dataset.streamUrl)) {
-          child.remove();
-        }
-      }
-      for (const [streamIndex, item] of visibleStreams.entries()) {
+      for (const item of visibleStreams) {
         let qualityState = qualityCache.get(item.url);
         if (!qualityState) {
           qualityState = { loading: true, qualities: [], selected: null };
           qualityCache.set(item.url, qualityState);
           loadQualityOptions(item);
+        } else if (qualityState.loading && !qualityRequests.has(item.url)) {
+          loadQualityOptions(item);
         }
         if (!qualityState.durationSecs && Number.isFinite(Number(item.durationSecs)) && Number(item.durationSecs) > 0) {
           qualityState.durationSecs = Number(item.durationSecs);
         }
+      }
+      const readyStreams = visibleStreams.filter(item => qualityCache.get(item.url)?.loading === false);
+      const hasLoading = visibleStreams.some(item => qualityCache.get(item.url)?.loading !== false);
+      setText($("detectState"), readyStreams.length ? `${readyStreams.length} found` : "Scanning this tab");
+      updateStreamCountBadge(readyStreams.length);
+      const readyUrls = new Set(readyStreams.map(item => item.url));
+      for (const [url, state] of streamCards) {
+        if (!readyUrls.has(url)) {
+          state.row.remove();
+          streamCards.delete(url);
+        }
+      }
+      let skeletonEl = list.querySelector(".stream-skeleton-card");
+      for (const child of [...list.children]) {
+        if (child === skeletonEl && hasLoading) continue;
+        if (!child.classList.contains("stream-card") || !readyUrls.has(child.dataset.streamUrl)) {
+          child.remove();
+        }
+      }
+      for (const [streamIndex, item] of readyStreams.entries()) {
+        const qualityState = qualityCache.get(item.url);
         let state = streamCards.get(item.url);
         if (!state) {
           state = createStreamCardState(item, qualityState);
@@ -697,6 +718,50 @@ function refreshStreams(manual = false, fromAutoPoll = false) {
         if (currentAt !== state.row) {
           list.insertBefore(state.row, currentAt);
         }
+      }
+      if (hasLoading) {
+        if (!skeletonEl) {
+          skeletonEl = document.createElement("div");
+          skeletonEl.className = "stream-card stream-skeleton-card";
+          skeletonEl.setAttribute("role", "status");
+          skeletonEl.setAttribute("aria-busy", "true");
+          skeletonEl.setAttribute("aria-label", "Loading stream");
+
+          const skelThumb = document.createElement("div");
+          skelThumb.className = "skel-thumb skeleton";
+          skelThumb.setAttribute("aria-hidden", "true");
+
+          const skelDetail = document.createElement("div");
+          skelDetail.className = "skel-detail";
+          skelDetail.setAttribute("aria-hidden", "true");
+          const skelTitle = document.createElement("div");
+          skelTitle.className = "skel-title skeleton";
+          const skelMetaRow = document.createElement("div");
+          skelMetaRow.className = "skel-meta-row";
+          const skelBadge = document.createElement("span");
+          skelBadge.className = "skel-badge skeleton";
+          const skelHost = document.createElement("span");
+          skelHost.className = "skel-host skeleton";
+          skelMetaRow.append(skelBadge, skelHost);
+          const skelSelect = document.createElement("div");
+          skelSelect.className = "skel-select skeleton";
+          skelDetail.append(skelTitle, skelMetaRow, skelSelect);
+
+          const skelBtn = document.createElement("div");
+          skelBtn.className = "skel-btn skeleton";
+          skelBtn.setAttribute("aria-hidden", "true");
+
+          const skelClip = document.createElement("div");
+          skelClip.className = "skel-clip skeleton";
+          skelClip.setAttribute("aria-hidden", "true");
+
+          skeletonEl.append(skelThumb, skelDetail, skelBtn, skelClip);
+        }
+        if (skeletonEl.parentNode !== list || list.lastElementChild !== skeletonEl) {
+          list.append(skeletonEl);
+        }
+      } else if (skeletonEl) {
+        skeletonEl.remove();
       }
     } catch {
       setText($("detectState"), "Detection unavailable");
@@ -1835,13 +1900,86 @@ localGet(["jobStatuses"])
     lastJobStatuses = {};
   });
 
+function updateActiveDownloadBar(activeJobs) {
+  latestActiveJobs = Array.isArray(activeJobs) ? activeJobs : [];
+  const badge = $("jobCount");
+  const running = latestActiveJobs.filter(j => !["queued", "paused", "error", "cancelled"].includes(j.status));
+  const queued = latestActiveJobs.filter(j => j.status === "queued");
+  const paused = latestActiveJobs.filter(j => j.status === "paused");
+  const errored = latestActiveJobs.filter(j => j.status === "error");
+  const dominantState = running.length
+    ? "downloading"
+    : queued.length
+      ? "queued"
+      : paused.length
+        ? "paused"
+        : errored.length
+          ? "error"
+          : "";
+
+  if (badge) {
+    setText(badge, String(latestActiveJobs.length));
+    badge.classList.remove("downloading", "queued", "paused", "error");
+    if (dominantState) badge.classList.add(dominantState);
+    badge.classList.toggle("hidden", latestActiveJobs.length <= 0);
+  }
+
+  const bar = $("activeDownloadBar");
+  if (!bar) return;
+  const shouldShow = latestActiveJobs.length > 0 && currentPage !== "downloads" && currentPage !== "settings";
+  bar.classList.toggle("hidden", !shouldShow);
+  if (!shouldShow) return;
+
+  bar.dataset.state = dominantState || "downloading";
+  const fill = $("activeDlFill");
+  if (latestActiveJobs.length === 1) {
+    const job = latestActiveJobs[0];
+    const pct = Number.isFinite(job.progress) ? Math.max(0, Math.min(100, job.progress)) : 0;
+    setText($("activeDlTitle"), job.fileName || job.outputName || "Download");
+    let meta;
+    if (job.status === "paused") {
+      meta = `Paused · ${pct}%`;
+    } else if (job.status === "queued") {
+      meta = pct > 0 ? `Queued · ${pct}%` : "Queued";
+    } else if (job.status === "error") {
+      meta = "Failed";
+    } else if (["merging", "remuxing"].includes(job.status)) {
+      meta = job.status === "merging" ? "Merging…" : "Remuxing…";
+    } else {
+      const spd = speedText(job.speedBytesPerSec);
+      meta = spd ? `${pct}% · ${spd}` : `${pct}%`;
+    }
+    setText($("activeDlMeta"), meta);
+    if (fill) fill.style.width = `${pct}%`;
+  } else {
+    const avgPct = Math.round(
+      latestActiveJobs.reduce((sum, j) => sum + (Number.isFinite(j.progress) ? j.progress : 0), 0) / latestActiveJobs.length
+    );
+    const totalSpeed = running.reduce((sum, j) => sum + (Number(j.speedBytesPerSec) || 0), 0);
+    setText(
+      $("activeDlTitle"),
+      running.length ? `${running.length} downloading` : `${latestActiveJobs.length} downloads`
+    );
+    const spd = totalSpeed > 0 ? speedText(totalSpeed) : "";
+    setText($("activeDlMeta"), spd ? `${avgPct}% · ${spd}` : `${avgPct}%`);
+    if (fill) fill.style.width = `${avgPct}%`;
+  }
+}
+
 function applyJobsUpdate(jobs) {
   const listData = Array.isArray(jobs) ? jobs : [];
   syncJobStatuses(listData);
   const activeJobs = listData.filter(job => job.status !== "completed");
   const history = listData.filter(job => job.status === "completed");
-  setText($("jobCount"), String(activeJobs.length));
+  updateActiveDownloadBar(activeJobs);
   reconcileJobList($("jobList"), activeJobCards, activeJobs, false, "No active downloads.");
+  const historyBadge = $("historyTabCount");
+  if (historyBadge) {
+    setText(historyBadge, String(history.length));
+    historyBadge.classList.toggle("hidden", history.length <= 0);
+  }
+  const historyBar = $("historyBar");
+  if (historyBar) historyBar.classList.toggle("hidden", history.length <= 0);
   setText($("historyCount"), `${history.length} completed`);
   reconcileJobList($("historyList"), historyJobCards, history, true, "Completed downloads will appear here.");
 }
@@ -1968,18 +2106,41 @@ async function clearHistory() {
 }
 
 function showPage(page) {
-  $("homeView").classList.toggle("hidden", page !== "home");
-  $("historyView").classList.toggle("hidden", page !== "history");
-  $("settingsView").classList.toggle("hidden", page !== "settings");
-  $("openHistory").classList.toggle("hidden", page === "history");
-  $("openSettings").classList.toggle("hidden", page === "settings");
-  $("refreshStreams").classList.toggle("hidden", page !== "home");
+  const target = page === "home" ? lastMainTab : page;
+  currentPage = target;
+  if (target !== "settings") lastMainTab = target;
+  $("streamsView").classList.toggle("hidden", target !== "streams");
+  $("downloadsView").classList.toggle("hidden", target !== "downloads");
+  $("historyView").classList.toggle("hidden", target !== "history");
+  $("settingsView").classList.toggle("hidden", target !== "settings");
+  $("popupTabs").classList.toggle("hidden", target === "settings");
+  for (const [id, tabName] of [["tabStreams", "streams"], ["tabDownloads", "downloads"], ["tabHistory", "history"]]) {
+    const tab = $(id);
+    if (!tab) continue;
+    const isActive = target === tabName;
+    tab.classList.toggle("active", isActive);
+    tab.setAttribute("aria-selected", String(isActive));
+  }
+  $("openSettings").classList.toggle("active", target === "settings");
+  $("refreshStreams").classList.toggle("hidden", target !== "streams");
+  const body = $("popupBody");
+  if (body) body.scrollTop = 0;
+  updateActiveDownloadBar(latestActiveJobs);
 }
 
-$("openSettings").addEventListener("click", () => { showPage("settings"); loadEngineSettings(); });
-$("backHome").addEventListener("click", () => showPage("home"));
-$("openHistory").addEventListener("click", () => showPage("history"));
-$("historyBack").addEventListener("click", () => showPage("home"));
+$("tabStreams").addEventListener("click", () => showPage("streams"));
+$("tabDownloads").addEventListener("click", () => showPage("downloads"));
+$("tabHistory").addEventListener("click", () => showPage("history"));
+$("activeDownloadBar").addEventListener("click", () => showPage("downloads"));
+$("openSettings").addEventListener("click", () => {
+  if (currentPage === "settings") {
+    showPage(lastMainTab);
+  } else {
+    showPage("settings");
+    loadEngineSettings();
+  }
+});
+$("backHome").addEventListener("click", () => showPage(lastMainTab));
 $("clearHistory").addEventListener("click", clearHistory);
 $("toastHistory").addEventListener("click", () => { $("toast").classList.add("hidden"); showPage("history"); });
 $("checkIp").addEventListener("click", checkIp);

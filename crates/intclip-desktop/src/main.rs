@@ -61,6 +61,8 @@ const DEFAULT_BTBN_FFMPEG_URL: &str =
     "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
 const GYAN_FFMPEG_RELEASE_API: &str =
     "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest";
+const YTDLP_RELEASE_API: &str =
+    "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DesktopPrefs {
@@ -981,6 +983,7 @@ fn main() {
             install_ytdlp,
             install_ffmpeg,
             check_app_update,
+            check_media_tools_updates,
             install_app_update,
             open_external_url,
             pick_download_folder,
@@ -2290,11 +2293,61 @@ fn managed_bin_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("bin")
 }
 
-fn resolve_ffmpeg_bin() -> PathBuf {
+fn find_in_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_ytdlp_bin_with_source() -> Option<(PathBuf, &'static str)> {
+    if let Some(env_val) = std::env::var_os("YTDLP_PATH") {
+        let p = PathBuf::from(env_val);
+        if p.is_file() {
+            return Some((p, "env"));
+        }
+    }
+    let data_dir = app_data_dir();
+    let names: &[&str] = if cfg!(windows) {
+        &["yt-dlp.exe", "yt-dlp"]
+    } else {
+        &["yt-dlp"]
+    };
+    for name in names {
+        let candidate = data_dir.join(name);
+        if candidate.is_file() {
+            return Some((candidate, "managed"));
+        }
+    }
+    let bin_dir = managed_bin_dir(&data_dir);
+    for name in names {
+        let candidate = bin_dir.join(name);
+        if candidate.is_file() {
+            return Some((candidate, "managed"));
+        }
+    }
+    if let Some(exe_dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+        for name in names {
+            let candidate = exe_dir.join(name);
+            if candidate.is_file() {
+                return Some((candidate, "bundled"));
+            }
+        }
+    }
+    find_in_path(names).map(|p| (p, "path"))
+}
+
+fn resolve_ffmpeg_bin_with_source() -> Option<(PathBuf, &'static str)> {
     if let Some(env_val) = std::env::var_os("FFMPEG_PATH") {
         let p = PathBuf::from(env_val);
         if p.is_file() {
-            return p;
+            return Some((p, "env"));
         }
     }
     let data_dir = app_data_dir();
@@ -2307,16 +2360,53 @@ fn resolve_ffmpeg_bin() -> PathBuf {
     for name in names {
         let candidate = bin_dir.join(name);
         if candidate.is_file() {
-            return candidate;
+            return Some((candidate, "managed"));
         }
     }
     for name in names {
         let candidate = data_dir.join(name);
         if candidate.is_file() {
-            return candidate;
+            return Some((candidate, "managed"));
         }
     }
-    PathBuf::from("ffmpeg")
+    if let Some(exe_dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+        for name in names {
+            let candidate = exe_dir.join(name);
+            if candidate.is_file() {
+                return Some((candidate, "bundled"));
+            }
+        }
+    }
+    find_in_path(names).map(|p| (p, "path"))
+}
+
+fn run_tool_version_line(path: &Path, arg: &str) -> Option<String> {
+    let mut command = Command::new(path);
+    command
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+fn resolve_ffmpeg_bin() -> PathBuf {
+    resolve_ffmpeg_bin_with_source()
+        .map(|(p, _)| p)
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"))
 }
 
 struct StoragePaths {
@@ -2790,6 +2880,92 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
     }
 }
 
+fn strip_version_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let mut chars = trimmed.chars();
+    if let (Some(first), Some(second)) = (chars.next(), chars.next()) {
+        if matches!(first, 'v' | 'V' | 'n' | 'N') && second.is_ascii_digit() {
+            return &trimmed[first.len_utf8()..];
+        }
+    }
+    trimmed
+}
+
+fn parse_version_tuple(raw: &str) -> Option<Vec<u64>> {
+    let stripped = strip_version_prefix(raw);
+    let core = stripped.split(['-', '+']).next()?.split_whitespace().next()?;
+    let mut parts = Vec::new();
+    for seg in core.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(seg.parse::<u64>().ok()?);
+    }
+    if !(2..=4).contains(&parts.len()) {
+        return None;
+    }
+    Some(parts)
+}
+
+fn is_newer_version_flex(latest: &str, current: &str) -> bool {
+    let (Some(l), Some(c)) = (parse_version_tuple(latest), parse_version_tuple(current)) else {
+        return false;
+    };
+    let len = l.len().max(c.len());
+    for i in 0..len {
+        let lv = l.get(i).copied().unwrap_or(0);
+        let cv = c.get(i).copied().unwrap_or(0);
+        if lv != cv {
+            return lv > cv;
+        }
+    }
+    false
+}
+
+fn parse_ytdlp_version_line(line: &str) -> Option<String> {
+    let token = line.split_whitespace().next()?;
+    parse_version_tuple(token)?;
+    Some(strip_version_prefix(token).to_owned())
+}
+
+fn parse_ffmpeg_version_line(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    let idx = lower.find("ffmpeg version ")?;
+    let rest = line[idx + "ffmpeg version ".len()..].trim_start();
+    let token = rest.split_whitespace().next()?;
+    let stripped = strip_version_prefix(token);
+    let core = stripped.split(['-', '+']).next()?;
+    parse_version_tuple(core)?;
+    Some(core.to_owned())
+}
+
+fn fetch_latest_github_release(
+    client: &Client,
+    api_url: &str,
+) -> Result<(String, Option<String>), String> {
+    let resp = client
+        .get(api_url)
+        .header("User-Agent", format!("IntClip-Desktop/{APP_VERSION}"))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .map_err(|e| format!("Could not check release: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Release check failed (HTTP {}).", resp.status().as_u16()));
+    }
+    let data: Value = resp
+        .json()
+        .map_err(|e| format!("Invalid release response: {e}"))?;
+    let tag = data["tag_name"]
+        .as_str()
+        .map(strip_version_prefix)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Release response missing tag_name.".to_owned())?
+        .to_owned();
+    let release_url = data["html_url"].as_str().map(str::to_owned);
+    Ok((tag, release_url))
+}
+
 fn is_allowed_release_url(raw: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(raw.trim()) else {
         return false;
@@ -2933,6 +3109,93 @@ async fn check_app_update() -> Result<Value, String> {
             "assetUrl": chosen.as_ref().and_then(|a| a["browser_download_url"].as_str()),
             "assetSize": chosen.as_ref().and_then(|a| a["size"].as_u64()),
             "extensionAssetUrl": extension_asset.as_ref().and_then(|a| a["browser_download_url"].as_str())
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn check_media_tools_updates() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(12))
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))?;
+
+        let ytdlp_resolved = resolve_ytdlp_bin_with_source();
+        let (ytdlp_installed, ytdlp_source, ytdlp_current) = match ytdlp_resolved {
+            Some((path, source)) => {
+                let ver = run_tool_version_line(&path, "--version")
+                    .and_then(|line| parse_ytdlp_version_line(&line));
+                (true, source, ver)
+            }
+            None => (false, "missing", None),
+        };
+        let (ytdlp_latest, ytdlp_release_url, ytdlp_error) = if ytdlp_installed {
+            match fetch_latest_github_release(&client, YTDLP_RELEASE_API) {
+                Ok((tag, url)) => (Some(tag), url, None),
+                Err(e) => (None, None, Some(e)),
+            }
+        } else {
+            (None, None, None)
+        };
+        let ytdlp_env_override = ytdlp_source == "env";
+        let ytdlp_update_available = ytdlp_installed
+            && !ytdlp_env_override
+            && ytdlp_latest
+                .as_deref()
+                .zip(ytdlp_current.as_deref())
+                .is_some_and(|(latest, cur)| is_newer_version_flex(latest, cur));
+
+        let ffmpeg_resolved = resolve_ffmpeg_bin_with_source();
+        let (ffmpeg_installed, ffmpeg_source, ffmpeg_current) = match ffmpeg_resolved {
+            Some((path, source)) => {
+                let ver = run_tool_version_line(&path, "-version")
+                    .and_then(|line| parse_ffmpeg_version_line(&line));
+                (true, source, ver)
+            }
+            None => (false, "missing", None),
+        };
+        let (ffmpeg_latest, ffmpeg_release_url, ffmpeg_error) = if ffmpeg_installed && cfg!(windows) {
+            match fetch_latest_github_release(&client, GYAN_FFMPEG_RELEASE_API) {
+                Ok((tag, url)) => (Some(tag), url, None),
+                Err(e) => (None, None, Some(e)),
+            }
+        } else {
+            (None, None, None)
+        };
+        let ffmpeg_env_override = ffmpeg_source == "env";
+        let ffmpeg_update_available = cfg!(windows)
+            && ffmpeg_installed
+            && !ffmpeg_env_override
+            && ffmpeg_latest
+                .as_deref()
+                .zip(ffmpeg_current.as_deref())
+                .is_some_and(|(latest, cur)| is_newer_version_flex(latest, cur));
+
+        Ok(json!({
+            "anyUpdateAvailable": ytdlp_update_available || ffmpeg_update_available,
+            "ytdlp": {
+                "installed": ytdlp_installed,
+                "source": ytdlp_source,
+                "envOverride": ytdlp_env_override,
+                "currentVersion": ytdlp_current,
+                "latestVersion": ytdlp_latest,
+                "updateAvailable": ytdlp_update_available,
+                "releaseUrl": ytdlp_release_url,
+                "error": ytdlp_error,
+            },
+            "ffmpeg": {
+                "installed": ffmpeg_installed,
+                "source": ffmpeg_source,
+                "envOverride": ffmpeg_env_override,
+                "currentVersion": ffmpeg_current,
+                "latestVersion": ffmpeg_latest,
+                "updateAvailable": ffmpeg_update_available,
+                "releaseUrl": ffmpeg_release_url,
+                "error": ffmpeg_error,
+            }
         }))
     })
     .await
@@ -3782,5 +4045,45 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
         proxy_credentials::delete_named(&target).unwrap();
         assert_eq!(proxy_credentials::read_named(&target).unwrap(), None);
+    }
+
+    #[test]
+    fn parses_and_compares_semver_calver_and_ffmpeg_versions() {
+        assert!(is_newer_version_flex("7.1.1", "7.1"));
+        assert!(!is_newer_version_flex("7.1.0", "7.1"));
+        assert!(is_newer_version_flex("2025.03.21", "2025.02.19"));
+        assert!(!is_newer_version_flex("2025.03.21", "2025.03.21.232813"));
+        assert!(is_newer_version_flex("2025.03.22", "2025.03.21.232813"));
+
+        assert_eq!(
+            parse_ytdlp_version_line("2025.03.21").as_deref(),
+            Some("2025.03.21")
+        );
+        assert_eq!(
+            parse_ytdlp_version_line("2025.03.21.232813\r\n").as_deref(),
+            Some("2025.03.21.232813")
+        );
+
+        assert_eq!(
+            parse_ffmpeg_version_line("ffmpeg version 7.1-essentials_build-www.gyan.dev Copyright (c) 2000-2024")
+                .as_deref(),
+            Some("7.1")
+        );
+        assert_eq!(
+            parse_ffmpeg_version_line("ffmpeg version 7.1.1-essentials_build-www.gyan.dev").as_deref(),
+            Some("7.1.1")
+        );
+        assert_eq!(
+            parse_ffmpeg_version_line("ffmpeg version n7.0.2-15-gabcdef").as_deref(),
+            Some("7.0.2")
+        );
+        assert_eq!(
+            parse_ffmpeg_version_line("ffmpeg version N-118234-g1234abcd-20250101"),
+            None
+        );
+        assert_eq!(
+            parse_ffmpeg_version_line("ffmpeg version 2025-02-10-git-abcdef"),
+            None
+        );
     }
 }

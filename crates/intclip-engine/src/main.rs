@@ -1591,6 +1591,27 @@ fn direct_inspect_client(app: &App, use_proxy: bool, url: &str) -> Result<Client
     b.build()
         .map_err(|_| "Invalid proxy configuration.".to_owned())
 }
+fn playlist_request_headers(
+    url: &str,
+    browser_headers: &HashMap<String, HeaderMap>,
+) -> HeaderMap {
+    let mut headers = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| {
+            browser_headers
+                .get(parsed.origin().ascii_serialization().as_str())
+                .cloned()
+        })
+        .unwrap_or_default();
+    if !headers.contains_key(reqwest::header::USER_AGENT) {
+        let fallback_ua = browser_headers
+            .values()
+            .find_map(|map| map.get(reqwest::header::USER_AGENT).cloned())
+            .unwrap_or_else(|| HeaderValue::from_static(direct::DEFAULT_USER_AGENT));
+        headers.insert(reqwest::header::USER_AGENT, fallback_ua);
+    }
+    headers
+}
 fn fetch_playlist(
     url: &str,
     use_proxy: bool,
@@ -1601,17 +1622,7 @@ fn fetch_playlist(
     let client = request_client(app, use_proxy, 30)?;
     let res = client
         .get(url)
-        .headers(
-            reqwest::Url::parse(url)
-                .ok()
-                .and_then(|parsed| {
-                    browser_headers
-                        .get(parsed.origin().ascii_serialization().as_str())
-                        .cloned()
-                })
-                .unwrap_or_default(),
-        )
-        .header("user-agent", "HLS-Parallel-Downloader/1.1")
+        .headers(playlist_request_headers(url, browser_headers))
         .send()
         .map_err(|e| network_error(&e))?;
     if !res.status().is_success() {
@@ -1987,11 +1998,17 @@ fn thumbnail(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()
     if p["sourceType"].as_str() == Some("direct") || direct::is_direct_media_url(url) {
         return response(stream, 200, json!({"thumbnail": null}));
     }
+    let headers = browser_headers(p);
     let result = context(app, proxy, 8)
         .map_err(|e| e)
         .and_then(|ctx| {
             HlsAdapter
-                .preview_with_ffmpeg(url, &ctx, web::find_ffmpeg().as_deref())
+                .preview_with_ffmpeg_and_headers(
+                    url,
+                    &ctx,
+                    web::find_ffmpeg().as_deref(),
+                    &headers,
+                )
                 .map_err(|e| e.message())
         });
     match result {
@@ -5506,6 +5523,131 @@ mod tests {
         assert!(!media_res.is_master);
         assert!(media_res.variant_urls.is_empty());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn playlist_request_headers_preserves_browser_user_agent_and_falls_back_cleanly() {
+        let mut exact_map = HeaderMap::new();
+        exact_map.insert(
+            reqwest::header::USER_AGENT,
+            HeaderValue::from_static("Mozilla/5.0 CustomEdge/131.0"),
+        );
+        exact_map.insert(
+            reqwest::header::REFERER,
+            HeaderValue::from_static("https://player.example.com/embed"),
+        );
+        exact_map.insert(
+            reqwest::header::COOKIE,
+            HeaderValue::from_static("sid=abc"),
+        );
+        let mut by_origin = HashMap::new();
+        by_origin.insert("https://cdn.example.com".to_owned(), exact_map);
+
+        let exact = playlist_request_headers("https://cdn.example.com/master.m3u8", &by_origin);
+        assert_eq!(
+            exact
+                .get(reqwest::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some("Mozilla/5.0 CustomEdge/131.0")
+        );
+        assert_eq!(
+            exact
+                .get(reqwest::header::REFERER)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://player.example.com/embed")
+        );
+        assert_eq!(
+            exact
+                .get(reqwest::header::COOKIE)
+                .and_then(|v| v.to_str().ok()),
+            Some("sid=abc")
+        );
+
+        let cross_origin =
+            playlist_request_headers("https://other.example.com/index.m3u8", &by_origin);
+        assert_eq!(
+            cross_origin
+                .get(reqwest::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some("Mozilla/5.0 CustomEdge/131.0")
+        );
+        assert!(cross_origin.get(reqwest::header::COOKIE).is_none());
+        assert!(cross_origin.get(reqwest::header::REFERER).is_none());
+
+        let empty = playlist_request_headers("https://cdn.example.com/master.m3u8", &HashMap::new());
+        assert_eq!(
+            empty
+                .get(reqwest::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some(direct::DEFAULT_USER_AGENT)
+        );
+    }
+
+    #[test]
+    fn fetch_playlist_sends_browser_user_agent_without_overwriting() {
+        let root = temp_engine_dir("fetch-playlist-ua");
+        let app = test_app(&root, 2);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let url = format!("{origin}/master.m3u8");
+
+        let server = std::thread::spawn(move || {
+            let expected_uas = ["Mozilla/5.0 CustomBrowser/131.0", direct::DEFAULT_USER_AGENT];
+            for expected_ua in expected_uas {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw);
+                let actual_ua = req_str
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("user-agent")
+                            .then(|| val.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                let (status, body) = if actual_ua == expected_ua {
+                    ("200 OK", "#EXTM3U\n#EXT-X-ENDLIST\n")
+                } else {
+                    ("403 Forbidden", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let mut origin_headers = HeaderMap::new();
+        origin_headers.insert(
+            reqwest::header::USER_AGENT,
+            HeaderValue::from_static("Mozilla/5.0 CustomBrowser/131.0"),
+        );
+        let mut by_origin = HashMap::new();
+        by_origin.insert(origin, origin_headers);
+
+        let (text1, _) = fetch_playlist(&url, false, &by_origin, &app).unwrap();
+        assert!(text1.contains("#EXTM3U"));
+
+        let (text2, _) = fetch_playlist(&url, false, &HashMap::new(), &app).unwrap();
+        assert!(text2.contains("#EXTM3U"));
+
+        server.join().unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 }

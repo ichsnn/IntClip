@@ -27,6 +27,11 @@ let installingFfmpeg = false;
 let checkingUpdate = false;
 let installingUpdate = false;
 let updateInfo = null;
+let toolsUpdateInfo = null;
+let checkingToolsUpdate = false;
+let updatingToolsFromBanner = false;
+let dismissedAppUpdateVersion = null;
+let dismissedToolsUpdateKey = null;
 let engineHealth = null;
 let engineUrl = "";
 let settings = loadSettings();
@@ -1248,15 +1253,19 @@ function syncSettingsUI() {
     );
     byId("setting-test-proxy").disabled = false;
 
+    const ffmpegUpdate = ffmpegAvailable && toolsUpdateInfo?.ffmpeg?.updateAvailable;
     setDiagPill(
       byId("setting-ffmpeg-status"),
-      ffmpegStatusLabel(),
-      ffmpegAvailable ? "ok" : "warn"
+      ffmpegUpdate ? `Update available (${toolsUpdateInfo.ffmpeg.latestVersion})` : ffmpegStatusLabel(),
+      ffmpegUpdate ? "warn" : (ffmpegAvailable ? "ok" : "warn")
     );
+    const ytdlpUpdate = ytdlpAvailable && toolsUpdateInfo?.ytdlp?.updateAvailable;
     setDiagPill(
       byId("setting-ytdlp-status"),
-      ytdlpAvailable ? "Available" : "Not installed",
-      ytdlpAvailable ? "ok" : "warn"
+      ytdlpUpdate
+        ? `Update available (${toolsUpdateInfo.ytdlp.latestVersion})`
+        : (ytdlpAvailable ? "Available" : "Not installed"),
+      ytdlpUpdate ? "warn" : (ytdlpAvailable ? "ok" : "warn")
     );
   } else {
     setDiagPill(byId("setting-proxy-status"), "Unknown", null);
@@ -1276,18 +1285,22 @@ function syncSettingsUI() {
   }
   const installFfmpegBtn = byId("setting-install-ffmpeg");
   if (!installingFfmpeg) {
+    const ffmpegUpdate = ffmpegAvailable && toolsUpdateInfo?.ffmpeg?.updateAvailable;
     installFfmpegBtn.disabled = false;
     installFfmpegBtn.textContent = ffmpegAvailable === false
       ? "Install FFmpeg"
-      : (ffmpegSource === "managed" ? "Reinstall" : "Install managed");
-    installFfmpegBtn.classList.toggle("primary", ffmpegAvailable === false);
+      : ffmpegUpdate
+        ? "Update"
+        : (ffmpegSource === "managed" ? "Reinstall" : "Install managed");
+    installFfmpegBtn.classList.toggle("primary", ffmpegAvailable === false || Boolean(ffmpegUpdate));
   }
   byId("setting-ffmpeg-note").hidden = ffmpegAvailable !== false;
   const installBtn = byId("setting-install-ytdlp");
   if (!installingYtdlp) {
+    const ytdlpUpdate = ytdlpAvailable && toolsUpdateInfo?.ytdlp?.updateAvailable;
     installBtn.disabled = false;
     installBtn.textContent = ytdlpAvailable ? "Update" : "Install";
-    installBtn.classList.toggle("primary", ytdlpAvailable === false);
+    installBtn.classList.toggle("primary", ytdlpAvailable === false || Boolean(ytdlpUpdate));
   }
   byId("setting-ytdlp-note").hidden = ytdlpAvailable !== false;
 }
@@ -1340,11 +1353,27 @@ function applyToolProgressTo(prefix, payload) {
   byId(`${prefix}-stats`).textContent = parts.join(" · ");
 }
 
+function formatBannerToolProgress(toolName, payload) {
+  if (!payload) return `Updating ${toolName}…`;
+  if (payload.phase === "extracting") return `Extracting ${toolName}…`;
+  if (payload.phase === "verifying") return `Verifying ${toolName}…`;
+  const total = Number(payload.total) || 0;
+  const downloaded = Number(payload.downloaded) || 0;
+  if (total > 0) {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(payload.percent) || 0)));
+    return `Downloading ${toolName}… ${pct}% (${formatSize(downloaded)} / ${formatSize(total)})`;
+  }
+  return downloaded > 0 ? `Downloading ${toolName}… ${formatSize(downloaded)}` : `Downloading ${toolName}…`;
+}
+
 function updateFfmpegProgress(payload) {
   if (!installingFfmpeg || !payload) return;
   applyToolProgressTo("setting-ffmpeg", payload);
   if (byId("tools-onboarding-dialog").open) {
     applyToolProgressTo("onboarding-ffmpeg", payload);
+  }
+  if (!byId("tools-update-banner").hidden) {
+    byId("tools-update-banner-desc").textContent = formatBannerToolProgress("FFmpeg", payload);
   }
 }
 
@@ -1353,6 +1382,9 @@ function updateYtdlpProgress(payload) {
   applyToolProgressTo("setting-ytdlp", payload);
   if (byId("tools-onboarding-dialog").open) {
     applyToolProgressTo("onboarding-ytdlp", payload);
+  }
+  if (!byId("tools-update-banner").hidden) {
+    byId("tools-update-banner-desc").textContent = formatBannerToolProgress("yt-dlp", payload);
   }
 }
 
@@ -1485,6 +1517,18 @@ async function installFfmpeg(source = "settings") {
     feedback.textContent = `FFmpeg installed successfully${sizeText}. MP4 remuxing and thumbnails are ready.`;
     feedback.hidden = false;
     byId("add-ffmpeg-hint").hidden = true;
+    if (toolsUpdateInfo?.ffmpeg) {
+      toolsUpdateInfo.ffmpeg.updateAvailable = false;
+      if (toolsUpdateInfo.ffmpeg.latestVersion) {
+        toolsUpdateInfo.ffmpeg.currentVersion = toolsUpdateInfo.ffmpeg.latestVersion;
+      }
+      toolsUpdateInfo.anyUpdateAvailable = Boolean(toolsUpdateInfo?.ytdlp?.updateAvailable);
+    }
+    syncUpdateDots();
+    renderUpdateBanners();
+    if (source === "banner") {
+      message(`FFmpeg updated successfully${sizeText}.`, "ok");
+    }
     // Retry any previously failed video thumbnails now that FFmpeg is installed.
     for (const [id, value] of thumbnails) {
       if (value === false) thumbnails.delete(id);
@@ -1495,10 +1539,14 @@ async function installFfmpeg(source = "settings") {
     feedback.classList.add("error");
     feedback.textContent = String(error);
     feedback.hidden = false;
+    if (source === "banner") {
+      message(String(error), "error");
+    }
   } finally {
     installingFfmpeg = false;
     progressBox.hidden = true;
     syncSettingsUI();
+    renderUpdateBanners();
     if (byId("tools-onboarding-dialog").open) syncToolsOnboardingUI();
   }
   return ok;
@@ -1538,15 +1586,31 @@ async function installYtdlp(source = "settings") {
     feedback.textContent = `yt-dlp installed successfully${sizeText}. Ready to fetch YouTube and web URLs.`;
     feedback.hidden = false;
     byId("add-ytdlp-hint").hidden = true;
+    if (toolsUpdateInfo?.ytdlp) {
+      toolsUpdateInfo.ytdlp.updateAvailable = false;
+      if (toolsUpdateInfo.ytdlp.latestVersion) {
+        toolsUpdateInfo.ytdlp.currentVersion = toolsUpdateInfo.ytdlp.latestVersion;
+      }
+      toolsUpdateInfo.anyUpdateAvailable = Boolean(toolsUpdateInfo?.ffmpeg?.updateAvailable);
+    }
+    syncUpdateDots();
+    renderUpdateBanners();
+    if (source === "banner") {
+      message(`yt-dlp updated successfully${sizeText}.`, "ok");
+    }
     ok = true;
   } catch (error) {
     feedback.classList.add("error");
     feedback.textContent = String(error);
     feedback.hidden = false;
+    if (source === "banner") {
+      message(String(error), "error");
+    }
   } finally {
     installingYtdlp = false;
     progressBox.hidden = true;
     syncSettingsUI();
+    renderUpdateBanners();
     if (byId("tools-onboarding-dialog").open) syncToolsOnboardingUI();
   }
   return ok;
@@ -1574,6 +1638,7 @@ async function installAllMissingTools() {
 async function openSettingsView() {
   settingsOpen = true;
   byId("toolbar").hidden = true;
+  byId("update-banners").hidden = true;
   byId("downloads-view").hidden = true;
   byId("bulk-bar").hidden = true;
   byId("settings-view").hidden = false;
@@ -1657,6 +1722,7 @@ function closeSettingsView() {
   byId("settings-view").hidden = true;
   byId("toolbar").hidden = false;
   byId("downloads-view").hidden = false;
+  renderUpdateBanners();
   syncSelectionUI();
   renderSelection();
 }
@@ -1840,6 +1906,12 @@ function resetAddDialog() {
   byId("add-quality").replaceChildren();
   byId("add-thumbnail").replaceChildren(createThumbPlaceholder(false, 18));
   byId("add-host").textContent = "";
+  const badgeEl = byId("add-engine-badge");
+  if (badgeEl) {
+    badgeEl.hidden = true;
+    badgeEl.textContent = "";
+    badgeEl.className = "engine-badge";
+  }
   byId("add-quality-summary").textContent = "";
   byId("add-loading").hidden = true;
   byId("add-preview").hidden = true;
@@ -3001,11 +3073,176 @@ byId("setting-notifications").addEventListener("change", event => {
 function applyUpdateProgress(payload) {
   if (!installingUpdate || !payload) return;
   applyToolProgressTo("setting-update", payload);
+  if (!byId("app-update-banner").hidden) {
+    const total = Number(payload.total) || 0;
+    const downloaded = Number(payload.downloaded) || 0;
+    const pct = total > 0 ? Math.max(0, Math.min(100, Math.round(Number(payload.percent) || 0))) : null;
+    byId("app-update-banner-desc").textContent = pct != null
+      ? `Downloading update… ${pct}% (${formatSize(downloaded)} / ${formatSize(total)})`
+      : (downloaded > 0 ? `Downloading update… ${formatSize(downloaded)}` : "Downloading update…");
+  }
 }
 
-function setUpdateDots(visible) {
-  byId("settings-update-dot").hidden = !visible;
-  byId("sidebar-update-dot").hidden = !visible;
+function hasAvailableToolUpdates() {
+  return toolsUpdateInfo?.ytdlp?.updateAvailable === true || toolsUpdateInfo?.ffmpeg?.updateAvailable === true;
+}
+
+function toolsUpdateSignature() {
+  const yt = toolsUpdateInfo?.ytdlp?.updateAvailable ? toolsUpdateInfo.ytdlp.latestVersion : "";
+  const ff = toolsUpdateInfo?.ffmpeg?.updateAvailable ? toolsUpdateInfo.ffmpeg.latestVersion : "";
+  return `${yt}|${ff}`;
+}
+
+function syncUpdateDots() {
+  const hasApp = updateInfo?.updateAvailable === true;
+  const hasTools = hasAvailableToolUpdates();
+  byId("settings-update-dot").hidden = !(hasApp || hasTools);
+  byId("sidebar-update-dot").hidden = !hasApp;
+  byId("sidebar-engine-dot").hidden = !hasTools;
+}
+
+function renderUpdateBanners() {
+  const container = byId("update-banners");
+  const appBanner = byId("app-update-banner");
+  const toolsBanner = byId("tools-update-banner");
+  if (!container || !appBanner || !toolsBanner) return;
+
+  const showApp = !settingsOpen
+    && updateInfo?.updateAvailable === true
+    && (installingUpdate || dismissedAppUpdateVersion !== updateInfo.latestVersion);
+  appBanner.hidden = !showApp;
+  if (showApp) {
+    byId("app-update-banner-title").textContent = `IntClip v${updateInfo.latestVersion} is available`;
+    if (!installingUpdate) {
+      const sizeNote = updateInfo.assetSize ? ` · ${formatSize(updateInfo.assetSize)}` : "";
+      byId("app-update-banner-desc").textContent = `Current v${updateInfo.currentVersion || "0.3.4"}${sizeNote}`;
+    }
+    byId("app-update-banner-notes").hidden = !updateInfo.releaseUrl;
+    const actionBtn = byId("app-update-banner-action");
+    actionBtn.disabled = installingUpdate;
+    actionBtn.textContent = installingUpdate
+      ? "Updating…"
+      : (updateInfo.assetUrl && updateInfo.assetName ? "Update now" : "View release");
+    byId("app-update-banner-dismiss").hidden = installingUpdate;
+  }
+
+  const toolsBusy = updatingToolsFromBanner || installingYtdlp || installingFfmpeg;
+  const showTools = !settingsOpen
+    && (hasAvailableToolUpdates() || updatingToolsFromBanner)
+    && (toolsBusy || dismissedToolsUpdateKey !== toolsUpdateSignature());
+  toolsBanner.hidden = !showTools;
+  if (showTools) {
+    const yt = toolsUpdateInfo?.ytdlp;
+    const ff = toolsUpdateInfo?.ffmpeg;
+    const ytUp = yt?.updateAvailable === true;
+    const ffUp = ff?.updateAvailable === true;
+    const names = [];
+    const details = [];
+    if (ytUp) {
+      names.push("yt-dlp");
+      details.push(`yt-dlp ${yt.currentVersion} → ${yt.latestVersion}`);
+    }
+    if (ffUp) {
+      names.push("FFmpeg");
+      details.push(`FFmpeg ${ff.currentVersion} → ${ff.latestVersion}`);
+    }
+    byId("tools-update-banner-title").textContent = names.length > 1
+      ? "Media tools updates available (yt-dlp & FFmpeg)"
+      : `${names[0] || "Media tools"} update available`;
+    if (!toolsBusy) {
+      byId("tools-update-banner-desc").textContent = details.join(" · ");
+    }
+    const actionBtn = byId("tools-update-banner-action");
+    actionBtn.disabled = toolsBusy;
+    actionBtn.textContent = toolsBusy
+      ? "Updating…"
+      : (ytUp && ffUp ? "Update all" : (ytUp ? "Update yt-dlp" : "Update FFmpeg"));
+    byId("tools-update-banner-dismiss").hidden = toolsBusy;
+  }
+
+  container.hidden = appBanner.hidden && toolsBanner.hidden;
+}
+
+async function checkMediaToolsUpdates(silent = false) {
+  if (checkingToolsUpdate) return;
+  checkingToolsUpdate = true;
+  const btn = byId("setting-check-tools-update");
+  const feedback = byId("setting-tools-update-feedback");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Checking…";
+  }
+  if (!silent && feedback) {
+    feedback.classList.remove("ok", "error");
+    feedback.hidden = true;
+  }
+  try {
+    const info = await invoke("check_media_tools_updates");
+    toolsUpdateInfo = info;
+    syncUpdateDots();
+    syncSettingsUI();
+    renderUpdateBanners();
+    if (!silent && feedback) {
+      const updates = [];
+      if (info?.ytdlp?.updateAvailable) {
+        updates.push(`yt-dlp ${info.ytdlp.currentVersion} → ${info.ytdlp.latestVersion}`);
+      }
+      if (info?.ffmpeg?.updateAvailable) {
+        updates.push(`FFmpeg ${info.ffmpeg.currentVersion} → ${info.ffmpeg.latestVersion}`);
+      }
+      if (updates.length) {
+        feedback.classList.remove("error");
+        feedback.classList.add("ok");
+        feedback.textContent = `Updates available: ${updates.join(", ")}.`;
+        feedback.hidden = false;
+      } else {
+        const errors = [info?.ytdlp?.error, info?.ffmpeg?.error].filter(Boolean);
+        if (errors.length) {
+          feedback.classList.remove("ok");
+          feedback.classList.add("error");
+          feedback.textContent = errors.join(" · ");
+          feedback.hidden = false;
+        } else {
+          feedback.classList.remove("error");
+          feedback.classList.add("ok");
+          feedback.textContent = "Installed media tools are up to date.";
+          feedback.hidden = false;
+        }
+      }
+    }
+  } catch (error) {
+    if (!silent && feedback) {
+      feedback.classList.remove("ok");
+      feedback.classList.add("error");
+      feedback.textContent = String(error);
+      feedback.hidden = false;
+    }
+  } finally {
+    checkingToolsUpdate = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Check updates";
+    }
+  }
+}
+
+async function updateToolsFromBanner() {
+  if (updatingToolsFromBanner || installingYtdlp || installingFfmpeg) return;
+  updatingToolsFromBanner = true;
+  renderUpdateBanners();
+  try {
+    if (toolsUpdateInfo?.ytdlp?.updateAvailable) {
+      await installYtdlp("banner");
+    }
+    if (toolsUpdateInfo?.ffmpeg?.updateAvailable) {
+      await installFfmpeg("banner");
+    }
+  } finally {
+    updatingToolsFromBanner = false;
+    syncUpdateDots();
+    syncSettingsUI();
+    renderUpdateBanners();
+  }
 }
 
 async function checkAppUpdate(silent = false) {
@@ -3031,7 +3268,7 @@ async function checkAppUpdate(silent = false) {
     }
     notesBtn.hidden = !info?.releaseUrl;
     if (info?.noReleaseYet) {
-      setUpdateDots(false);
+      syncUpdateDots();
       installBtn.hidden = true;
       setDiagPill(statusPill, "No releases yet", null);
       if (!silent) {
@@ -3040,7 +3277,7 @@ async function checkAppUpdate(silent = false) {
         feedback.hidden = false;
       }
     } else if (info?.updateAvailable) {
-      setUpdateDots(true);
+      syncUpdateDots();
       setDiagPill(statusPill, `v${info.latestVersion} available`, "warn");
       if (info.assetUrl && info.assetName) {
         installBtn.hidden = false;
@@ -3054,7 +3291,7 @@ async function checkAppUpdate(silent = false) {
       feedback.textContent = `IntClip v${info.latestVersion} is ready to download${info.assetSize ? ` (${formatSize(info.assetSize)})` : ""}.`;
       feedback.hidden = false;
     } else {
-      setUpdateDots(false);
+      syncUpdateDots();
       installBtn.hidden = true;
       setDiagPill(statusPill, "Up to date", "ok");
       if (!silent) {
@@ -3064,6 +3301,7 @@ async function checkAppUpdate(silent = false) {
         feedback.hidden = false;
       }
     }
+    renderUpdateBanners();
   } catch (error) {
     if (!silent) {
       setDiagPill(statusPill, "Check failed", "warn");
@@ -3082,6 +3320,7 @@ async function checkAppUpdate(silent = false) {
 async function installAppUpdate() {
   if (installingUpdate || !updateInfo?.assetUrl || !updateInfo?.assetName) return;
   installingUpdate = true;
+  renderUpdateBanners();
   const checkBtn = byId("setting-check-update");
   const installBtn = byId("setting-install-update");
   const feedback = byId("setting-update-feedback");
@@ -3103,6 +3342,9 @@ async function installAppUpdate() {
     feedback.classList.add("ok");
     feedback.textContent = "Update downloaded. IntClip will restart to finish installing…";
     feedback.hidden = false;
+    if (!byId("app-update-banner").hidden) {
+      byId("app-update-banner-desc").textContent = "Update downloaded. IntClip will restart to finish installing…";
+    }
   } catch (error) {
     installingUpdate = false;
     progressBox.hidden = true;
@@ -3112,6 +3354,7 @@ async function installAppUpdate() {
     feedback.classList.add("error");
     feedback.textContent = String(error);
     feedback.hidden = false;
+    renderUpdateBanners();
   }
 }
 
@@ -3223,6 +3466,32 @@ byId("setting-auto-check-updates").addEventListener("change", event => {
 });
 byId("setting-install-ffmpeg").addEventListener("click", () => installFfmpeg("settings"));
 byId("setting-install-ytdlp").addEventListener("click", () => installYtdlp("settings"));
+byId("setting-check-tools-update").addEventListener("click", () => checkMediaToolsUpdates(false));
+byId("app-update-banner-action").addEventListener("click", () => {
+  if (updateInfo?.assetUrl && updateInfo?.assetName) {
+    installAppUpdate();
+  } else if (updateInfo?.releaseUrl) {
+    invoke("open_external_url", { url: updateInfo.releaseUrl }).catch(message);
+  }
+});
+byId("app-update-banner-notes").addEventListener("click", () => {
+  if (updateInfo?.releaseUrl) {
+    invoke("open_external_url", { url: updateInfo.releaseUrl }).catch(message);
+  }
+});
+byId("app-update-banner-dismiss").addEventListener("click", () => {
+  dismissedAppUpdateVersion = updateInfo?.latestVersion || "__dismissed__";
+  renderUpdateBanners();
+});
+byId("tools-update-banner-action").addEventListener("click", updateToolsFromBanner);
+byId("tools-update-banner-settings").addEventListener("click", () => {
+  activeSettingsTab = "engine";
+  openSettingsView();
+});
+byId("tools-update-banner-dismiss").addEventListener("click", () => {
+  dismissedToolsUpdateKey = toolsUpdateSignature();
+  renderUpdateBanners();
+});
 byId("onboarding-tools-close").addEventListener("click", () => {
   if (!installingFfmpeg && !installingYtdlp && !hasMissingRequiredTools()) {
     const dialog = byId("tools-onboarding-dialog");
@@ -3999,6 +4268,7 @@ async function initialize() {
     maybeShowToolsOnboarding();
     if (settings.autoCheckUpdates && initState?.shouldAutoCheckUpdate !== false) {
       checkAppUpdate(true);
+      checkMediaToolsUpdates(true);
     }
     setInterval(() => { if (!sseConnected) refreshJobs(); }, 5000);
     setInterval(() => {

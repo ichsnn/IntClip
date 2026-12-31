@@ -3,7 +3,7 @@ use intclip_core::{
     to_iso639_2_language,
 };
 use reqwest::blocking::Client;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static TEMP_NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 fn unique_nonce() -> String {
     let nanos = SystemTime::now()
@@ -1722,10 +1723,19 @@ impl HlsAdapter {
         context: &OperationContext,
         ffmpeg_path: Option<&Path>,
     ) -> Result<Option<String>, HlsError> {
+        self.preview_with_ffmpeg_and_headers(playlist, context, ffmpeg_path, &HashMap::new())
+    }
+    pub fn preview_with_ffmpeg_and_headers(
+        &self,
+        playlist: &str,
+        context: &OperationContext,
+        ffmpeg_path: Option<&Path>,
+        browser_headers: &HashMap<String, HeaderMap>,
+    ) -> Result<Option<String>, HlsError> {
         context.validate().map_err(HlsError::Core)?;
         let client = make_client(context)?;
         let master_url = validate_source_url(playlist)?;
-        let text = fetch_text(&client, playlist, &HashMap::new())?;
+        let text = fetch_text(&client, playlist, browser_headers)?;
         let mut media_text = text;
         let mut media_url = master_url;
         for _ in 0..2 {
@@ -1736,13 +1746,17 @@ impl HlsAdapter {
             let url = resolve_url(&media_url, &quality.uri)?;
             media_url =
                 reqwest::Url::parse(&url).map_err(|error| HlsError::Network(error.to_string()))?;
-            media_text = fetch_text(&client, &url, &HashMap::new())?;
+            media_text = fetch_text(&client, &url, browser_headers)?;
         }
         let Inspection::Media(media) = parse_playlist(&media_text)? else {
             return Err(HlsError::InvalidPlaylist);
         };
         let segment = media.segments.first().ok_or(HlsError::MissingSegmentUri)?;
-        let mut sample = fetch_bytes(&client, &resolve_url(&media_url, &segment.uri)?)?;
+        let mut sample = fetch_bytes(
+            &client,
+            &resolve_url(&media_url, &segment.uri)?,
+            browser_headers,
+        )?;
         let is_fmp4 = media.init_segment.is_some();
         let (sample_offset, sample_format) =
             detect_segment_payload_offset(&sample, sample.len() as u64, is_fmp4);
@@ -1750,7 +1764,11 @@ impl HlsAdapter {
             sample = sample.split_off(sample_offset);
         }
         if let Some(init_uri) = media.init_segment {
-            let mut init = fetch_bytes(&client, &resolve_url(&media_url, &init_uri)?)?;
+            let mut init = fetch_bytes(
+                &client,
+                &resolve_url(&media_url, &init_uri)?,
+                browser_headers,
+            )?;
             let (init_offset, _) = detect_segment_payload_offset(&init, init.len() as u64, true);
             if init_offset > 0 {
                 init = init.split_off(init_offset);
@@ -2092,7 +2110,7 @@ fn make_client(context: &OperationContext) -> Result<Client, HlsError> {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(60))
         .no_proxy()
-        .user_agent("IntClip Rust Engine/0.1");
+        .user_agent(DEFAULT_USER_AGENT);
     if context.routing.route == intclip_core::NetworkRoute::Proxy {
         let proxy_url = context
             .routing
@@ -2111,7 +2129,7 @@ fn make_async_client(context: &OperationContext) -> Result<reqwest::Client, HlsE
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .no_proxy()
-        .user_agent("IntClip Rust Engine/0.1");
+        .user_agent(DEFAULT_USER_AGENT);
     if context.routing.route == intclip_core::NetworkRoute::Proxy {
         let proxy_url = context
             .routing
@@ -2139,14 +2157,22 @@ fn make_proxy(proxy_url: &str) -> Result<reqwest::Proxy, HlsError> {
 }
 
 fn headers_for_url(url: &str, headers: &HashMap<String, HeaderMap>) -> HeaderMap {
-    reqwest::Url::parse(url)
+    let mut map = reqwest::Url::parse(url)
         .ok()
         .and_then(|parsed| {
             headers
                 .get(parsed.origin().ascii_serialization().as_str())
                 .cloned()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if !map.contains_key(USER_AGENT) {
+        let fallback_ua = headers
+            .values()
+            .find_map(|origin_headers| origin_headers.get(USER_AGENT).cloned())
+            .unwrap_or_else(|| HeaderValue::from_static(DEFAULT_USER_AGENT));
+        map.insert(USER_AGENT, fallback_ua);
+    }
+    map
 }
 
 fn fetch_text(
@@ -2245,9 +2271,14 @@ fn fetch_bytes_with_policy(
     }
 }
 
-fn fetch_bytes(client: &Client, url: &str) -> Result<Vec<u8>, HlsError> {
+fn fetch_bytes(
+    client: &Client,
+    url: &str,
+    browser_headers: &HashMap<String, HeaderMap>,
+) -> Result<Vec<u8>, HlsError> {
     client
         .get(url)
+        .headers(headers_for_url(url, browser_headers))
         .send()
         .map_err(|error| HlsError::Network(normalize_network_error(error)))?
         .error_for_status()
@@ -4024,5 +4055,119 @@ video.m3u8
             HlsAdapter.download(media, Some("99"), &ctx),
             Err(HlsError::NoSelectableQuality)
         );
+    }
+
+    #[test]
+    fn headers_for_url_preserves_origin_headers_and_only_shares_user_agent_cross_origin() {
+        let mut origin_map = HeaderMap::new();
+        origin_map.insert(USER_AGENT, HeaderValue::from_static("Mozilla/5.0 CustomEdge/131.0"));
+        origin_map.insert(
+            reqwest::header::REFERER,
+            HeaderValue::from_static("https://player.example.com/"),
+        );
+        origin_map.insert(reqwest::header::COOKIE, HeaderValue::from_static("sid=xyz"));
+
+        let mut by_origin = HashMap::new();
+        by_origin.insert("https://cdn1.example.com".to_owned(), origin_map);
+
+        let exact = headers_for_url("https://cdn1.example.com/seg-1.ts", &by_origin);
+        assert_eq!(
+            exact.get(USER_AGENT).and_then(|v| v.to_str().ok()),
+            Some("Mozilla/5.0 CustomEdge/131.0")
+        );
+        assert_eq!(
+            exact
+                .get(reqwest::header::REFERER)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://player.example.com/")
+        );
+        assert_eq!(
+            exact
+                .get(reqwest::header::COOKIE)
+                .and_then(|v| v.to_str().ok()),
+            Some("sid=xyz")
+        );
+
+        let cross = headers_for_url("https://cdn2.example.com/seg-1.ts", &by_origin);
+        assert_eq!(
+            cross.get(USER_AGENT).and_then(|v| v.to_str().ok()),
+            Some("Mozilla/5.0 CustomEdge/131.0")
+        );
+        assert!(cross.get(reqwest::header::COOKIE).is_none());
+        assert!(cross.get(reqwest::header::REFERER).is_none());
+
+        let empty = headers_for_url("https://cdn1.example.com/seg-1.ts", &HashMap::new());
+        assert_eq!(
+            empty.get(USER_AGENT).and_then(|v| v.to_str().ok()),
+            Some(DEFAULT_USER_AGENT)
+        );
+    }
+
+    #[test]
+    fn fetch_text_sends_browser_user_agent_and_defaults_to_browser_ua() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let url = format!("{origin}/index.m3u8");
+
+        let server = std::thread::spawn(move || {
+            let expected_uas = ["Mozilla/5.0 CustomEdge/131.0", DEFAULT_USER_AGENT];
+            for expected_ua in expected_uas {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw);
+                let actual_ua = req_str
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("user-agent")
+                            .then(|| val.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                assert!(
+                    !actual_ua.contains("IntClip Rust Engine"),
+                    "unexpected default engine UA: {actual_ua}"
+                );
+                let (status, body) = if actual_ua == expected_ua {
+                    ("200 OK", "#EXTM3U\n#EXT-X-ENDLIST\n")
+                } else {
+                    ("403 Forbidden", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let client = make_client(&context()).unwrap();
+        let mut origin_headers = HeaderMap::new();
+        origin_headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static("Mozilla/5.0 CustomEdge/131.0"),
+        );
+        let mut by_origin = HashMap::new();
+        by_origin.insert(origin, origin_headers);
+
+        let text1 = fetch_text(&client, &url, &by_origin).unwrap();
+        assert!(text1.contains("#EXTM3U"));
+
+        let text2 = fetch_text(&client, &url, &HashMap::new()).unwrap();
+        assert!(text2.contains("#EXTM3U"));
+
+        server.join().unwrap();
     }
 }
