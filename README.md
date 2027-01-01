@@ -148,7 +148,6 @@ A VPN operates at the OS level. The Rust engine uses the system network route un
 - [v0.2.0 roadmap](docs/ROADMAP_V0_2_0.md)
 - [v0.3.0 roadmap](docs/ROADMAP_V0_3_0.md)
 - [v0.4.0 roadmap (draft)](docs/ROADMAP_V0_4_0.md)
-- [Backlog & future improvements](docs/BACKLOG.md)
 - [Changelog](CHANGELOG.md)
 - [Contributing guide](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)

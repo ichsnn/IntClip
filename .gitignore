@@ -10,6 +10,10 @@ downloads/
 .env.*
 !.env.example
 
+# Local-only notes and private backlogs
+docs/BACKLOG.md
+*.local.md
+
 # Logs and temporary files
 *.log
 *.tmp
