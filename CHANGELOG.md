@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0-rc.1] - 2027-01-02
+
+### Added
+- **Download list grouping, subfolders & duplicate detection (Milestone 1)**:
+  - Added backward-compatible `groupId`, `groupTitle`, `groupSource`, and `groupIndex` metadata on job records and `POST /download`, `PATCH /jobs/group` (assign, move, rename, ungroup, and `moveFiles` subfolder relocation), and `POST /jobs/duplicates` normalized URL hash checks without exposing `sourceUrl`.
+  - Added collapsible group headers with **Grouped / Flat** toggle, 1-click **Group Picker**, inline group rename, opt-in `<output_dir>/<group_title>/` subfolder saving (defaulting ON), and duplicate confirmation prompts.
+- **Queue priority, reordering & per-download output folders (Milestone 2)**:
+  - Extended `FifoQueue` with `move_to_front` and `reorder_pending`, added `POST /jobs/:id/move-top` and `POST /queue/reorder` endpoints, exposed `queuePosition` in `/jobs` and SSE snapshots, and added **Move to top** / **Download next** controls plus drag-and-drop queue reordering.
+  - Added validated per-download `outputDir` overrides in **Add Download** (Single / Batch / Playlist) and configurable audio-only subfolder routing (`audioSubfolders` / `audioSubfolderName`) in **Settings → Downloads**.
+- **Custom top-layer tooltips (`intclip-desktop`)**:
+  - Replaced native HTML `title` tooltips with `#ui-tooltip` (`popover="manual"`), directional arrow caret, viewport edge clamping, `<kbd>` shortcut badges, and truncation-only detection.
+- **Pre-release CI & SemVer 2.0 updater support**:
+  - Configured `.github/workflows/release.yml` to publish `-rc`/`-beta`/`-alpha` tags as GitHub **Pre-releases** (`prerelease: true`, `make_latest: false`) without triggering stable auto-updates.
+  - Added full SemVer 2.0 pre-release comparison in `intclip-desktop` and `extension/background.js`.
+
+### Fixed
+- **Desktop drag-and-drop (`intclip-desktop`)**: Disabled Tauri native `dragDropEnabled` in `tauri.conf.json` and replaced HTML5 row DnD with pointer-based drag-and-drop (supporting grouping into existing groups, creating new groups on ungrouped items, ungrouping, and queue reordering).
+- **Extension completed toast (`extension`)**: Restyled `#toast` as an in-flow card matching `#activeDownloadBar` so it no longer overlaps the Stream card or Trim clip bar.
+
+### Changed
+- Prepared `0.4.0-rc.1` pre-release version across crates, Tauri config, and extension (`version: 0.3.99`, `version_name: 0.4.0-rc.1`).
+
 ## [0.3.4] - 2026-12-31
 
 ### Added
@@ -209,7 +231,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Removed
 - Retired the legacy Node.js backend (`server.mjs`, `hls-playlist.mjs`, `job-metadata.mjs`, `package.json`, `test/`) while retaining shared `fixtures/hls/` for Rust tests.
 
-[Unreleased]: https://github.com/ichsnn/IntClip/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/ichsnn/IntClip/compare/v0.4.0-rc.1...HEAD
+[0.4.0-rc.1]: https://github.com/ichsnn/IntClip/compare/v0.3.4...v0.4.0-rc.1
 [0.3.4]: https://github.com/ichsnn/IntClip/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/ichsnn/IntClip/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/ichsnn/IntClip/compare/v0.3.1...v0.3.2
