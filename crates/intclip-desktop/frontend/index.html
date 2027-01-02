@@ -19,14 +19,14 @@
         <span class="win-title-text">IntClip</span>
       </div>
       <div class="win-controls">
-        <button id="win-minimize" class="win-btn" type="button" title="Minimize" aria-label="Minimize">
+        <button id="win-minimize" class="win-btn" type="button" data-tooltip="Minimize" data-tooltip-pos="bottom" aria-label="Minimize">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 12h14"/></svg>
         </button>
-        <button id="win-maximize" class="win-btn" type="button" title="Maximize" aria-label="Maximize">
+        <button id="win-maximize" class="win-btn" type="button" data-tooltip="Maximize" data-tooltip-pos="bottom" aria-label="Maximize">
           <svg id="win-icon-max" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="1"/></svg>
           <svg id="win-icon-restore" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" hidden><rect x="7" y="4" width="13" height="13" rx="1"/><path d="M17 17v2a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1h2"/></svg>
         </button>
-        <button id="win-close" class="win-btn win-btn-close" type="button" title="Close" aria-label="Close">
+        <button id="win-close" class="win-btn win-btn-close" type="button" data-tooltip="Close" data-tooltip-pos="bottom" aria-label="Close">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
@@ -34,7 +34,7 @@
     <div id="app" class="app">
     <div class="main-shell">
       <header id="toolbar" class="toolbar">
-        <button id="add-open" class="primary add-button" type="button" title="Add download from URL (Ctrl+N)" aria-label="Add download">
+        <button id="add-open" class="primary add-button" type="button" data-tooltip="Add download from URL" data-tooltip-kbd="Ctrl+N" data-tooltip-pos="bottom" aria-label="Add download">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true">
             <path d="M12 5v14M5 12h14"/>
           </svg>
@@ -49,7 +49,7 @@
             </svg>
             <input id="search" type="search" placeholder="Search file names… (Ctrl+F)" aria-label="Search file names">
           </label>
-          <div class="select-wrap" title="Filter by status">
+          <div class="select-wrap" data-tooltip="Filter by status" data-tooltip-pos="bottom">
             <svg class="select-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>
             </svg>
@@ -66,7 +66,7 @@
               <path d="m6 9 6 6 6-6"/>
             </svg>
           </div>
-          <div class="select-wrap" title="Sort downloads">
+          <div class="select-wrap" data-tooltip="Sort downloads" data-tooltip-pos="bottom">
             <svg class="select-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="m3 16 4 4 4-4"/>
               <path d="M7 20V4"/>
@@ -86,7 +86,18 @@
               <path d="m6 9 6 6 6-6"/>
             </svg>
           </div>
-          <button id="refresh" class="icon-button" type="button" title="Refresh downloads" aria-label="Refresh downloads">
+          <button id="view-mode-toggle" class="view-mode-btn" type="button" data-tooltip="Switch to flat list view" data-tooltip-pos="bottom" aria-label="Toggle grouped view" aria-pressed="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+            </svg>
+            <span class="view-mode-label">Grouped</span>
+          </button>
+          <button id="toggle-collapse-all" class="icon-button" type="button" data-tooltip="Collapse all groups" data-tooltip-pos="bottom" aria-label="Collapse all groups" hidden>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m7 15 5 5 5-5M7 9l5-5 5 5"/>
+            </svg>
+          </button>
+          <button id="refresh" class="icon-button" type="button" data-tooltip="Refresh downloads" data-tooltip-pos="bottom" aria-label="Refresh downloads">
             <svg class="refresh-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/>
               <path d="M21 3v5h-5"/>
@@ -94,7 +105,7 @@
           </button>
         </div>
         <div class="toolbar-actions">
-          <button id="settings-open" class="icon-button" type="button" title="Settings (Ctrl+,)" aria-label="Settings">
+          <button id="settings-open" class="icon-button" type="button" data-tooltip="Settings" data-tooltip-kbd="Ctrl+," data-tooltip-pos="bottom" aria-label="Settings">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="3"/>
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
@@ -121,7 +132,7 @@
           <div class="update-banner-actions">
             <button id="app-update-banner-notes" class="subtle-btn compact-btn" type="button" hidden>Release notes</button>
             <button id="app-update-banner-action" class="primary compact-btn" type="button">Update now</button>
-            <button id="app-update-banner-dismiss" class="icon-button update-banner-dismiss" type="button" title="Dismiss" aria-label="Dismiss app update banner">
+            <button id="app-update-banner-dismiss" class="icon-button update-banner-dismiss" type="button" data-tooltip="Dismiss" aria-label="Dismiss app update banner">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
                 <path d="M18 6 6 18M6 6l12 12"/>
               </svg>
@@ -144,7 +155,7 @@
           <div class="update-banner-actions">
             <button id="tools-update-banner-settings" class="subtle-btn compact-btn" type="button">Engine &amp; Tools</button>
             <button id="tools-update-banner-action" class="primary compact-btn" type="button">Update tools</button>
-            <button id="tools-update-banner-dismiss" class="icon-button update-banner-dismiss" type="button" title="Dismiss" aria-label="Dismiss media tools update banner">
+            <button id="tools-update-banner-dismiss" class="icon-button update-banner-dismiss" type="button" data-tooltip="Dismiss" aria-label="Dismiss media tools update banner">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
                 <path d="M18 6 6 18M6 6l12 12"/>
               </svg>
@@ -156,12 +167,15 @@
       <main id="downloads-view" class="list-pane" aria-label="Downloads and history">
         <div id="list-header" class="list-header">
           <div class="check-cell">
-            <input id="select-all" class="item-check" type="checkbox" aria-label="Select all visible downloads" title="Select all visible downloads">
+            <input id="select-all" class="item-check" type="checkbox" aria-label="Select all visible downloads" data-tooltip="Select all visible downloads">
           </div>
           <span>File name</span>
           <span>Status</span>
           <span class="col-size">Size</span>
           <span class="col-actions">Actions</span>
+        </div>
+        <div id="ungroup-drop-zone" class="ungroup-drop-zone" hidden>
+          Drop here to remove from group
         </div>
         <div id="jobs" class="job-list"></div>
         <div id="empty" class="empty-state" hidden>
@@ -181,6 +195,9 @@
       <div id="bulk-bar" class="bulk-bar" role="region" aria-label="Bulk actions" hidden>
         <span id="bulk-count" class="bulk-count"></span>
         <div class="bulk-actions">
+          <button id="bulk-group" type="button">Group…</button>
+          <button id="bulk-ungroup" class="subtle-btn" type="button" hidden>Ungroup</button>
+          <button id="bulk-move-top" class="subtle-btn" type="button" hidden>Download next</button>
           <button id="bulk-resume" class="primary" type="button" hidden>Resume</button>
           <button id="bulk-pause" class="pause-btn" type="button" hidden>Pause</button>
           <button id="bulk-retry" class="primary" type="button" hidden>Retry</button>
@@ -255,7 +272,7 @@
                   <div class="folder-picker-row">
                     <input id="setting-download-dir" class="text-input" type="text" placeholder="Loading folder…" spellcheck="false" autocomplete="off">
                     <button id="setting-browse-dir" type="button">Browse…</button>
-                    <button id="setting-open-dir" class="subtle-btn" type="button" title="Open download folder">Open</button>
+                    <button id="setting-open-dir" class="subtle-btn" type="button" data-tooltip="Open download folder">Open</button>
                   </div>
                   <p id="setting-dir-feedback" class="settings-feedback" role="status" hidden></p>
                   <p class="settings-note">Applies to new downloads from both the desktop app and browser extension.</p>
@@ -269,6 +286,31 @@
                 </div>
                 <p id="setting-partial-feedback" class="settings-feedback" role="status" hidden></p>
                 <p class="settings-note">Paused checkpoints live in <code>.partial\</code> inside the app data folder so downloads can resume after restarting. Clearing removes inactive/paused partial data without deleting completed media.</p>
+                <label class="checkbox-label">
+                  <input id="setting-group-subfolders" type="checkbox">
+                  <span>Save grouped downloads into subfolders (<code>&lt;output_dir&gt;/&lt;group_title&gt;/</code>)</span>
+                </label>
+                <p id="setting-group-subfolder-feedback" class="settings-feedback" role="status" hidden></p>
+                <label class="checkbox-label">
+                  <input id="setting-audio-subfolders" type="checkbox">
+                  <span>Route audio-only downloads (M4A / MP3) into a subfolder</span>
+                </label>
+                <div id="setting-audio-subfolder-row" class="audio-subfolder-row" hidden>
+                  <label for="setting-audio-subfolder-name">Audio subfolder name</label>
+                  <div class="folder-picker-row">
+                    <input id="setting-audio-subfolder-name" class="text-input" type="text" placeholder="Audio" maxlength="80" autocomplete="off" spellcheck="false">
+                    <button id="setting-audio-subfolder-save" class="subtle-btn" type="button">Save</button>
+                  </div>
+                </div>
+                <p id="setting-audio-subfolder-feedback" class="settings-feedback" role="status" hidden></p>
+                <label class="checkbox-label">
+                  <input id="setting-embed-metadata" type="checkbox">
+                  <span>Embed metadata, chapters &amp; cover art when FFmpeg is available</span>
+                </label>
+                <p id="setting-embed-metadata-warn" class="info-banner" hidden>
+                  FFmpeg is not installed yet. Metadata, chapters, and cover art embedding will be skipped until FFmpeg is installed in <strong>Engine &amp; Tools</strong>.
+                </p>
+                <p id="setting-embed-metadata-feedback" class="settings-feedback" role="status" hidden></p>
               </div>
 
               <div class="settings-section">
@@ -517,6 +559,11 @@
                     </dd>
                   </div>
                 </dl>
+                <label class="checkbox-label">
+                  <input id="setting-auto-update-ytdlp" type="checkbox">
+                  <span>Auto-update managed <code>yt-dlp</code> (checked daily)</span>
+                </label>
+                <p class="settings-note">Checks at most once every 24 hours using your active network route (direct or fail-closed proxy) and updates automatically when no web download is running.</p>
                 <p id="setting-tools-update-feedback" class="settings-feedback" role="status" hidden></p>
 
                 <p id="setting-ffmpeg-note" class="info-banner" hidden>
@@ -556,7 +603,7 @@
                 <dl class="settings-info">
                   <div class="settings-info-row">
                     <dt>Current version</dt>
-                    <dd id="setting-app-version" class="mono-dd">v0.3.4</dd>
+                    <dd id="setting-app-version" class="mono-dd">v0.4.0</dd>
                   </div>
                   <div class="settings-info-row">
                     <dt>Status</dt>
@@ -584,7 +631,7 @@
                   <input id="setting-auto-check-updates" type="checkbox">
                   <span>Check for updates automatically on startup</span>
                 </label>
-                <p class="settings-note">Installed mode launches the new NSIS setup installer; portable mode replaces <code>intclip-desktop.exe</code> and <code>intclip-engine.exe</code> while keeping <code>data\</code> and <code>downloads\</code>.</p>
+                <p class="settings-note">Installed mode runs a passive NSIS upgrade (<code>/P /UPDATE</code>) and relaunches automatically; portable mode replaces <code>intclip-desktop.exe</code> and <code>intclip-engine.exe</code> while keeping <code>data\</code> and <code>downloads\</code>.</p>
               </div>
             </div>
           </div>
@@ -602,7 +649,7 @@
       <div class="details-inner">
         <div class="details-heading">
           <h2>Details</h2>
-          <button id="close-details" class="icon-button" type="button" aria-label="Close details" title="Close details (Esc)">
+          <button id="close-details" class="icon-button" type="button" aria-label="Close details" data-tooltip="Close details" data-tooltip-kbd="Esc">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
               <path d="M18 6 6 18M6 6l12 12"/>
             </svg>
@@ -616,7 +663,10 @@
           </div>
           <div class="detail-title-block">
             <h3 id="detail-name"></h3>
-            <span id="detail-status" class="status-pill"></span>
+            <div class="detail-meta-pills">
+              <span id="detail-status" class="status-pill"></span>
+              <button id="detail-group-btn" class="detail-group-pill" type="button" data-tooltip="Assign or change group" data-tooltip-kbd="G" data-grouped="false">+ Add to group</button>
+            </div>
           </div>
           <div class="detail-progress-card">
             <div class="progress-meta">
@@ -627,8 +677,17 @@
           </div>
           <dl id="detail-fields" class="detail-fields"></dl>
           <p id="detail-error" class="error-banner" hidden></p>
+          <div id="detail-local-tools" class="detail-local-tools" hidden>
+            <span class="detail-local-tools-label">Local FFmpeg tools</span>
+            <div class="detail-local-tools-row">
+              <button id="detail-extract-audio" class="subtle-btn compact-btn" type="button" data-tooltip="Extract M4A or MP3 audio locally without re-downloading">Extract Audio</button>
+              <button id="detail-retrim" class="subtle-btn compact-btn" type="button" data-tooltip="Trim a clip or export GIF / WebP locally without re-downloading">Re-trim / Clip</button>
+            </div>
+            <p id="detail-local-ffmpeg-note" class="field-hint" hidden>Install FFmpeg in Settings → Engine &amp; Tools to use local audio extraction and clip export.</p>
+          </div>
         </div>
         <div id="detail-actions" class="detail-actions" hidden>
+          <button id="detail-move-top" class="subtle-btn" type="button" hidden>Download next</button>
           <button id="detail-resume" class="primary" type="button" hidden>
             <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
               <path fill="currentColor" d="M4.5 3.6c0-.8.87-1.3 1.56-.88l7.06 4.4c.65.4.65 1.36 0 1.76l-7.06 4.4c-.69.43-1.56-.07-1.56-.88z"/>
@@ -661,7 +720,7 @@
             </svg>
             Folder
           </button>
-          <button id="detail-delete" class="icon-button delete-btn" type="button" title="Delete download" aria-label="Delete download" hidden>
+          <button id="detail-delete" class="icon-button delete-btn" type="button" data-tooltip="Delete download" aria-label="Delete download" hidden>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/>
             </svg>
@@ -685,6 +744,20 @@
     </div>
   </div>
 
+  <div id="drag-ghost" class="drag-ghost" hidden aria-hidden="true">
+    <svg class="drag-ghost-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+    </svg>
+    <span id="drag-ghost-label" class="drag-ghost-label"></span>
+    <span id="drag-ghost-badge" class="drag-ghost-badge" hidden></span>
+  </div>
+
+  <div id="ui-tooltip" class="ui-tooltip" role="tooltip" popover="manual" hidden aria-hidden="true">
+    <span id="ui-tooltip-text" class="ui-tooltip-text"></span>
+    <kbd id="ui-tooltip-kbd" class="ui-tooltip-kbd" hidden></kbd>
+    <span class="ui-tooltip-arrow" aria-hidden="true"></span>
+  </div>
+
   <aside id="clipboard-banner" class="clipboard-banner" role="region" aria-label="Clipboard URL detected" hidden>
     <div class="clipboard-banner-head">
       <span class="clipboard-banner-title">Media URL detected in clipboard</span>
@@ -697,9 +770,10 @@
   </aside>
 
   <dialog id="add-dialog" class="add-dialog" aria-labelledby="add-title">
+    <datalist id="existing-groups-datalist"></datalist>
     <div class="dialog-header">
       <h2 id="add-title">Add download</h2>
-      <button id="add-close" class="icon-button dialog-close" type="button" aria-label="Close dialog" title="Close">
+      <button id="add-close" class="icon-button dialog-close" type="button" aria-label="Close dialog" data-tooltip="Close">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
           <path d="M18 6 6 18M6 6l12 12"/>
         </svg>
@@ -815,6 +889,26 @@
         </div>
         <p id="add-route-hint" class="field-hint" hidden></p>
 
+        <div class="form-field">
+          <div class="field-label-row">
+            <label for="add-single-group-input">Group / folder (optional)</label>
+            <label id="add-single-subfolder-wrap" class="inline-check-label" hidden>
+              <input id="add-single-group-subfolder" type="checkbox">
+              <span>Subfolder</span>
+            </label>
+          </div>
+          <input id="add-single-group-input" class="text-input" type="text" list="existing-groups-datalist" placeholder="None — type new or pick existing…" autocomplete="off">
+        </div>
+
+        <div class="form-field">
+          <label for="add-single-output-dir">Save folder (optional)</label>
+          <div class="folder-picker-row">
+            <input id="add-single-output-dir" class="text-input" type="text" placeholder="Default download folder" spellcheck="false" autocomplete="off">
+            <button id="add-single-output-browse" type="button">Browse…</button>
+            <button id="add-single-output-clear" class="subtle-btn" type="button" hidden>Reset</button>
+          </div>
+        </div>
+
         <details id="add-clip-details" class="clip-section">
           <summary class="clip-summary">
             <span>Clip range (optional)</span>
@@ -876,6 +970,17 @@
             <div id="add-sub-langs" class="sub-langs-list" role="group" aria-label="Subtitle languages"></div>
           </div>
         </details>
+
+        <details id="add-audio-details" class="clip-section" hidden>
+          <summary class="clip-summary">
+            <span>Audio tracks (optional)</span>
+            <span id="add-audio-badge" class="clip-badge" hidden></span>
+          </summary>
+          <div class="clip-body">
+            <p id="add-audio-note" class="field-hint">Select one or more audio tracks to mux into MP4 (or leave default).</p>
+            <div id="add-audio-list" class="sub-langs-list audio-tracks-list" role="group" aria-label="Audio tracks"></div>
+          </div>
+        </details>
       </div>
     </div>
 
@@ -934,6 +1039,26 @@
         </div>
       </div>
       <p id="add-batch-route-hint" class="field-hint" hidden></p>
+
+      <div class="form-field">
+        <div class="field-label-row">
+          <label for="add-batch-group-input">Group / folder (optional)</label>
+          <label id="add-batch-subfolder-wrap" class="inline-check-label" hidden>
+            <input id="add-batch-group-subfolder" type="checkbox">
+            <span>Subfolder</span>
+          </label>
+        </div>
+        <input id="add-batch-group-input" class="text-input" type="text" list="existing-groups-datalist" placeholder="None — type new or pick existing…" autocomplete="off">
+      </div>
+
+      <div class="form-field">
+        <label for="add-batch-output-dir">Save folder (optional)</label>
+        <div class="folder-picker-row">
+          <input id="add-batch-output-dir" class="text-input" type="text" placeholder="Default download folder" spellcheck="false" autocomplete="off">
+          <button id="add-batch-output-browse" type="button">Browse…</button>
+          <button id="add-batch-output-clear" class="subtle-btn" type="button" hidden>Reset</button>
+        </div>
+      </div>
     </div>
 
     <div id="add-playlist-pane" class="add-pane" hidden>
@@ -952,6 +1077,26 @@
         <div class="playlist-header">
           <strong id="add-playlist-title" class="playlist-title">Playlist</strong>
           <span id="add-playlist-meta" class="playlist-meta"></span>
+        </div>
+
+        <div class="form-field">
+          <div class="field-label-row">
+            <label for="add-playlist-group-title">Group / folder (optional)</label>
+            <label class="inline-check-label">
+              <input id="add-playlist-group-subfolder" type="checkbox">
+              <span>Subfolder</span>
+            </label>
+          </div>
+          <input id="add-playlist-group-title" class="text-input" type="text" placeholder="Leave blank to queue ungrouped" autocomplete="off">
+        </div>
+
+        <div class="form-field">
+          <label for="add-playlist-output-dir">Save folder (optional)</label>
+          <div class="folder-picker-row">
+            <input id="add-playlist-output-dir" class="text-input" type="text" placeholder="Default download folder" spellcheck="false" autocomplete="off">
+            <button id="add-playlist-output-browse" type="button">Browse…</button>
+            <button id="add-playlist-output-clear" class="subtle-btn" type="button" hidden>Reset</button>
+          </div>
         </div>
 
         <div class="playlist-selection-bar">
@@ -974,10 +1119,10 @@
           <p id="add-playlist-range-error" class="field-hint error-hint" hidden></p>
 
           <div id="add-playlist-list" class="playlist-list" role="list" aria-label="Playlist entries"></div>
-        </div>
 
-        <div id="add-playlist-more-row" class="playlist-more-row" hidden>
-          <button id="add-playlist-load-more" class="subtle-btn compact-btn" type="button">Load more</button>
+          <div id="add-playlist-more-row" class="playlist-more-row" hidden>
+            <button id="add-playlist-load-more" class="subtle-btn compact-btn" type="button">Load more</button>
+          </div>
         </div>
 
         <div class="form-grid">
@@ -1095,10 +1240,41 @@
     </div>
   </dialog>
 
+  <dialog id="group-dialog" class="group-dialog" aria-labelledby="group-dialog-title">
+    <h2 id="group-dialog-title">Group downloads</h2>
+    <p id="group-dialog-desc"></p>
+    <div class="form-field">
+      <label class="sr-only" for="group-dialog-input">Group name</label>
+      <input id="group-dialog-input" class="text-input" type="text" placeholder="Type new group name or click below…" autocomplete="off">
+    </div>
+    <div id="group-dialog-list" class="group-picker-list" role="listbox" aria-label="Groups"></div>
+    <label id="group-dialog-move-wrap" class="checkbox-label">
+      <input id="group-dialog-move-files" type="checkbox" checked>
+      <span id="group-dialog-move-label">Move completed files into group subfolder</span>
+    </label>
+    <p id="group-dialog-error" class="error-banner" role="alert" hidden></p>
+    <div class="controls group-dialog-controls">
+      <button id="group-dialog-ungroup" class="danger-outline" type="button" hidden>Remove from group</button>
+      <button id="group-dialog-cancel" type="button">Cancel</button>
+      <button id="group-dialog-confirm" class="primary" type="button">Create</button>
+    </div>
+  </dialog>
+
+  <dialog id="duplicate-dialog" class="duplicate-dialog" aria-labelledby="duplicate-dialog-title">
+    <h2 id="duplicate-dialog-title">Duplicate downloads detected</h2>
+    <p id="duplicate-dialog-desc"></p>
+    <div id="duplicate-list" class="duplicate-list" role="list" aria-label="Duplicate URLs"></div>
+    <div class="controls">
+      <button id="duplicate-cancel" type="button">Cancel</button>
+      <button id="duplicate-anyway" type="button">Download anyway</button>
+      <button id="duplicate-skip" class="primary" type="button">Skip duplicates</button>
+    </div>
+  </dialog>
+
   <dialog id="tools-onboarding-dialog" class="add-dialog tools-dialog" aria-labelledby="onboarding-tools-title">
     <div class="dialog-header">
       <h2 id="onboarding-tools-title">Setup Media Tools</h2>
-      <button id="onboarding-tools-close" class="icon-button dialog-close" type="button" aria-label="Close dialog" title="Close" hidden>
+      <button id="onboarding-tools-close" class="icon-button dialog-close" type="button" aria-label="Close dialog" data-tooltip="Close" hidden>
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
           <path d="M18 6 6 18M6 6l12 12"/>
         </svg>
@@ -1155,6 +1331,82 @@
     <div class="controls">
       <button id="onboarding-tools-recheck" type="button">Re-check</button>
       <button id="onboarding-tools-action" class="primary" type="button">Install</button>
+    </div>
+  </dialog>
+
+  <dialog id="extract-audio-dialog" class="postprocess-dialog" aria-labelledby="extract-audio-title">
+    <div class="dialog-header">
+      <h2 id="extract-audio-title">Extract Audio Locally</h2>
+      <button id="extract-audio-close" class="icon-button dialog-close" type="button" aria-label="Close dialog" data-tooltip="Close">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <p id="extract-audio-source" class="dialog-sub"></p>
+    <div class="form-field">
+      <label for="extract-audio-format">Output format</label>
+      <div class="select-wrap full-width">
+        <select id="extract-audio-format">
+          <option value="m4a">M4A (AAC 192 kbps)</option>
+          <option value="mp3">MP3 (High quality)</option>
+        </select>
+        <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </div>
+    </div>
+    <div class="form-field">
+      <label for="extract-audio-name">File name (optional)</label>
+      <input id="extract-audio-name" class="text-input" type="text" placeholder="Same as source video" autocomplete="off">
+    </div>
+    <p id="extract-audio-error" class="error-banner" hidden></p>
+    <div class="controls">
+      <button id="extract-audio-cancel" type="button">Cancel</button>
+      <button id="extract-audio-confirm" class="primary" type="button">Extract</button>
+    </div>
+  </dialog>
+
+  <dialog id="retrim-dialog" class="postprocess-dialog" aria-labelledby="retrim-title">
+    <div class="dialog-header">
+      <h2 id="retrim-title">Quick Re-trim / Export Clip</h2>
+      <button id="retrim-close" class="icon-button dialog-close" type="button" aria-label="Close dialog" data-tooltip="Close">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <p id="retrim-source" class="dialog-sub"></p>
+    <div class="form-field">
+      <label for="retrim-format">Output format</label>
+      <div class="select-wrap full-width">
+        <select id="retrim-format">
+          <option value="mp4">MP4 Video</option>
+          <option value="gif">Animated GIF (max 60s)</option>
+          <option value="webp">Animated WebP (max 60s)</option>
+          <option value="m4a">M4A Audio</option>
+          <option value="mp3">MP3 Audio</option>
+        </select>
+        <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </div>
+    </div>
+    <div class="form-grid">
+      <div class="form-field">
+        <label for="retrim-start">Start</label>
+        <input id="retrim-start" class="text-input mono-input" type="text" placeholder="00:00" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="form-field">
+        <label for="retrim-end">End</label>
+        <input id="retrim-end" class="text-input mono-input" type="text" placeholder="End (or +15s for GIF)" autocomplete="off" spellcheck="false">
+      </div>
+    </div>
+    <label id="retrim-accurate-wrap" class="checkbox-label">
+      <input id="retrim-accurate" type="checkbox">
+      <span>Exact cut (re-encode)</span>
+    </label>
+    <p id="retrim-anim-note" class="field-hint" hidden>GIF / WebP exports are scaled to 480px wide at 15 fps (max 60s).</p>
+    <div class="form-field">
+      <label for="retrim-name">File name (optional)</label>
+      <input id="retrim-name" class="text-input" type="text" placeholder="Auto-named with clip range" autocomplete="off">
+    </div>
+    <p id="retrim-error" class="error-banner" hidden></p>
+    <div class="controls">
+      <button id="retrim-cancel" type="button">Cancel</button>
+      <button id="retrim-confirm" class="primary" type="button">Export Clip</button>
     </div>
   </dialog>
 </body>

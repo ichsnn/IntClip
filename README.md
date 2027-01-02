@@ -40,7 +40,9 @@ Get-FileHash IntClip-portable-windows-x64.zip -Algorithm SHA256
 
 ## Desktop app (`intclip-desktop`)
 
-The standalone Tauri desktop app lives under `crates/intclip-desktop/` and uses Microsoft Edge WebView2 on Windows. It supports **Single URL**, **Batch URLs**, and **Playlist** multi-video picker modes (HLS `.m3u8` and web URLs via `yt-dlp`), **Pause & Resume** with cross-restart `.partial/` checkpoints, **Video Clip Trimming** (`Start` / `End` range with optional exact re-encode), **Subtitle** sidecar (`.srt` / `.vtt`) or MP4 embed (`mov_text`), video or audio-only (**M4A** / **MP3**) export, FIFO download queue with per-download speed limiting and 1-click retry, smart filename templates (`{title}`, `{quality}`, `{date}`, `{clip}`) with collision-safe deduplication, Drag & Drop URL capture, opt-in clipboard watcher, keyboard shortcuts, system tray (destroying WebView2 while idling in tray) with Start with Windows, native Windows toast notifications, in-app proxy & Windows Credential Manager configuration, in-app **FFmpeg** and `yt-dlp` installers, and update checks.
+The standalone Tauri desktop app lives under `crates/intclip-desktop/` and uses Microsoft Edge WebView2 on Windows. It supports **Single URL**, **Batch URLs**, and **Playlist** multi-video picker modes (HLS `.m3u8`, direct HTTP, and web URLs via `yt-dlp`), **Download Grouping** with collapsible headers, `<output_dir>/<group_title>/` subfolders, and normalized URL duplicate detection, **Queue Priority** (`Move to top`, drag-and-drop reordering, per-download output folders, and audio subfolder routing), **Multi-Audio Track Selection** & **Local Post-Download FFmpeg Actions** (`Extract Audio` M4A/MP3 and `Re-trim / Clip` MP4/M4A/MP3/GIF/WebP), **Pause & Resume** with cross-restart `.partial/` checkpoints, **Video Clip Trimming** (`Start` / `End` range with optional exact re-encode), **Subtitle** sidecar (`.srt` / `.vtt`) or MP4 embed (`mov_text`), video or audio-only (**M4A** / **MP3**) export, smart filename templates (`{title}`, `{quality}`, `{date}`, `{clip}`) with collision-safe deduplication, Drag & Drop URL capture, opt-in clipboard watcher, keyboard shortcuts, system tray (destroying WebView2 while idling in tray) with Start with Windows, native Windows toast notifications, in-app proxy & Windows Credential Manager configuration, in-app **FFmpeg** and `yt-dlp` installers, daily `yt-dlp` auto-update, and seamless passive NSIS app updates.
+
+The download core (`intclip-core`, `intclip-hls`, and `intclip-engine`) is also structured as an embeddable Rust library (`Engine` + `PlatformServices` trait boundaries) wrapped by the thin `intclip-engine.exe` loopback HTTP/SSE sidecar.
 
 Build the engine and desktop app:
 
@@ -77,9 +79,12 @@ All endpoints run on loopback `http://127.0.0.1:8787`:
 - `POST /jobs/:id/pause` / `POST /jobs/:id/resume` — Pause an active/queued job or resume from checkpoint
 - `POST /jobs/:id/retry` — Re-queue a failed or cancelled job
 - `POST /jobs/:id/cancel` — Cancel an active or queued job
+- `POST /jobs/:id/move-top` / `POST /queue/reorder` — Prioritize a queued job or reorder pending queue items
+- `PATCH /jobs/group` / `POST /jobs/duplicates` — Assign/rename/ungroup downloads (with optional file relocation) and check normalized URL duplicates
+- `POST /jobs/:id/extract-audio` / `POST /jobs/:id/retrim` — Local FFmpeg post-processing on completed downloads without network requests
 - `POST /jobs/:id/play` / `POST /jobs/:id/open-folder` — Play a completed file or reveal it in the file manager
 - `GET /jobs/:id/thumbnail` — Cached FFmpeg JPEG thumbnail for a completed video download
-- `GET /jobs/:id/file` — Serve a completed MP4, M4A, or MP3 file
+- `GET /jobs/:id/file` — Serve a completed MP4, M4A, MP3, GIF, or WebP file
 - `DELETE /jobs/:id` — Remove terminal metadata (`?deleteFile=1` also removes the media file)
 
 Local API security:

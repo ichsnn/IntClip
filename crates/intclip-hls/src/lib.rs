@@ -1,6 +1,6 @@
 use intclip_core::{
     ClipRange, CoreError, OperationContext, OutputFormat, SourceAdapter, SubtitleMode,
-    to_iso639_2_language,
+    sha256_hex, to_iso639_2_language,
 };
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
@@ -45,9 +45,64 @@ pub struct Quality {
 #[serde(rename_all = "camelCase")]
 pub struct AudioRendition {
     pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<String>,
     pub uri: Option<String>,
     pub is_default: bool,
     pub autoselect: bool,
+}
+
+impl AudioRendition {
+    pub fn effective_lang(&self) -> String {
+        if let Some(lang) = self.language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return lang.to_owned();
+        }
+        if let Some(name) = self.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let clean: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(24)
+                .collect();
+            if !clean.is_empty() {
+                return clean.to_ascii_lowercase();
+            }
+        }
+        "und".to_owned()
+    }
+
+    pub fn display_label(&self) -> String {
+        let base = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.language.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or("Audio");
+        match self.channels.as_deref().map(str::trim) {
+            Some("6") if !base.contains("5.1") => format!("{base} (5.1)"),
+            Some("8") if !base.contains("7.1") => format!("{base} (7.1)"),
+            _ => base.to_owned(),
+        }
+    }
+
+    pub fn track_id(&self, index: usize) -> String {
+        let safe_lang: String = self
+            .effective_lang()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(24)
+            .collect();
+        let lang_part = if safe_lang.is_empty() {
+            "und"
+        } else {
+            safe_lang.as_str()
+        };
+        format!("aud-{index}-{lang_part}")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +293,9 @@ pub struct DownloadRequest {
     pub clip_accurate: bool,
     pub subtitle_mode: SubtitleMode,
     pub subtitle_languages: Vec<String>,
+    pub audio_track_ids: Vec<String>,
+    pub metadata_title: Option<String>,
+    pub cover_art_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -254,6 +312,8 @@ pub struct HlsCheckpoint {
     pub subtitle_mode: SubtitleMode,
     #[serde(default)]
     pub subtitle_languages: Vec<String>,
+    #[serde(default)]
+    pub audio_track_ids: Vec<String>,
     pub total_segments: usize,
     pub completed_indices: Vec<usize>,
     pub segment_sizes: BTreeMap<usize, u64>,
@@ -281,7 +341,8 @@ struct SegmentTask {
 
 #[derive(Debug, Clone)]
 struct TrackFiles {
-    name: &'static str,
+    name: String,
+    audio_rendition: Option<AudioRendition>,
     init_path: Option<PathBuf>,
     segment_paths: Vec<PathBuf>,
     first_kept_start_seconds: f64,
@@ -807,7 +868,7 @@ impl HlsAdapter {
         let output_format = OutputFormat::from_quality_id(request.selected_quality_id.as_deref());
         let is_audio_only = output_format.is_audio_only();
 
-        let (mut quality, mut video_playlist_url, mut audio_playlist_url, mut subtitle_candidates) = match master {
+        let (mut quality, mut video_playlist_url, mut audio_candidates, mut subtitle_candidates) = match master {
             Inspection::Master {
                 qualities,
                 audio_renditions,
@@ -829,9 +890,22 @@ impl HlsAdapter {
                     select_hls_quality_variant(&qualities, request.selected_quality_id.as_deref())?
                 };
                 let video = resolve_url(&master_url, &quality.uri)?;
-                let audio = default_audio_for_quality(&quality, &audio_renditions)
-                    .map(|uri| resolve_url(&master_url, &uri))
-                    .transpose()?;
+                let mut selected_audio = select_audio_renditions(
+                    &audio_renditions,
+                    quality.audio_group_id.as_deref(),
+                    &request.audio_track_ids,
+                );
+                if is_audio_only && selected_audio.len() > 1 {
+                    selected_audio.truncate(1);
+                }
+                let audios = selected_audio
+                    .into_iter()
+                    .filter_map(|aud| {
+                        let raw_uri = aud.uri.as_deref()?;
+                        let resolved = resolve_url(&master_url, raw_uri).ok()?;
+                        Some((aud, resolved))
+                    })
+                    .collect::<Vec<_>>();
                 let subs = if !is_audio_only && request.subtitle_mode.is_active() && !request.subtitle_languages.is_empty() {
                     select_subtitle_renditions(
                         &subtitle_renditions,
@@ -848,7 +922,7 @@ impl HlsAdapter {
                 } else {
                     Vec::new()
                 };
-                (Some(quality), video, audio, subs)
+                (Some(quality), video, audios, subs)
             }
             Inspection::Media(_) => {
                 if !is_audio_only
@@ -859,7 +933,7 @@ impl HlsAdapter {
                 {
                     return Err(HlsError::NoSelectableQuality);
                 }
-                (None, request.playlist_url.clone(), None, Vec::new())
+                (None, request.playlist_url.clone(), Vec::new(), Vec::new())
             }
         };
 
@@ -868,7 +942,7 @@ impl HlsAdapter {
             .map_err(|error| HlsError::Network(error.to_string()))?;
         let mut video_text = if video_playlist_url == request.playlist_url {
             master_text
-        } else if is_audio_only && audio_playlist_url.is_some() {
+        } else if is_audio_only && !audio_candidates.is_empty() {
             // Audio rendition already resolved separately; no need to fetch video playlist.
             String::new()
         } else {
@@ -915,11 +989,23 @@ impl HlsAdapter {
                     selected.width = nested_quality.width;
                     selected.height = nested_quality.height;
                 }
-                if audio_playlist_url.is_none() {
-                    audio_playlist_url =
-                        default_audio_for_quality(&nested_quality, &audio_renditions)
-                            .map(|uri| resolve_url(&video_url, &uri))
-                            .transpose()?;
+                if audio_candidates.is_empty() {
+                    let mut selected_audio = select_audio_renditions(
+                        &audio_renditions,
+                        nested_quality.audio_group_id.as_deref(),
+                        &request.audio_track_ids,
+                    );
+                    if is_audio_only && selected_audio.len() > 1 {
+                        selected_audio.truncate(1);
+                    }
+                    audio_candidates = selected_audio
+                        .into_iter()
+                        .filter_map(|aud| {
+                            let raw_uri = aud.uri.as_deref()?;
+                            let resolved = resolve_url(&video_url, raw_uri).ok()?;
+                            Some((aud, resolved))
+                        })
+                        .collect();
                 }
                 if subtitle_candidates.is_empty()
                     && !is_audio_only
@@ -943,7 +1029,7 @@ impl HlsAdapter {
                 video_playlist_url = resolve_url(&video_url, &nested_quality.uri)?;
                 video_url = reqwest::Url::parse(&video_playlist_url)
                     .map_err(|error| HlsError::Network(error.to_string()))?;
-                if !(is_audio_only && audio_playlist_url.is_some()) {
+                if !(is_audio_only && !audio_candidates.is_empty()) {
                     let (text, effective_url, used_inherited) = fetch_child_text_with_policy(
                         &client,
                         &video_playlist_url,
@@ -963,7 +1049,7 @@ impl HlsAdapter {
                 }
             }
         }
-        let video = if is_audio_only && audio_playlist_url.is_some() {
+        let video = if is_audio_only && !audio_candidates.is_empty() {
             None
         } else {
             let Inspection::Media(video_playlist) = parse_playlist(&video_text)? else {
@@ -971,7 +1057,8 @@ impl HlsAdapter {
             };
             Some((video_playlist, video_url))
         };
-        let audio = if let Some(audio_url) = audio_playlist_url {
+        let mut audios = Vec::with_capacity(audio_candidates.len());
+        for (rendition, audio_url) in audio_candidates {
             let (text, effective_audio_url, used_inherited) = fetch_child_text_with_policy(
                 &client,
                 &audio_url,
@@ -985,12 +1072,10 @@ impl HlsAdapter {
             let url = reqwest::Url::parse(&effective_audio_url)
                 .map_err(|error| HlsError::Network(error.to_string()))?;
             match parse_playlist(&text)? {
-                Inspection::Media(playlist) => Some((playlist, url)),
+                Inspection::Media(playlist) => audios.push((Some(rendition), playlist, url)),
                 Inspection::Master { .. } => return Err(HlsError::InvalidPlaylist),
             }
-        } else {
-            None
-        };
+        }
 
         if let Some(err) = stop_error(cancelled, paused) {
             return Err(err);
@@ -1020,7 +1105,7 @@ impl HlsAdapter {
             on_phase,
             quality_label,
             video,
-            audio,
+            audios,
             subtitle_candidates,
             output_format,
             clip_range,
@@ -1059,7 +1144,7 @@ impl HlsAdapter {
         on_phase: Arc<dyn Fn(HlsPhase, u8) + Send + Sync>,
         quality_label: Option<String>,
         video: Option<(MediaPlaylist, reqwest::Url)>,
-        audio: Option<(MediaPlaylist, reqwest::Url)>,
+        audios: Vec<(Option<AudioRendition>, MediaPlaylist, reqwest::Url)>,
         subtitle_candidates: Vec<(SubtitleRendition, String)>,
         output_format: OutputFormat,
         clip_range: Option<ClipRange>,
@@ -1089,22 +1174,30 @@ impl HlsAdapter {
             clip_range,
             effective_sub_mode,
             effective_sub_langs,
+            &request.audio_track_ids,
             video.as_ref(),
-            audio.as_ref(),
+            &audios,
         );
         let subtitle_parent_url = video
             .as_ref()
             .map(|(_, u)| u.as_str())
-            .or_else(|| audio.as_ref().map(|(_, u)| u.as_str()))
+            .or_else(|| audios.first().map(|(_, _, u)| u.as_str()))
             .unwrap_or(request.playlist_url.as_str())
             .to_owned();
         let mut tracks = Vec::new();
         let mut tasks = Vec::new();
-        for (name, (playlist, base_url)) in video
+        let track_inputs = video
             .into_iter()
-            .map(|track| ("video", track))
-            .chain(audio.into_iter().map(|track| ("audio", track)))
-        {
+            .map(|(pl, url)| ("video".to_owned(), None, pl, url))
+            .chain(audios.into_iter().enumerate().map(|(idx, (rend, pl, url))| {
+                let name = if idx == 0 {
+                    "audio".to_owned()
+                } else {
+                    format!("audio-{idx}")
+                };
+                (name, rend, pl, url)
+            }));
+        for (name, audio_rendition, playlist, base_url) in track_inputs {
             let pruned = prune_media_segments(&playlist.segments, clip_start, clip_end)?;
             let playlist_origin = base_url.origin().ascii_serialization();
             let fallback_query = base_url.query().map(str::to_owned);
@@ -1138,6 +1231,7 @@ impl HlsAdapter {
             }
             tracks.push(TrackFiles {
                 name,
+                audio_rendition,
                 init_path,
                 segment_paths,
                 first_kept_start_seconds: pruned.first_kept_start_seconds,
@@ -1198,6 +1292,7 @@ impl HlsAdapter {
             clip_accurate,
             subtitle_mode: effective_sub_mode,
             subtitle_languages: effective_sub_langs.to_vec(),
+            audio_track_ids: request.audio_track_ids.clone(),
             total_segments: task_count,
             completed_indices: sorted_completed,
             segment_sizes,
@@ -1467,7 +1562,8 @@ impl HlsAdapter {
             }
             output.flush().map_err(io_error)?;
             joined.push((
-                track.name,
+                track.name.clone(),
+                track.audio_rendition.clone(),
                 path,
                 track_format,
                 track.first_kept_start_seconds,
@@ -1508,7 +1604,7 @@ impl HlsAdapter {
         let effective_start = clip_start.unwrap_or(0.0).max(0.0);
         let known_total_duration = joined
             .iter()
-            .filter_map(|(_, _, _, _, dur)| *dur)
+            .filter_map(|(_, _, _, _, _, dur)| *dur)
             .reduce(f64::min);
         let effective_end = clip_end.map(|e| match known_total_duration {
             Some(total) => e.min(total),
@@ -1520,10 +1616,10 @@ impl HlsAdapter {
         } else {
             known_total_duration
         };
-        let common_first_start = joined.first().map(|(_, _, _, s, _)| *s).unwrap_or(0.0);
+        let common_first_start = joined.first().map(|(_, _, _, _, s, _)| *s).unwrap_or(0.0);
         let shared_segment_origin = joined
             .iter()
-            .all(|(_, _, _, s, _)| (*s - common_first_start).abs() <= 0.001);
+            .all(|(_, _, _, _, s, _)| (*s - common_first_start).abs() <= 0.001);
         let use_output_seek = clip_range.is_some()
             && (clip_accurate || output_format == OutputFormat::Mp3)
             && shared_segment_origin;
@@ -1642,7 +1738,7 @@ impl HlsAdapter {
             }
         }
 
-        for (_, path, track_format, first_kept_start, _) in &joined {
+        for (_, _, path, track_format, first_kept_start, _) in &joined {
             if clip_range.is_some() && !use_output_seek {
                 let rel_start = (effective_start - *first_kept_start).max(0.0);
                 if rel_start > 0.001 {
@@ -1663,9 +1759,25 @@ impl HlsAdapter {
                 command.arg("-i").arg(vtt_path);
             }
         }
-        let has_separate_audio =
-            joined.iter().any(|(name, _, _, _, _)| *name == "video")
-                && joined.iter().any(|(name, _, _, _, _)| *name == "audio");
+        let cover_art_input = request
+            .cover_art_path
+            .as_deref()
+            .filter(|p| p.is_file());
+        let cover_input_idx = if let Some(cover_path) = cover_art_input {
+            let idx = joined.len() + if embed_subs { prepared_subs.len() } else { 0 };
+            command.arg("-i").arg(cover_path);
+            Some(idx)
+        } else {
+            None
+        };
+        let audio_inputs: Vec<(usize, Option<&AudioRendition>)> = joined
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, _, _, _, _, _))| name.starts_with("audio"))
+            .map(|(idx, (_, rend, _, _, _, _))| (idx, rend.as_ref()))
+            .collect();
+        let has_video_input = joined.iter().any(|(name, _, _, _, _, _)| name == "video");
+        let has_separate_audio = has_video_input && !audio_inputs.is_empty();
         if use_output_seek {
             let rel_start = (effective_start - common_first_start).max(0.0);
             if rel_start > 0.001 {
@@ -1680,7 +1792,9 @@ impl HlsAdapter {
             OutputFormat::Mp4 => {
                 command.args(["-map", "0:V:0?"]);
                 if has_separate_audio {
-                    command.args(["-map", "1:a:0?"]);
+                    for (input_idx, _) in &audio_inputs {
+                        command.args(["-map", &format!("{input_idx}:a:0?")]);
+                    }
                 } else {
                     command.args(["-map", "0:a:0?"]);
                 }
@@ -1689,9 +1803,12 @@ impl HlsAdapter {
                         command.args(["-map", &format!("{}:0", sub_input_base + i)]);
                     }
                 }
+                if let Some(c_idx) = cover_input_idx {
+                    command.args(["-map", &format!("{c_idx}:v:0")]);
+                }
                 if clip_range.is_some() && clip_accurate {
                     command.args([
-                        "-c:v",
+                        "-c:v:0",
                         "libx264",
                         "-preset",
                         "veryfast",
@@ -1711,6 +1828,20 @@ impl HlsAdapter {
                 } else {
                     command.args(["-c", "copy", "-movflags", "+faststart"]);
                 }
+                if has_separate_audio {
+                    for (k, (_, rend)) in audio_inputs.iter().enumerate() {
+                        if let Some(r) = rend {
+                            let iso = to_iso639_2_language(&r.effective_lang());
+                            let label = r.display_label();
+                            command.args([format!("-metadata:s:a:{k}"), format!("language={iso}")]);
+                            command.args([format!("-metadata:s:a:{k}"), format!("title={label}")]);
+                        }
+                        command.args([
+                            format!("-disposition:a:{k}"),
+                            if k == 0 { "default".to_owned() } else { "0".to_owned() },
+                        ]);
+                    }
+                }
                 if embed_subs {
                     command.args(["-c:s", "mov_text"]);
                     for (k, (lang, label, _)) in prepared_subs.iter().enumerate() {
@@ -1719,21 +1850,55 @@ impl HlsAdapter {
                         command.args([format!("-metadata:s:s:{k}"), format!("title={label}")]);
                     }
                 }
+                if cover_input_idx.is_some() {
+                    command.args(["-c:v:1", "mjpeg", "-disposition:v:1", "attached_pic"]);
+                }
             }
             OutputFormat::M4a => {
-                let audio_map = if has_separate_audio { "1:a:0" } else { "0:a:0" };
-                if clip_range.is_some() && clip_accurate {
-                    command.args(["-vn", "-map", audio_map, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]);
-                } else if clip_range.is_some() {
-                    command.args(["-vn", "-map", audio_map, "-c:a", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart"]);
+                let audio_map = if let Some((first_idx, _)) = audio_inputs.first() {
+                    format!("{first_idx}:a:0")
                 } else {
-                    command.args(["-vn", "-map", audio_map, "-c:a", "copy", "-movflags", "+faststart"]);
+                    "0:a:0".to_owned()
+                };
+                if cover_input_idx.is_none() {
+                    command.arg("-vn");
+                }
+                command.args(["-map", &audio_map]);
+                if let Some(c_idx) = cover_input_idx {
+                    command.args(["-map", &format!("{c_idx}:v:0")]);
+                }
+                if clip_range.is_some() && clip_accurate {
+                    command.args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]);
+                } else if clip_range.is_some() {
+                    command.args(["-c:a", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart"]);
+                } else {
+                    command.args(["-c:a", "copy", "-movflags", "+faststart"]);
+                }
+                if cover_input_idx.is_some() {
+                    command.args(["-c:v:0", "mjpeg", "-disposition:v:0", "attached_pic"]);
                 }
             }
             OutputFormat::Mp3 => {
-                let audio_map = if has_separate_audio { "1:a:0" } else { "0:a:0" };
-                command.args(["-vn", "-map", audio_map, "-c:a", "libmp3lame", "-q:a", "2"]);
+                let audio_map = if let Some((first_idx, _)) = audio_inputs.first() {
+                    format!("{first_idx}:a:0")
+                } else {
+                    "0:a:0".to_owned()
+                };
+                if cover_input_idx.is_none() {
+                    command.arg("-vn");
+                }
+                command.args(["-map", &audio_map]);
+                if let Some(c_idx) = cover_input_idx {
+                    command.args(["-map", &format!("{c_idx}:v:0")]);
+                }
+                command.args(["-c:a", "libmp3lame", "-q:a", "2"]);
+                if cover_input_idx.is_some() {
+                    command.args(["-c:v:0", "mjpeg", "-disposition:v:0", "attached_pic"]);
+                }
             }
+        }
+        if let Some(title) = request.metadata_title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            command.args(["-metadata".to_owned(), format!("title={title}")]);
         }
         if clip_range.is_some() && !use_output_seek {
             if let Some(dur) = clip_duration {
@@ -2845,8 +3010,9 @@ fn compute_manifest_checksum(
     clip_range: Option<ClipRange>,
     subtitle_mode: SubtitleMode,
     subtitle_languages: &[String],
+    audio_track_ids: &[String],
     video: Option<&(MediaPlaylist, reqwest::Url)>,
-    audio: Option<&(MediaPlaylist, reqwest::Url)>,
+    audios: &[(Option<AudioRendition>, MediaPlaylist, reqwest::Url)],
 ) -> String {
     let mut material = String::new();
     material.push_str("v1|fmt=");
@@ -2872,107 +3038,37 @@ fn compute_manifest_checksum(
         material.push_str("|sl=");
         material.push_str(&subtitle_languages.join(","));
     }
-    for (name, track) in [("video", video), ("audio", audio)] {
-        if let Some((playlist, _base_url)) = track {
-            material.push_str("|track=");
-            material.push_str(name);
-            material.push_str("|init=");
-            material.push_str(playlist.init_segment.as_deref().unwrap_or(""));
-            material.push_str(&format!("|n={}", playlist.segments.len()));
-            for seg in &playlist.segments {
-                material.push('|');
-                material.push_str(&seg.uri);
-                material.push('@');
-                if let Some(d) = seg.duration_seconds {
-                    material.push_str(&format!("{d:.6}"));
-                }
+    if !audio_track_ids.is_empty() {
+        material.push_str("|at=");
+        material.push_str(&audio_track_ids.join(","));
+    }
+    let track_iter = video
+        .into_iter()
+        .map(|(pl, _)| ("video".to_owned(), pl))
+        .chain(audios.iter().enumerate().map(|(idx, (_, pl, _))| {
+            let name = if idx == 0 {
+                "audio".to_owned()
+            } else {
+                format!("audio-{idx}")
+            };
+            (name, pl)
+        }));
+    for (name, playlist) in track_iter {
+        material.push_str("|track=");
+        material.push_str(&name);
+        material.push_str("|init=");
+        material.push_str(playlist.init_segment.as_deref().unwrap_or(""));
+        material.push_str(&format!("|n={}", playlist.segments.len()));
+        for seg in &playlist.segments {
+            material.push('|');
+            material.push_str(&seg.uri);
+            material.push('@');
+            if let Some(d) = seg.duration_seconds {
+                material.push_str(&format!("{d:.6}"));
             }
         }
     }
     sha256_hex(material.as_bytes())
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for word in h {
-        for byte in word.to_be_bytes() {
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-    }
-    out
 }
 
 enum SegmentAttemptError {
@@ -3403,6 +3499,9 @@ fn parse_playlist(playlist: &str) -> Result<Inspection, HlsError> {
                 Some("AUDIO") => {
                     audio_renditions.push(AudioRendition {
                         group_id: attrs.get("GROUP-ID").cloned(),
+                        language: attrs.get("LANGUAGE").filter(|v| !v.is_empty()).cloned(),
+                        name: attrs.get("NAME").filter(|v| !v.is_empty()).cloned(),
+                        channels: attrs.get("CHANNELS").filter(|v| !v.is_empty()).cloned(),
                         uri: attrs.get("URI").filter(|uri| !uri.is_empty()).cloned(),
                         is_default: attrs.get("DEFAULT").is_some_and(|value| value == "YES"),
                         autoselect: attrs.get("AUTOSELECT").is_some_and(|value| value == "YES"),
@@ -3546,6 +3645,75 @@ fn default_audio_for_quality(quality: &Quality, renditions: &[AudioRendition]) -
         }
     }
     selected.and_then(|rendition| rendition.uri.clone())
+}
+
+pub fn select_audio_renditions(
+    renditions: &[AudioRendition],
+    preferred_group: Option<&str>,
+    requested_ids: &[String],
+) -> Vec<AudioRendition> {
+    let group_matches: Vec<(usize, &AudioRendition)> = if let Some(group) = preferred_group {
+        let filtered: Vec<(usize, &AudioRendition)> = renditions
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.uri.is_some() && r.group_id.as_deref() == Some(group))
+            .collect();
+        if filtered.is_empty() {
+            renditions.iter().enumerate().filter(|(_, r)| r.uri.is_some()).collect()
+        } else {
+            filtered
+        }
+    } else {
+        renditions.iter().enumerate().filter(|(_, r)| r.uri.is_some()).collect()
+    };
+    if group_matches.is_empty() {
+        return Vec::new();
+    }
+
+    let default_pick = || -> Vec<AudioRendition> {
+        let mut selected: Option<&AudioRendition> = None;
+        for (_, r) in &group_matches {
+            let replace = selected.is_none_or(|cur| {
+                r.is_default || (!cur.is_default && r.autoselect && !cur.autoselect)
+            });
+            if replace {
+                selected = Some(*r);
+            }
+        }
+        selected.into_iter().cloned().collect()
+    };
+
+    if requested_ids.is_empty() {
+        return default_pick();
+    }
+
+    let mut out = Vec::new();
+    let mut seen_indices = HashSet::new();
+    for raw in requested_ids {
+        let want = raw.trim().to_ascii_lowercase();
+        if want.is_empty() {
+            continue;
+        }
+        let matched = group_matches
+            .iter()
+            .find(|(idx, r)| r.track_id(*idx).to_ascii_lowercase() == want)
+            .or_else(|| {
+                group_matches
+                    .iter()
+                    .find(|(_, r)| r.effective_lang().to_ascii_lowercase() == want)
+            });
+        if let Some((idx, r)) = matched {
+            if seen_indices.insert(*idx) {
+                out.push((*r).clone());
+            }
+        }
+    }
+
+    if out.is_empty() {
+        default_pick()
+    } else {
+        out
+    }
 }
 
 fn parse_attributes(input: &str) -> std::collections::BTreeMap<String, String> {
@@ -4001,6 +4169,9 @@ mod tests {
                 clip_accurate: false,
                 subtitle_mode: SubtitleMode::None,
                 subtitle_languages: Vec::new(),
+                audio_track_ids: Vec::new(),
+                metadata_title: None,
+                cover_art_path: None,
             };
             assert_eq!(
                 HlsAdapter.download_to(
@@ -4161,15 +4332,16 @@ mod tests {
             },
             base_url,
         );
-        let c_none = compute_manifest_checksum("mp4", None, None, SubtitleMode::None, &[], Some(&track), None);
+        let c_none = compute_manifest_checksum("mp4", None, None, SubtitleMode::None, &[], &[], Some(&track), &[]);
         let c_fast = compute_manifest_checksum(
             "mp4",
             None,
             Some(ClipRange { start_seconds: Some(0.5), end_seconds: Some(1.5), accurate: false }),
             SubtitleMode::None,
             &[],
+            &[],
             Some(&track),
-            None,
+            &[],
         );
         let c_acc = compute_manifest_checksum(
             "mp4",
@@ -4177,8 +4349,9 @@ mod tests {
             Some(ClipRange { start_seconds: Some(0.5), end_seconds: Some(1.5), accurate: true }),
             SubtitleMode::None,
             &[],
+            &[],
             Some(&track),
-            None,
+            &[],
         );
         let c_sub = compute_manifest_checksum(
             "mp4",
@@ -4186,8 +4359,9 @@ mod tests {
             None,
             SubtitleMode::EmbedMp4,
             &["en".into()],
+            &[],
             Some(&track),
-            None,
+            &[],
         );
         assert_ne!(c_none, c_fast);
         assert_ne!(c_fast, c_acc);
@@ -4644,5 +4818,47 @@ video.m3u8
             None,
             Some("missing_token")
         ));
+    }
+
+    #[test]
+    fn parses_master_audio_renditions_with_metadata_and_selects_multiple_tracks() {
+        let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",LANGUAGE=\"en\",CHANNELS=\"2\",DEFAULT=YES,AUTOSELECT=YES,URI=\"aud_en.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Japanese\",LANGUAGE=\"ja\",CHANNELS=\"6\",DEFAULT=NO,AUTOSELECT=YES,URI=\"aud_ja.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Spanish\",LANGUAGE=\"es\",DEFAULT=NO,AUTOSELECT=NO,URI=\"aud_es.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,AUDIO=\"aud\"
+video.m3u8
+";
+        let Inspection::Master {
+            qualities,
+            audio_renditions,
+            ..
+        } = parse_playlist(master).unwrap()
+        else {
+            panic!("expected master playlist");
+        };
+        assert_eq!(audio_renditions.len(), 3);
+        assert_eq!(audio_renditions[0].display_label(), "English");
+        assert_eq!(audio_renditions[1].display_label(), "Japanese (5.1)");
+        assert_eq!(audio_renditions[0].track_id(0), "aud-0-en");
+        assert_eq!(audio_renditions[1].track_id(1), "aud-1-ja");
+
+        let default_only = select_audio_renditions(
+            &audio_renditions,
+            qualities[0].audio_group_id.as_deref(),
+            &[],
+        );
+        assert_eq!(default_only.len(), 1);
+        assert_eq!(default_only[0].effective_lang(), "en");
+
+        let multi = select_audio_renditions(
+            &audio_renditions,
+            qualities[0].audio_group_id.as_deref(),
+            &["aud-1-ja".into(), "en".into(), "aud-1-ja".into()],
+        );
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].effective_lang(), "ja");
+        assert_eq!(multi[1].effective_lang(), "en");
     }
 }

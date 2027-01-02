@@ -60,11 +60,38 @@ async function syncJobs() {
 }
 
 function parseSemver(raw) {
-  const cleaned = String(raw || "").trim().replace(/^v/i, "").split(/[-+]/)[0];
-  const parts = cleaned.split(".");
+  const withoutBuild = String(raw || "").trim().replace(/^v/i, "").split("+")[0];
+  const dashIdx = withoutBuild.indexOf("-");
+  const core = dashIdx >= 0 ? withoutBuild.slice(0, dashIdx) : withoutBuild;
+  const pre = dashIdx >= 0 ? withoutBuild.slice(dashIdx + 1).trim() : "";
+  const parts = core.split(".");
   if (parts.length < 1 || parts.length > 3) return null;
   const nums = [0, 1, 2].map(i => Number(parts[i] ?? 0));
-  return nums.every(n => Number.isInteger(n) && n >= 0) ? nums : null;
+  if (!nums.every(n => Number.isInteger(n) && n >= 0)) return null;
+  return { nums, pre };
+}
+
+function comparePrerelease(a, b) {
+  if (!a && !b) return 0;
+  if (!a) return 1;
+  if (!b) return -1;
+  const pa = a.split(".");
+  const pb = b.split(".");
+  const len = Math.min(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const na = /^\d+$/.test(pa[i]) ? Number(pa[i]) : null;
+    const nb = /^\d+$/.test(pb[i]) ? Number(pb[i]) : null;
+    if (na !== null && nb !== null) {
+      if (na !== nb) return na > nb ? 1 : -1;
+    } else if (na !== null) {
+      return -1;
+    } else if (nb !== null) {
+      return 1;
+    } else if (pa[i] !== pb[i]) {
+      return pa[i] > pb[i] ? 1 : -1;
+    }
+  }
+  return pa.length === pb.length ? 0 : (pa.length > pb.length ? 1 : -1);
 }
 
 function isNewerVersion(latest, current) {
@@ -72,13 +99,14 @@ function isNewerVersion(latest, current) {
   const c = parseSemver(current);
   if (!l || !c) return false;
   for (let i = 0; i < 3; i++) {
-    if (l[i] !== c[i]) return l[i] > c[i];
+    if (l.nums[i] !== c.nums[i]) return l.nums[i] > c.nums[i];
   }
-  return false;
+  return comparePrerelease(l.pre, c.pre) > 0;
 }
 
 async function checkExtensionUpdate(manual = false) {
-  const currentVersion = chrome.runtime?.getManifest?.().version || "0.2.0";
+  const manifest = chrome.runtime?.getManifest?.();
+  const currentVersion = manifest?.version_name || manifest?.version || "0.2.0";
   if (!manual) {
     const saved = await localGet({ [AUTO_UPDATE_KEY]: true });
     if (saved[AUTO_UPDATE_KEY] === false) return null;

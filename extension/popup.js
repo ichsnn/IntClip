@@ -1565,11 +1565,21 @@ async function removeJob(job) {
   } catch (error) { $("footerStatus").textContent = error.message; }
 }
 
+function hideToast() {
+  clearTimeout(toastTimer);
+  $("toast").classList.add("hidden");
+}
+
 function showToast(jobs) {
-  $("toastText").textContent = jobs.length > 1 ? `${jobs.length} downloads completed` : `${jobs[0].fileName || "Download"} completed`;
+  const title = jobs.length > 1
+    ? `${jobs.length} downloads`
+    : (jobs[0].fileName || jobs[0].outputName || "Download");
+  setText($("toastText"), title);
+  setText($("toastMeta"), "Completed");
+  $("toastHistory").title = `${title} — Completed (Open History)`;
   $("toast").classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $("toast").classList.add("hidden"), 6000);
+  toastTimer = setTimeout(hideToast, 6000);
 }
 
 async function openJobAction(jobId, action, failMessage) {
@@ -2142,7 +2152,8 @@ $("openSettings").addEventListener("click", () => {
 });
 $("backHome").addEventListener("click", () => showPage(lastMainTab));
 $("clearHistory").addEventListener("click", clearHistory);
-$("toastHistory").addEventListener("click", () => { $("toast").classList.add("hidden"); showPage("history"); });
+$("toastHistory").addEventListener("click", () => { hideToast(); showPage("history"); });
+$("toastDismiss").addEventListener("click", hideToast);
 $("checkIp").addEventListener("click", checkIp);
 $("refreshStreams").addEventListener("click", () => {
   thumbnailCache.clear();
@@ -2151,7 +2162,8 @@ $("refreshStreams").addEventListener("click", () => {
 
 async function renderExtUpdateInfo(info) {
   extUpdateInfo = info || null;
-  const manifestVersion = chrome.runtime?.getManifest?.().version || "0.3.4";
+  const manifest = chrome.runtime?.getManifest?.();
+  const manifestVersion = manifest?.version_name || manifest?.version || "0.4.0";
   $("extUpdateVersion").textContent = `v${info?.currentVersion || manifestVersion}`;
   const pill = $("extUpdateStatus");
   const installBtn = $("installExtUpdate");

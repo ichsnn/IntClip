@@ -1,7 +1,16 @@
-//! Composition root for the Rust engine and its loopback HTTP host.
+#![recursion_limit = "256"]
+
+//! Embeddable Rust engine library and loopback HTTP/SSE host for IntClip.
 
 pub use intclip_core as core;
 pub use intclip_hls as hls;
 
-pub const ENGINE_NAME: &str = "IntClip Rust Engine";
-pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub mod direct;
+pub mod engine;
+pub mod postprocess;
+pub mod server;
+pub mod web;
+
+pub use engine::{
+    CliFfmpegMuxerBackend, ENGINE_NAME, ENGINE_VERSION, Engine, EngineLaunchConfig,
+};

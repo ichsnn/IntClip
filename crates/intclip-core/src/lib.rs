@@ -3,6 +3,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod platform;
+pub use platform::{
+    BackgroundHost, BackgroundProgress, ExportedMedia, FilesystemMediaStorage,
+    InMemorySecretStore, JobTerminalState, MediaCollection, MediaStorage, MuxerBackend,
+    MuxerCapability, MuxerStatus, NoopBackgroundHost, NullMuxerBackend, PlatformServices,
+    SecretCredential, SecretStore,
+};
+
 pub const JOB_SCHEMA_VERSION: u32 = 1;
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 2;
@@ -11,6 +19,7 @@ pub const MAX_MAX_CONCURRENT_JOBS: usize = 6;
 pub const DEFAULT_SPEED_LIMIT_KBPS: u64 = 0;
 pub const MAX_SPEED_LIMIT_KBPS: u64 = 1_000_000;
 pub const DEFAULT_FILENAME_TEMPLATE: &str = "{title}";
+pub const DEFAULT_AUDIO_SUBFOLDER_NAME: &str = "Audio";
 pub const ALLOWED_FILENAME_TEMPLATES: &[&str] = &[
     "{title}",
     "{title} [{quality}]",
@@ -26,6 +35,10 @@ fn default_max_concurrent_jobs() -> usize {
 
 fn default_filename_template() -> String {
     DEFAULT_FILENAME_TEMPLATE.to_owned()
+}
+
+fn default_group_subfolders() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -134,6 +147,33 @@ pub fn normalize_subtitle_languages(raw: &[String]) -> Result<Vec<String>, Strin
             out.push(trimmed.to_owned());
             if out.len() > 16 {
                 return Err("Too many subtitle languages selected (max 16).".to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Validates and deduplicates requested audio track IDs or language codes.
+pub fn normalize_audio_track_ids(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 80
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        {
+            return Err(format!("Invalid audio track identifier: {trimmed}."));
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_owned());
+            if out.len() > 16 {
+                return Err("Too many audio tracks selected (max 16).".to_owned());
             }
         }
     }
@@ -260,10 +300,18 @@ fn is_windows_reserved_name(stem: &str) -> bool {
     )
 }
 
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+    )
+}
+
 pub fn sanitize_filename_stem(raw: &str) -> String {
     let stripped = strip_known_media_ext(raw.trim());
     let replaced: String = stripped
         .chars()
+        .filter(|c| !is_invisible_format_char(*c))
         .map(|c| {
             if c.is_control() || "<>:\"/\\|?*".contains(c) {
                 '_'
@@ -286,6 +334,312 @@ pub fn sanitize_filename_stem(raw: &str) -> String {
     } else {
         final_stem.into()
     }
+}
+
+/// Validates a download group identifier.
+pub fn is_valid_group_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 80
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Sanitizes a human-readable group title, returning `None` if empty.
+pub fn sanitize_group_title(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(120).collect();
+    let final_title = truncated.trim();
+    if final_title.is_empty() {
+        None
+    } else {
+        Some(final_title.to_owned())
+    }
+}
+
+/// Normalizes a group source label to one of the supported variants.
+pub fn normalize_group_source(raw: Option<&str>) -> Option<&'static str> {
+    let val = raw?.trim().to_ascii_lowercase();
+    match val.as_str() {
+        "playlist" => Some("playlist"),
+        "batch" => Some("batch"),
+        "manual" => Some("manual"),
+        _ => None,
+    }
+}
+
+/// Sanitizes a group title for safe use as a single subfolder component.
+pub fn sanitize_subfolder_name(raw: &str) -> String {
+    let replaced: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim().trim_matches('.').trim();
+    let truncated: String = trimmed.chars().take(80).collect();
+    let final_name = truncated.trim().trim_matches('.').trim();
+    if final_name.is_empty() {
+        "Group".into()
+    } else if is_windows_reserved_name(final_name) {
+        format!("_{final_name}")
+    } else {
+        final_name.into()
+    }
+}
+
+/// Validates a per-download output folder override (`outputDir`).
+pub fn validate_output_dir_override(raw: &str) -> Result<PathBuf, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("Output folder path cannot contain control characters.".to_owned());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Output folder path cannot be empty.".to_owned());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err("Output folder override must be an absolute path.".to_owned());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Output folder override cannot contain '..' segments.".to_owned());
+    }
+    Ok(path)
+}
+
+/// Computes lowercase hex-encoded SHA-256 of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for word in h {
+        for byte in word.to_be_bytes() {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn is_tracking_query_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.starts_with("utm_")
+        || matches!(
+            lower.as_str(),
+            "fbclid"
+                | "gclid"
+                | "dclid"
+                | "gbraid"
+                | "wbraid"
+                | "igshid"
+                | "mc_cid"
+                | "mc_eid"
+                | "si"
+                | "feature"
+                | "pp"
+        )
+}
+
+/// Normalizes a media URL for local duplicate detection without leaking raw URLs.
+pub fn normalize_url_for_dedup(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let Some((scheme_raw, rest)) = without_frag.split_once("://") else {
+        return without_frag.to_owned();
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let (authority_raw, path_query) = match rest.find(['/', '?']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host_port = authority_raw
+        .rsplit_once('@')
+        .map_or(authority_raw, |(_, hp)| hp);
+    let (host_lower, port_opt) = if host_port.starts_with('[') {
+        if let Some(end_bracket) = host_port.find(']') {
+            let h = host_port[..=end_bracket].to_ascii_lowercase();
+            let p = host_port[end_bracket + 1..].strip_prefix(':');
+            (h, p)
+        } else {
+            (host_port.to_ascii_lowercase(), None)
+        }
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        (h.to_ascii_lowercase(), Some(p))
+    } else {
+        (host_port.to_ascii_lowercase(), None)
+    };
+    let keep_port = port_opt.filter(|p| {
+        !p.is_empty() && !((scheme == "http" && *p == "80") || (scheme == "https" && *p == "443"))
+    });
+    let authority = match keep_port {
+        Some(p) => format!("{host_lower}:{p}"),
+        None => host_lower.clone(),
+    };
+
+    let (raw_path, raw_query) = match path_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_query, None),
+    };
+    let mut path = if raw_path.is_empty() {
+        "/".to_owned()
+    } else {
+        raw_path.to_owned()
+    };
+    if path.len() > 1 {
+        path = path.trim_end_matches('/').to_owned();
+        if path.is_empty() {
+            path = "/".to_owned();
+        }
+    }
+
+    let mut params: Vec<(String, String)> = raw_query
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if k.is_empty() || is_tracking_query_key(k) {
+                None
+            } else {
+                Some((k.to_owned(), v.to_owned()))
+            }
+        })
+        .collect();
+
+    if host_lower == "youtu.be" && keep_port.is_none() {
+        let seg = path.trim_start_matches('/');
+        if !seg.is_empty() && !seg.contains('/') {
+            return format!("https://youtube.com/watch?v={seg}");
+        }
+    }
+
+    let is_youtube_host = matches!(
+        host_lower.as_str(),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com"
+    ) && keep_port.is_none();
+
+    if is_youtube_host {
+        if path == "/watch" {
+            if let Some((_, vid)) = params.iter().find(|(k, v)| k == "v" && !v.is_empty()) {
+                return format!("https://youtube.com/watch?v={vid}");
+            }
+        }
+        if let Some(rest_shorts) = path.strip_prefix("/shorts/") {
+            if !rest_shorts.is_empty() && !rest_shorts.contains('/') {
+                return format!("https://youtube.com/watch?v={rest_shorts}");
+            }
+        }
+    }
+
+    let final_authority = if is_youtube_host {
+        "youtube.com"
+    } else {
+        authority.as_str()
+    };
+
+    params.sort();
+    if params.is_empty() {
+        format!("{scheme}://{final_authority}{path}")
+    } else {
+        let query_str: String = params
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        format!("{scheme}://{final_authority}{path}?{query_str}")
+    }
+}
+
+/// Computes the SHA-256 hex hash of a normalized URL for duplicate detection.
+pub fn normalized_url_hash(raw: &str) -> String {
+    sha256_hex(normalize_url_for_dedup(raw).as_bytes())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -672,6 +1026,8 @@ pub struct AppConfig {
     pub speed_limit_kbps: u64,
     #[serde(default = "default_filename_template")]
     pub filename_template: String,
+    #[serde(default = "default_group_subfolders")]
+    pub group_subfolders: bool,
 }
 
 impl Default for AppConfig {
@@ -684,6 +1040,7 @@ impl Default for AppConfig {
             max_concurrent_jobs: DEFAULT_MAX_CONCURRENT_JOBS,
             speed_limit_kbps: DEFAULT_SPEED_LIMIT_KBPS,
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
+            group_subfolders: true,
         }
     }
 }
@@ -758,6 +1115,66 @@ impl FifoQueue {
 
     pub fn is_active_job(&self, job_id: &str) -> bool {
         self.active_runs.values().any(|active_id| active_id == job_id)
+    }
+
+    pub fn pending_job_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for (job_id, _) in &self.pending {
+            if seen.insert(job_id.clone()) {
+                out.push(job_id.clone());
+            }
+        }
+        out
+    }
+
+    pub fn queue_position(&self, job_id: &str) -> Option<usize> {
+        self.pending_job_ids().iter().position(|id| id == job_id)
+    }
+
+    pub fn move_to_front(&mut self, job_id: &str) -> bool {
+        let mut front = Vec::new();
+        let mut rest = Vec::new();
+        for item in self.pending.drain(..) {
+            if item.0 == job_id {
+                front.push(item);
+            } else {
+                rest.push(item);
+            }
+        }
+        let found = !front.is_empty();
+        self.pending.extend(front);
+        self.pending.extend(rest);
+        found
+    }
+
+    pub fn reorder_pending(&mut self, ordered_job_ids: &[String]) -> bool {
+        if self.pending.is_empty() || ordered_job_ids.is_empty() {
+            return false;
+        }
+        let before: Vec<(String, u64)> = self.pending.iter().cloned().collect();
+        let mut remaining: Vec<(String, u64)> = self.pending.drain(..).collect();
+        let mut next = VecDeque::with_capacity(remaining.len());
+        let mut seen = HashSet::new();
+        for target_id in ordered_job_ids {
+            let trimmed = target_id.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+                continue;
+            }
+            let mut rest = Vec::with_capacity(remaining.len());
+            for item in remaining {
+                if item.0 == trimmed {
+                    next.push_back(item);
+                } else {
+                    rest.push(item);
+                }
+            }
+            remaining = rest;
+        }
+        next.extend(remaining);
+        let changed = next.iter().cloned().collect::<Vec<_>>() != before;
+        self.pending = next;
+        changed
     }
 }
 
@@ -835,6 +1252,14 @@ pub struct Job {
     pub output: Option<OutputReference>,
     pub completed_segments: Option<u64>,
     pub total_segments: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_index: Option<u64>,
 }
 
 impl Job {
@@ -863,6 +1288,10 @@ impl Job {
             output: None,
             completed_segments: None,
             total_segments: None,
+            group_id: None,
+            group_title: None,
+            group_source: None,
+            group_index: None,
         }
     }
 
@@ -1153,6 +1582,10 @@ mod tests {
         assert_eq!(sanitize_filename_stem("   "), "hls-video");
         let long = "a".repeat(140);
         assert_eq!(sanitize_filename_stem(&long).chars().count(), 100);
+        assert_eq!(
+            sanitize_filename_stem("Asmongold's \u{200B}$100K\u{FEFF} AI Game Jam — Avoid\u{200E} These 6 Mistakes.mp4"),
+            "Asmongold's $100K AI Game Jam — Avoid These 6 Mistakes"
+        );
     }
 
     #[test]
@@ -1490,5 +1923,170 @@ mod tests {
         assert_eq!(to_iso639_2_language("eng"), "eng");
         assert_eq!(to_iso639_2_language("xx"), "und");
         assert_eq!(to_iso639_2_language(""), "und");
+    }
+
+    #[test]
+    fn sha256_hex_matches_standard_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn normalize_url_for_dedup_and_hash_canonicalizes_youtube_tracking_and_ports() {
+        let h_youtu_be = normalized_url_hash("https://youtu.be/dQw4w9WgXcQ?si=abc123");
+        let h_watch = normalized_url_hash("https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=xyz&feature=share");
+        let h_mobile = normalized_url_hash("https://m.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123#t=10");
+        let h_shorts = normalized_url_hash("https://youtube.com/shorts/dQw4w9WgXcQ/");
+        assert_eq!(h_youtu_be, h_watch);
+        assert_eq!(h_watch, h_mobile);
+        assert_eq!(h_mobile, h_shorts);
+
+        // Different videos and playlists remain distinct.
+        assert_ne!(
+            normalized_url_hash("https://youtube.com/watch?v=other12345"),
+            h_watch
+        );
+        assert_ne!(
+            normalized_url_hash("https://www.youtube.com/playlist?list=PL1"),
+            normalized_url_hash("https://www.youtube.com/playlist?list=PL2")
+        );
+
+        // General URLs: default ports, fragments, trailing slashes, tracking params, and query order.
+        let g1 = normalize_url_for_dedup("HTTPS://Example.COM:443/video/stream.m3u8/?b=2&utm_source=x&a=1#frag");
+        let g2 = normalize_url_for_dedup("https://example.com/video/stream.m3u8?a=1&b=2&fbclid=zzz");
+        assert_eq!(g1, "https://example.com/video/stream.m3u8?a=1&b=2");
+        assert_eq!(g1, g2);
+        assert_eq!(normalized_url_hash(&g1), normalized_url_hash(&g2));
+
+        // Non-tracking params stay distinct.
+        assert_ne!(
+            normalized_url_hash("https://cdn.example.com/play?id=1"),
+            normalized_url_hash("https://cdn.example.com/play?id=2")
+        );
+    }
+
+    #[test]
+    fn sanitize_subfolder_name_handles_forbidden_chars_dots_traversal_and_reserved() {
+        assert_eq!(sanitize_subfolder_name("../evil"), "_evil");
+        assert_eq!(sanitize_subfolder_name(".."), "Group");
+        assert_eq!(sanitize_subfolder_name("...   ..."), "Group");
+        assert_eq!(sanitize_subfolder_name("CON"), "_CON");
+        assert_eq!(sanitize_subfolder_name("a:b/c*d?e\"f<g>h|"), "a_b_c_d_e_f_g_h_");
+        assert_eq!(sanitize_subfolder_name("Course 2.0"), "Course 2.0");
+        let long = "x".repeat(120);
+        assert_eq!(sanitize_subfolder_name(&long).chars().count(), 80);
+    }
+
+    #[test]
+    fn group_id_title_and_source_validation() {
+        assert!(is_valid_group_id("grp-123_abc"));
+        assert!(!is_valid_group_id(""));
+        assert!(!is_valid_group_id("bad/id"));
+        assert!(!is_valid_group_id(&"a".repeat(81)));
+
+        assert_eq!(
+            sanitize_group_title("  My\n  Playlist\tTitle  ").as_deref(),
+            Some("My Playlist Title")
+        );
+        assert_eq!(sanitize_group_title("   \n\t "), None);
+        assert_eq!(
+            sanitize_group_title(&"z".repeat(150)).map(|s| s.chars().count()),
+            Some(120)
+        );
+
+        assert_eq!(normalize_group_source(Some(" Playlist ")), Some("playlist"));
+        assert_eq!(normalize_group_source(Some("BATCH")), Some("batch"));
+        assert_eq!(normalize_group_source(Some("manual")), Some("manual"));
+        assert_eq!(normalize_group_source(Some("other")), None);
+        assert_eq!(normalize_group_source(None), None);
+    }
+
+    #[test]
+    fn fifo_queue_move_to_front_and_reorder_preserve_active_slots_and_single_run_per_job() {
+        let mut q = FifoQueue::new(2);
+        q.enqueue("j1", 1);
+        q.enqueue("j2", 2);
+        q.enqueue("j3", 3);
+        q.enqueue("j4", 4);
+        q.enqueue("j1", 5);
+
+        // Dispatch first active job (j1).
+        assert_eq!(q.next_dispatchable(), Some(("j1".to_owned(), 1)));
+        assert_eq!(q.active_count(), 1);
+
+        // Moving j4 to front places it at position 0 ahead of j2, j3, and pending j1.
+        assert!(q.move_to_front("j4"));
+        assert!(!q.move_to_front("missing"));
+        assert_eq!(
+            q.pending_job_ids(),
+            vec!["j4".to_owned(), "j2".to_owned(), "j3".to_owned(), "j1".to_owned()]
+        );
+        assert_eq!(q.queue_position("j4"), Some(0));
+        assert_eq!(q.queue_position("j3"), Some(2));
+
+        // Partial reorder with duplicates & unknown IDs preserves all pending items without duplication.
+        assert!(q.reorder_pending(&[
+            "unknown".into(),
+            "j3".into(),
+            "j2".into(),
+            "j3".into(),
+        ]));
+        assert!(!q.reorder_pending(&["j3".into(), "j2".into()]));
+        assert_eq!(
+            q.pending_job_ids(),
+            vec!["j3".to_owned(), "j2".to_owned(), "j4".to_owned(), "j1".to_owned()]
+        );
+        assert_eq!(q.queued_count(), 4);
+
+        // Second slot dispatches j3; then max_concurrent=2 blocks further dispatch.
+        assert_eq!(q.next_dispatchable(), Some(("j3".to_owned(), 3)));
+        assert_eq!(q.next_dispatchable(), None);
+
+        // Finish j3, then j1 (which was active) still isn't dispatched until j1 finishes; j2 goes first.
+        q.finish(3);
+        assert_eq!(q.next_dispatchable(), Some(("j2".to_owned(), 2)));
+        q.finish(1);
+        q.finish(2);
+        assert_eq!(q.next_dispatchable(), Some(("j4".to_owned(), 4)));
+        assert_eq!(q.next_dispatchable(), Some(("j1".to_owned(), 5)));
+    }
+
+    #[test]
+    fn validate_output_dir_override_rejects_relative_parent_and_control_chars() {
+        let valid = std::env::temp_dir().join("intclip-test");
+        let valid_str = valid.to_string_lossy().into_owned();
+        assert_eq!(validate_output_dir_override(&valid_str).unwrap(), valid);
+
+        assert!(validate_output_dir_override("").is_err());
+        assert!(validate_output_dir_override("   ").is_err());
+        assert!(validate_output_dir_override("relative/path").is_err());
+        assert!(validate_output_dir_override("bad\0path").is_err());
+        assert!(validate_output_dir_override("bad\npath").is_err());
+        let parent_dir = valid.join("..").join("escape");
+        assert!(validate_output_dir_override(&parent_dir.to_string_lossy()).is_err());
+    }
+
+    #[test]
+    fn normalize_audio_track_ids_validates_dedups_and_rejects_bad_chars() {
+        let res = normalize_audio_track_ids(&[
+            "  aud-0-en  ".into(),
+            "".into(),
+            "AUD-0-EN".into(),
+            "251".into(),
+            "ja:main_1.0".into(),
+        ])
+        .unwrap();
+        assert_eq!(res, vec!["aud-0-en", "251", "ja:main_1.0"]);
+
+        assert!(normalize_audio_track_ids(&["bad/id".into()]).is_err());
+        assert!(normalize_audio_track_ids(&["x".repeat(81)]).is_err());
+        let too_many: Vec<String> = (0..17).map(|i| format!("t-{i}")).collect();
+        assert!(normalize_audio_track_ids(&too_many).is_err());
     }
 }

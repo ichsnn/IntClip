@@ -63,11 +63,15 @@ const GYAN_FFMPEG_RELEASE_API: &str =
     "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest";
 const YTDLP_RELEASE_API: &str =
     "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+const TOOLS_UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+#[cfg(test)]
+const INSTALLED_NSIS_UPDATE_ARGS: &[&str] = &["/P", "/UPDATE"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DesktopPrefs {
     minimize_to_tray: bool,
     notifications_enabled: bool,
+    auto_update_ytdlp: bool,
 }
 
 impl Default for DesktopPrefs {
@@ -75,6 +79,7 @@ impl Default for DesktopPrefs {
         Self {
             minimize_to_tray: false,
             notifications_enabled: true,
+            auto_update_ytdlp: false,
         }
     }
 }
@@ -170,6 +175,7 @@ fn load_desktop_prefs(data_dir: &Path) -> DesktopPrefs {
     DesktopPrefs {
         minimize_to_tray: parsed["minimizeToTray"].as_bool().unwrap_or(false),
         notifications_enabled: parsed["notificationsEnabled"].as_bool().unwrap_or(true),
+        auto_update_ytdlp: parsed["autoUpdateYtdlp"].as_bool().unwrap_or(false),
     }
 }
 
@@ -178,7 +184,8 @@ fn save_desktop_prefs(data_dir: &Path, prefs: &DesktopPrefs) -> Result<(), Strin
         .map_err(|e| format!("Failed creating settings directory: {e}"))?;
     let payload = json!({
         "minimizeToTray": prefs.minimize_to_tray,
-        "notificationsEnabled": prefs.notifications_enabled
+        "notificationsEnabled": prefs.notifications_enabled,
+        "autoUpdateYtdlp": prefs.auto_update_ytdlp
     })
     .to_string();
     let target = desktop_prefs_path(data_dir);
@@ -286,7 +293,9 @@ fn desktop_prefs_json(prefs: &DesktopPrefs, start_with_windows: bool) -> Value {
     json!({
         "minimizeToTray": prefs.minimize_to_tray,
         "notificationsEnabled": prefs.notifications_enabled,
-        "startWithWindows": start_with_windows
+        "autoUpdateYtdlp": prefs.auto_update_ytdlp,
+        "startWithWindows": start_with_windows,
+        "appVersion": APP_VERSION
     })
 }
 
@@ -1061,6 +1070,7 @@ async fn set_desktop_prefs(
     state: State<'_, DesktopPrefsState>,
     minimize_to_tray: Option<bool>,
     notifications_enabled: Option<bool>,
+    auto_update_ytdlp: Option<bool>,
     start_with_windows: Option<bool>,
 ) -> Result<Value, String> {
     let data_dir = state.data_dir.clone();
@@ -1075,6 +1085,9 @@ async fn set_desktop_prefs(
             }
             if let Some(val) = notifications_enabled {
                 prefs.notifications_enabled = val;
+            }
+            if let Some(val) = auto_update_ytdlp {
+                prefs.auto_update_ytdlp = val;
             }
             save_desktop_prefs(&data_dir, &prefs)?;
             prefs.clone()
@@ -1554,7 +1567,18 @@ fn valid_id(id: &str) -> bool {
 fn allowed_route(method: &str, path: &str) -> bool {
     match (method, path) {
         ("GET", "/jobs" | "/health" | "/settings" | "/ip-check?proxy=0" | "/ip-check?proxy=1")
-        | ("POST", "/qualities" | "/playlist" | "/thumbnail" | "/download" | "/settings" | "/partial-cache/clear") => true,
+        | (
+            "POST",
+            "/qualities"
+                | "/playlist"
+                | "/thumbnail"
+                | "/download"
+                | "/settings"
+                | "/partial-cache/clear"
+                | "/jobs/duplicates"
+                | "/queue/reorder",
+        )
+        | ("PATCH", "/jobs/group") => true,
         ("POST", path) => path
             .strip_prefix("/jobs/")
             .and_then(|rest| {
@@ -1562,6 +1586,9 @@ fn allowed_route(method: &str, path: &str) -> bool {
                     .or_else(|| rest.strip_suffix("/retry"))
                     .or_else(|| rest.strip_suffix("/pause"))
                     .or_else(|| rest.strip_suffix("/resume"))
+                    .or_else(|| rest.strip_suffix("/move-top"))
+                    .or_else(|| rest.strip_suffix("/extract-audio"))
+                    .or_else(|| rest.strip_suffix("/retrim"))
             })
             .is_some_and(valid_id),
         _ => false,
@@ -1593,6 +1620,7 @@ fn request_timeout_for(url: &str) -> Duration {
     match path.as_str() {
         "/playlist" => Duration::from_secs(120),
         "/qualities" => Duration::from_secs(60),
+        p if p.ends_with("/extract-audio") || p.ends_with("/retrim") => Duration::from_secs(120),
         _ => Duration::from_secs(30),
     }
 }
@@ -1606,6 +1634,7 @@ fn request(method: &str, url: &str, token: &str, body: Option<Value>) -> Result<
     let mut builder = match method {
         "GET" => client.get(url),
         "POST" => client.post(url),
+        "PATCH" => client.patch(url),
         "DELETE" => client.delete(url),
         _ => return Err("Unsupported engine request.".into()),
     };
@@ -1644,7 +1673,7 @@ async fn pick_download_folder(initial_dir: Option<String>) -> Result<Option<Stri
             let script = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-$dialog.Description = 'Select default download folder'
+$dialog.Description = 'Select download folder'
 $dialog.ShowNewFolderButton = $true
 if ($env:INTCLIP_INITIAL_DIR -and (Test-Path -LiteralPath $env:INTCLIP_INITIAL_DIR)) {
   $dialog.SelectedPath = $env:INTCLIP_INITIAL_DIR
@@ -2016,7 +2045,7 @@ fn replace_file(src: &Path, dst: &Path, label: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn install_ytdlp(app: tauri::AppHandle) -> Result<Value, String> {
+async fn install_ytdlp(app: tauri::AppHandle, use_proxy: Option<bool>) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let data_dir = app_data_dir();
         fs::create_dir_all(&data_dir).map_err(|e| format!("Could not create app folder: {e}"))?;
@@ -2035,11 +2064,12 @@ async fn install_ytdlp(app: tauri::AppHandle) -> Result<Value, String> {
         let target = data_dir.join(asset_name);
         let tmp = data_dir.join(format!("{asset_name}.{}.tmp", std::process::id()));
 
-        let client = Client::builder()
-            .timeout(Duration::from_secs(120))
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .build()
-            .map_err(|e| format!("HTTP client error: {e}"))?;
+        let client = desktop_http_client(
+            Duration::from_secs(120),
+            Some(Duration::from_secs(15)),
+            Some(10),
+            use_proxy.unwrap_or(false),
+        )?;
 
         let downloaded = download_file_with_progress(
             &client,
@@ -2068,10 +2098,28 @@ async fn install_ytdlp(app: tauri::AppHandle) -> Result<Value, String> {
 
         replace_file(&tmp, &target, "yt-dlp")?;
 
+        let installed_version = run_tool_version_line(&target, "--version")
+            .and_then(|line| parse_ytdlp_version_line(&line));
+        if let Some(ref ver) = installed_version {
+            let mut cache = load_tools_update_cache(&data_dir).unwrap_or_default();
+            let should_update_cached = cache
+                .ytdlp_latest
+                .as_deref()
+                .is_none_or(|cached| is_newer_version_flex(ver, cached));
+            if should_update_cached {
+                cache.ytdlp_latest = Some(ver.clone());
+                if cache.checked_at_unix == 0 {
+                    cache.checked_at_unix = unix_now_secs();
+                }
+                let _ = save_tools_update_cache(&data_dir, &cache);
+            }
+        }
+
         Ok(json!({
             "installed": true,
             "path": target.to_string_lossy(),
-            "sizeBytes": downloaded
+            "sizeBytes": downloaded,
+            "version": installed_version
         }))
     })
     .await
@@ -2181,10 +2229,10 @@ fn verify_ffmpeg_binary(path: &Path) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn install_ffmpeg(app: tauri::AppHandle) -> Result<Value, String> {
+async fn install_ffmpeg(app: tauri::AppHandle, use_proxy: Option<bool>) -> Result<Value, String> {
     #[cfg(not(windows))]
     {
-        let _ = app;
+        let _ = (app, use_proxy);
         Err("In-app FFmpeg installation is currently supported on Windows only.".into())
     }
     #[cfg(windows)]
@@ -2208,12 +2256,12 @@ async fn install_ffmpeg(app: tauri::AppHandle) -> Result<Value, String> {
                 let _ = fs::remove_file(&ffprobe_stage);
             };
 
-            let client = Client::builder()
-                .connect_timeout(Duration::from_secs(15))
-                .timeout(Duration::from_secs(600))
-                .redirect(reqwest::redirect::Policy::limited(10))
-                .build()
-                .map_err(|e| format!("HTTP client error: {e}"))?;
+            let client = desktop_http_client(
+                Duration::from_secs(600),
+                Some(Duration::from_secs(15)),
+                Some(10),
+                use_proxy.unwrap_or(false),
+            )?;
 
             let download_url = resolve_ffmpeg_zip_url(&client);
             let downloaded = download_file_with_progress(
@@ -2860,9 +2908,17 @@ fn stop_engine(state: &DesktopState) {
     }
 }
 
-fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw.trim().strip_prefix('v').or_else(|| raw.trim().strip_prefix('V')).unwrap_or(raw.trim());
-    let core = trimmed.split(['-', '+']).next()?;
+fn parse_semver_full(raw: &str) -> Option<((u64, u64, u64), Option<String>)> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| raw.trim().strip_prefix('V'))
+        .unwrap_or(raw.trim());
+    let without_build = trimmed.split('+').next()?;
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p.trim()).filter(|s| !s.is_empty()).map(str::to_owned)),
+        None => (without_build, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
@@ -2870,12 +2926,47 @@ fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    Some(((major, minor, patch), pre))
+}
+
+#[cfg(test)]
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    parse_semver_full(raw).map(|(core, _)| core)
+}
+
+fn compare_prerelease(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(pa), Some(pb)) => {
+            let parts_a: Vec<&str> = pa.split('.').collect();
+            let parts_b: Vec<&str> = pb.split('.').collect();
+            for (ia, ib) in parts_a.iter().zip(parts_b.iter()) {
+                let ord = match (ia.parse::<u64>(), ib.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => ia.cmp(ib),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            parts_a.len().cmp(&parts_b.len())
+        }
+    }
 }
 
 fn is_newer_version(latest: &str, current: &str) -> bool {
-    match (parse_semver(latest), parse_semver(current)) {
-        (Some(l), Some(c)) => l > c,
+    match (parse_semver_full(latest), parse_semver_full(current)) {
+        (Some((l_core, l_pre)), Some((c_core, c_pre))) => {
+            l_core
+                .cmp(&c_core)
+                .then_with(|| compare_prerelease(l_pre.as_deref(), c_pre.as_deref()))
+                == std::cmp::Ordering::Greater
+        }
         _ => false,
     }
 }
@@ -3011,9 +3102,263 @@ async fn open_external_url(url: String) -> Result<(), String> {
     res.map(|_| ()).map_err(|e| format!("Could not open link: {e}"))
 }
 
+fn validate_saved_proxy_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Proxy URL cannot be empty.".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "Proxy URL must be a valid URL (e.g. http://127.0.0.1:8080 or socks5h://127.0.0.1:9050).".to_owned())?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "socks5" | "socks5h") {
+        return Err("Proxy scheme must be http, https, socks5, or socks5h.".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Do not include username or password in the saved proxy URL.".into());
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err("Proxy URL must include a host.".into());
+    };
+    let Some(port) = parsed.port_or_known_default().filter(|p| *p > 0) else {
+        return Err("Proxy URL must include a valid port.".into());
+    };
+    Ok(format!("{scheme}://{host}:{port}"))
+}
+
+fn resolve_desktop_proxy_url(
+    env_var: Option<&str>,
+    data_dir: &Path,
+    auth: Option<(&str, &str)>,
+) -> Result<Option<String>, String> {
+    if let Some(env_raw) = env_var.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = reqwest::Url::parse(env_raw)
+            .map_err(|_| "Invalid proxy URL in HLS_PROXY_URL environment variable.".to_owned())?;
+        if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h")
+            || parsed.host_str().is_none_or(str::is_empty)
+            || parsed.port_or_known_default().is_none_or(|p| p == 0)
+        {
+            return Err("Invalid proxy URL in HLS_PROXY_URL environment variable.".to_owned());
+        }
+        return Ok(Some(env_raw.to_owned()));
+    }
+
+    let config_path = data_dir.join("config.json");
+    let saved_raw = fs::read_to_string(config_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v["proxyUrl"].as_str().map(str::to_owned));
+
+    if let Some(saved) = saved_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = validate_saved_proxy_url(saved)?;
+        let mut parsed =
+            reqwest::Url::parse(&normalized).map_err(|_| "Saved proxy URL is invalid.".to_owned())?;
+        if let Some((username, password)) = auth {
+            if !username.is_empty() {
+                let _ = parsed.set_username(username);
+                let _ = parsed.set_password(Some(password));
+            }
+        }
+        return Ok(Some(parsed.to_string()));
+    }
+
+    Ok(None)
+}
+
+fn build_desktop_http_client(
+    timeout: Duration,
+    connect_timeout: Option<Duration>,
+    redirect_limit: Option<usize>,
+    use_proxy: bool,
+    proxy_url: Option<&str>,
+) -> Result<Client, String> {
+    let mut builder = Client::builder().no_proxy().timeout(timeout);
+    if let Some(ct) = connect_timeout {
+        builder = builder.connect_timeout(ct);
+    }
+    if let Some(limit) = redirect_limit {
+        builder = builder.redirect(reqwest::redirect::Policy::limited(limit));
+    }
+    if use_proxy {
+        let raw_proxy = proxy_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Proxy mode is active, but no proxy URL is configured.".to_owned())?;
+        let parsed = reqwest::Url::parse(raw_proxy)
+            .map_err(|_| "Configured proxy URL is invalid.".to_owned())?;
+        if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h")
+            || parsed.host_str().is_none_or(str::is_empty)
+            || parsed.port_or_known_default().is_none_or(|p| p == 0)
+        {
+            return Err("Configured proxy URL is invalid.".into());
+        }
+        let proxy = reqwest::Proxy::all(raw_proxy)
+            .map_err(|e| format!("Invalid proxy configuration: {e}"))?;
+        builder = builder.proxy(proxy);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))
+}
+
+fn desktop_http_client(
+    timeout: Duration,
+    connect_timeout: Option<Duration>,
+    redirect_limit: Option<usize>,
+    use_proxy: bool,
+) -> Result<Client, String> {
+    if !use_proxy {
+        return build_desktop_http_client(timeout, connect_timeout, redirect_limit, false, None);
+    }
+    let env_var = std::env::var("HLS_PROXY_URL").ok();
+    let data_dir = app_data_dir();
+    #[cfg(windows)]
+    let auth = if env_var.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+        None
+    } else {
+        proxy_credentials::read()?
+    };
+    #[cfg(not(windows))]
+    let auth: Option<(String, String)> = None;
+
+    let resolved = resolve_desktop_proxy_url(
+        env_var.as_deref(),
+        &data_dir,
+        auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+    )?;
+    let proxy = resolved
+        .ok_or_else(|| "Proxy mode is active, but no proxy URL is configured.".to_owned())?;
+    build_desktop_http_client(timeout, connect_timeout, redirect_limit, true, Some(&proxy))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ToolsUpdateCache {
+    checked_at_unix: u64,
+    ytdlp_latest: Option<String>,
+    ytdlp_release_url: Option<String>,
+    ffmpeg_latest: Option<String>,
+    ffmpeg_release_url: Option<String>,
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn tools_update_cache_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("tools-update-cache.json")
+}
+
+fn load_tools_update_cache(data_dir: &Path) -> Option<ToolsUpdateCache> {
+    let raw = fs::read_to_string(tools_update_cache_path(data_dir)).ok()?;
+    let parsed = serde_json::from_str::<Value>(&raw).ok()?;
+    Some(ToolsUpdateCache {
+        checked_at_unix: parsed["checkedAtUnix"].as_u64().unwrap_or(0),
+        ytdlp_latest: parsed["ytdlpLatest"].as_str().map(str::to_owned),
+        ytdlp_release_url: parsed["ytdlpReleaseUrl"].as_str().map(str::to_owned),
+        ffmpeg_latest: parsed["ffmpegLatest"].as_str().map(str::to_owned),
+        ffmpeg_release_url: parsed["ffmpegReleaseUrl"].as_str().map(str::to_owned),
+    })
+}
+
+fn save_tools_update_cache(data_dir: &Path, cache: &ToolsUpdateCache) -> Result<(), String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|e| format!("Failed creating settings directory: {e}"))?;
+    let payload = json!({
+        "checkedAtUnix": cache.checked_at_unix,
+        "ytdlpLatest": cache.ytdlp_latest,
+        "ytdlpReleaseUrl": cache.ytdlp_release_url,
+        "ffmpegLatest": cache.ffmpeg_latest,
+        "ffmpegReleaseUrl": cache.ffmpeg_release_url
+    })
+    .to_string();
+    let target = tools_update_cache_path(data_dir);
+    let tmp = data_dir.join(format!("tools-update-cache.{}.tmp", std::process::id()));
+    fs::write(&tmp, payload).map_err(|e| format!("Failed writing tools update cache: {e}"))?;
+    replace_file(&tmp, &target, "tools-update-cache.json")
+}
+
+fn is_tools_check_due(
+    cache: Option<&ToolsUpdateCache>,
+    now_unix: u64,
+    interval_secs: u64,
+    force: bool,
+    need_ytdlp: bool,
+    need_ffmpeg: bool,
+) -> bool {
+    if force {
+        return true;
+    }
+    let Some(c) = cache else {
+        return true;
+    };
+    if c.checked_at_unix == 0 || c.checked_at_unix > now_unix.saturating_add(3600) {
+        return true;
+    }
+    if now_unix.saturating_sub(c.checked_at_unix) >= interval_secs {
+        return true;
+    }
+    if (need_ytdlp && c.ytdlp_latest.is_none()) || (need_ffmpeg && c.ffmpeg_latest.is_none()) {
+        return true;
+    }
+    false
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn build_installed_updater_script() -> &'static str {
+    r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Wait-Process -Id ([int]$env:INTCLIP_OLD_PID) -Timeout 30 -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
+$proc = Start-Process -FilePath $env:INTCLIP_INSTALLER -ArgumentList @('/P', '/UPDATE') -Wait -PassThru
+if ($proc -and $proc.ExitCode -eq 0) {
+  $relaunch = $env:INTCLIP_TARGET_EXE
+  if (-not $relaunch -or -not (Test-Path -LiteralPath $relaunch)) {
+    $relaunch = Join-Path $env:LOCALAPPDATA 'IntClip\intclip-desktop.exe'
+  }
+  if ($relaunch -and (Test-Path -LiteralPath $relaunch)) {
+    $procName = [System.IO.Path]::GetFileNameWithoutExtension($relaunch)
+    if (-not (Get-Process -Name $procName -ErrorAction SilentlyContinue)) {
+      Start-Process -FilePath $relaunch
+    }
+  }
+}
+Remove-Item -Recurse -Force -LiteralPath $env:INTCLIP_UPDATE_ROOT -ErrorAction SilentlyContinue
+"#
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn build_portable_updater_script() -> &'static str {
+    r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Wait-Process -Id ([int]$env:INTCLIP_OLD_PID) -Timeout 30 -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
+foreach ($bin in @('intclip-desktop.exe', 'intclip-engine.exe')) {
+  $src = Join-Path $env:INTCLIP_EXTRACT_DIR $bin
+  $dst = Join-Path $env:INTCLIP_TARGET_DIR $bin
+  if (Test-Path -LiteralPath $src) {
+    for ($attempt = 0; $attempt -lt 6; $attempt++) {
+      try {
+        Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
+        break
+      } catch {
+        Start-Sleep -Milliseconds 250
+      }
+    }
+  }
+}
+$newExe = Join-Path $env:INTCLIP_TARGET_DIR 'intclip-desktop.exe'
+if (Test-Path -LiteralPath $newExe) {
+  Start-Process -FilePath $newExe
+}
+Remove-Item -Recurse -Force -LiteralPath $env:INTCLIP_UPDATE_ROOT -ErrorAction SilentlyContinue
+"#
+}
+
 #[tauri::command]
-async fn check_app_update() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+async fn check_app_update(use_proxy: Option<bool>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
         let repo = std::env::var("INTCLIP_UPDATE_REPO")
             .ok()
             .map(|s| s.trim().to_owned())
@@ -3023,10 +3368,12 @@ async fn check_app_update() -> Result<Value, String> {
         let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
         let fallback_release_url = format!("https://github.com/{repo}/releases");
 
-        let client = Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| format!("HTTP client error: {e}"))?;
+        let client = desktop_http_client(
+            Duration::from_secs(15),
+            Some(Duration::from_secs(10)),
+            None,
+            use_proxy.unwrap_or(false),
+        )?;
         let resp = client
             .get(&api_url)
             .header("User-Agent", format!("IntClip-Desktop/{APP_VERSION}"))
@@ -3115,88 +3462,222 @@ async fn check_app_update() -> Result<Value, String> {
     .map_err(|e| e.to_string())?
 }
 
+fn build_media_tools_updates_response(
+    ytdlp_installed: bool,
+    ytdlp_source: &str,
+    ytdlp_current: Option<String>,
+    ytdlp_latest: Option<String>,
+    ytdlp_release_url: Option<String>,
+    ytdlp_error: Option<String>,
+    ffmpeg_installed: bool,
+    ffmpeg_source: &str,
+    ffmpeg_current: Option<String>,
+    ffmpeg_latest: Option<String>,
+    ffmpeg_release_url: Option<String>,
+    ffmpeg_error: Option<String>,
+    throttled: bool,
+    checked_at: Option<u64>,
+) -> Value {
+    let ytdlp_env_override = ytdlp_source == "env";
+    let ytdlp_update_available = ytdlp_installed
+        && !ytdlp_env_override
+        && ytdlp_latest
+            .as_deref()
+            .zip(ytdlp_current.as_deref())
+            .is_some_and(|(latest, cur)| is_newer_version_flex(latest, cur));
+
+    let ffmpeg_env_override = ffmpeg_source == "env";
+    let ffmpeg_update_available = cfg!(windows)
+        && ffmpeg_installed
+        && !ffmpeg_env_override
+        && ffmpeg_latest
+            .as_deref()
+            .zip(ffmpeg_current.as_deref())
+            .is_some_and(|(latest, cur)| is_newer_version_flex(latest, cur));
+
+    let next_check_at = checked_at.map(|ts| ts.saturating_add(TOOLS_UPDATE_CHECK_INTERVAL_SECS));
+
+    json!({
+        "anyUpdateAvailable": ytdlp_update_available || ffmpeg_update_available,
+        "throttled": throttled,
+        "checkedAt": checked_at,
+        "nextCheckAt": next_check_at,
+        "ytdlp": {
+            "installed": ytdlp_installed,
+            "source": ytdlp_source,
+            "envOverride": ytdlp_env_override,
+            "currentVersion": ytdlp_current,
+            "latestVersion": ytdlp_latest,
+            "updateAvailable": ytdlp_update_available,
+            "releaseUrl": ytdlp_release_url,
+            "error": ytdlp_error,
+        },
+        "ffmpeg": {
+            "installed": ffmpeg_installed,
+            "source": ffmpeg_source,
+            "envOverride": ffmpeg_env_override,
+            "currentVersion": ffmpeg_current,
+            "latestVersion": ffmpeg_latest,
+            "updateAvailable": ffmpeg_update_available,
+            "releaseUrl": ffmpeg_release_url,
+            "error": ffmpeg_error,
+        }
+    })
+}
+
+fn check_media_tools_updates_with(
+    data_dir: &Path,
+    force: bool,
+    use_proxy: bool,
+    now_unix: u64,
+    ytdlp_api_url: &str,
+    ffmpeg_api_url: &str,
+    ytdlp_resolved: Option<(PathBuf, &'static str)>,
+    ffmpeg_resolved: Option<(PathBuf, &'static str)>,
+    proxy_url_override: Option<&str>,
+) -> Result<Value, String> {
+    let (ytdlp_installed, ytdlp_source, ytdlp_current) = match ytdlp_resolved {
+        Some((path, source)) => {
+            let ver = run_tool_version_line(&path, "--version")
+                .and_then(|line| parse_ytdlp_version_line(&line));
+            (true, source, ver)
+        }
+        None => (false, "missing", None),
+    };
+    let (ffmpeg_installed, ffmpeg_source, ffmpeg_current) = match ffmpeg_resolved {
+        Some((path, source)) => {
+            let ver = run_tool_version_line(&path, "-version")
+                .and_then(|line| parse_ffmpeg_version_line(&line));
+            (true, source, ver)
+        }
+        None => (false, "missing", None),
+    };
+
+    let cached = load_tools_update_cache(data_dir);
+    let due = is_tools_check_due(
+        cached.as_ref(),
+        now_unix,
+        TOOLS_UPDATE_CHECK_INTERVAL_SECS,
+        force,
+        ytdlp_installed,
+        cfg!(windows) && ffmpeg_installed,
+    );
+
+    if !due {
+        let c = cached.unwrap_or_default();
+        return Ok(build_media_tools_updates_response(
+            ytdlp_installed,
+            ytdlp_source,
+            ytdlp_current,
+            c.ytdlp_latest,
+            c.ytdlp_release_url,
+            None,
+            ffmpeg_installed,
+            ffmpeg_source,
+            ffmpeg_current,
+            c.ffmpeg_latest,
+            c.ffmpeg_release_url,
+            None,
+            true,
+            Some(c.checked_at_unix),
+        ));
+    }
+
+    let client = match proxy_url_override {
+        Some(url) => build_desktop_http_client(
+            Duration::from_secs(12),
+            Some(Duration::from_secs(8)),
+            None,
+            use_proxy,
+            Some(url),
+        )?,
+        None => desktop_http_client(
+            Duration::from_secs(12),
+            Some(Duration::from_secs(8)),
+            None,
+            use_proxy,
+        )?,
+    };
+
+    let mut ytdlp_ok = false;
+    let (ytdlp_latest, ytdlp_release_url, ytdlp_error) = if ytdlp_installed {
+        match fetch_latest_github_release(&client, ytdlp_api_url) {
+            Ok((tag, url)) => {
+                ytdlp_ok = true;
+                (Some(tag), url, None)
+            }
+            Err(e) => (None, None, Some(e)),
+        }
+    } else {
+        (None, None, None)
+    };
+
+    let mut ffmpeg_ok = false;
+    let (ffmpeg_latest, ffmpeg_release_url, ffmpeg_error) = if ffmpeg_installed && cfg!(windows) {
+        match fetch_latest_github_release(&client, ffmpeg_api_url) {
+            Ok((tag, url)) => {
+                ffmpeg_ok = true;
+                (Some(tag), url, None)
+            }
+            Err(e) => (None, None, Some(e)),
+        }
+    } else {
+        (None, None, None)
+    };
+
+    let checked_at = if ytdlp_ok || ffmpeg_ok {
+        let mut next_cache = cached.unwrap_or_default();
+        next_cache.checked_at_unix = now_unix;
+        if ytdlp_ok {
+            next_cache.ytdlp_latest = ytdlp_latest.clone();
+            next_cache.ytdlp_release_url = ytdlp_release_url.clone();
+        }
+        if ffmpeg_ok {
+            next_cache.ffmpeg_latest = ffmpeg_latest.clone();
+            next_cache.ffmpeg_release_url = ffmpeg_release_url.clone();
+        }
+        let _ = save_tools_update_cache(data_dir, &next_cache);
+        Some(now_unix)
+    } else {
+        cached.as_ref().map(|c| c.checked_at_unix).filter(|ts| *ts > 0)
+    };
+
+    Ok(build_media_tools_updates_response(
+        ytdlp_installed,
+        ytdlp_source,
+        ytdlp_current,
+        ytdlp_latest,
+        ytdlp_release_url,
+        ytdlp_error,
+        ffmpeg_installed,
+        ffmpeg_source,
+        ffmpeg_current,
+        ffmpeg_latest,
+        ffmpeg_release_url,
+        ffmpeg_error,
+        false,
+        checked_at,
+    ))
+}
+
 #[tauri::command]
-async fn check_media_tools_updates() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(12))
-            .build()
-            .map_err(|e| format!("HTTP client error: {e}"))?;
-
-        let ytdlp_resolved = resolve_ytdlp_bin_with_source();
-        let (ytdlp_installed, ytdlp_source, ytdlp_current) = match ytdlp_resolved {
-            Some((path, source)) => {
-                let ver = run_tool_version_line(&path, "--version")
-                    .and_then(|line| parse_ytdlp_version_line(&line));
-                (true, source, ver)
-            }
-            None => (false, "missing", None),
-        };
-        let (ytdlp_latest, ytdlp_release_url, ytdlp_error) = if ytdlp_installed {
-            match fetch_latest_github_release(&client, YTDLP_RELEASE_API) {
-                Ok((tag, url)) => (Some(tag), url, None),
-                Err(e) => (None, None, Some(e)),
-            }
-        } else {
-            (None, None, None)
-        };
-        let ytdlp_env_override = ytdlp_source == "env";
-        let ytdlp_update_available = ytdlp_installed
-            && !ytdlp_env_override
-            && ytdlp_latest
-                .as_deref()
-                .zip(ytdlp_current.as_deref())
-                .is_some_and(|(latest, cur)| is_newer_version_flex(latest, cur));
-
-        let ffmpeg_resolved = resolve_ffmpeg_bin_with_source();
-        let (ffmpeg_installed, ffmpeg_source, ffmpeg_current) = match ffmpeg_resolved {
-            Some((path, source)) => {
-                let ver = run_tool_version_line(&path, "-version")
-                    .and_then(|line| parse_ffmpeg_version_line(&line));
-                (true, source, ver)
-            }
-            None => (false, "missing", None),
-        };
-        let (ffmpeg_latest, ffmpeg_release_url, ffmpeg_error) = if ffmpeg_installed && cfg!(windows) {
-            match fetch_latest_github_release(&client, GYAN_FFMPEG_RELEASE_API) {
-                Ok((tag, url)) => (Some(tag), url, None),
-                Err(e) => (None, None, Some(e)),
-            }
-        } else {
-            (None, None, None)
-        };
-        let ffmpeg_env_override = ffmpeg_source == "env";
-        let ffmpeg_update_available = cfg!(windows)
-            && ffmpeg_installed
-            && !ffmpeg_env_override
-            && ffmpeg_latest
-                .as_deref()
-                .zip(ffmpeg_current.as_deref())
-                .is_some_and(|(latest, cur)| is_newer_version_flex(latest, cur));
-
-        Ok(json!({
-            "anyUpdateAvailable": ytdlp_update_available || ffmpeg_update_available,
-            "ytdlp": {
-                "installed": ytdlp_installed,
-                "source": ytdlp_source,
-                "envOverride": ytdlp_env_override,
-                "currentVersion": ytdlp_current,
-                "latestVersion": ytdlp_latest,
-                "updateAvailable": ytdlp_update_available,
-                "releaseUrl": ytdlp_release_url,
-                "error": ytdlp_error,
-            },
-            "ffmpeg": {
-                "installed": ffmpeg_installed,
-                "source": ffmpeg_source,
-                "envOverride": ffmpeg_env_override,
-                "currentVersion": ffmpeg_current,
-                "latestVersion": ffmpeg_latest,
-                "updateAvailable": ffmpeg_update_available,
-                "releaseUrl": ffmpeg_release_url,
-                "error": ffmpeg_error,
-            }
-        }))
+async fn check_media_tools_updates(
+    force: Option<bool>,
+    use_proxy: Option<bool>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = app_data_dir();
+        check_media_tools_updates_with(
+            &data_dir,
+            force.unwrap_or(false),
+            use_proxy.unwrap_or(false),
+            unix_now_secs(),
+            YTDLP_RELEASE_API,
+            GYAN_FFMPEG_RELEASE_API,
+            resolve_ytdlp_bin_with_source(),
+            resolve_ffmpeg_bin_with_source(),
+            None,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3208,6 +3689,7 @@ async fn install_app_update(
     state: State<'_, DesktopState>,
     asset_url: String,
     asset_name: String,
+    use_proxy: Option<bool>,
 ) -> Result<Value, String> {
     if !is_allowed_release_url(&asset_url) {
         return Err("Update download URL is not from an allowed GitHub release host.".into());
@@ -3215,18 +3697,18 @@ async fn install_app_update(
     let clean_name = sanitize_asset_name(&asset_name)?;
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let client = desktop_http_client(
+            Duration::from_secs(300),
+            Some(Duration::from_secs(10)),
+            Some(10),
+            use_proxy.unwrap_or(false),
+        )?;
+
         let temp_root = std::env::temp_dir().join(format!("IntClip-update-{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_root);
         fs::create_dir_all(&temp_root)
             .map_err(|e| format!("Could not create temp update folder: {e}"))?;
         let target = temp_root.join(&clean_name);
-
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(300))
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .build()
-            .map_err(|e| format!("HTTP client error: {e}"))?;
 
         let mut response = client
             .get(&asset_url)
@@ -3308,12 +3790,27 @@ async fn install_app_update(
         {
             use std::os::windows::process::CommandExt;
             let lower = clean_name.to_ascii_lowercase();
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             if lower.ends_with(".exe") {
-                Command::new(&target)
+                let apply_script_path = temp_root.join("apply-installer-update.ps1");
+                fs::write(&apply_script_path, build_installed_updater_script())
+                    .map_err(|e| format!("Could not write installer updater helper: {e}"))?;
+                Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        &apply_script_path.to_string_lossy(),
+                    ])
+                    .env("INTCLIP_OLD_PID", std::process::id().to_string())
+                    .env("INTCLIP_INSTALLER", &target)
+                    .env("INTCLIP_TARGET_EXE", &exe)
+                    .env("INTCLIP_UPDATE_ROOT", &temp_root)
+                    .creation_flags(0x08000000)
                     .spawn()
-                    .map_err(|e| format!("Could not launch installer: {e}"))?;
+                    .map_err(|e| format!("Could not launch silent installer updater: {e}"))?;
             } else {
-                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
                 let exe_dir = exe
                     .parent()
                     .ok_or("Desktop executable has no parent directory.")?
@@ -3338,24 +3835,7 @@ if (Test-Path -LiteralPath $env:INTCLIP_EXTRACT_DIR) { Remove-Item -Recurse -For
                 }
 
                 let apply_script_path = temp_root.join("apply-update.ps1");
-                let apply_script = r#"
-$ErrorActionPreference = 'SilentlyContinue'
-Wait-Process -Id ([int]$env:INTCLIP_OLD_PID) -Timeout 30 -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 300
-foreach ($bin in @('intclip-desktop.exe', 'intclip-engine.exe')) {
-  $src = Join-Path $env:INTCLIP_EXTRACT_DIR $bin
-  $dst = Join-Path $env:INTCLIP_TARGET_DIR $bin
-  if (Test-Path -LiteralPath $src) {
-    Copy-Item -LiteralPath $src -Destination $dst -Force
-  }
-}
-$newExe = Join-Path $env:INTCLIP_TARGET_DIR 'intclip-desktop.exe'
-if (Test-Path -LiteralPath $newExe) {
-  Start-Process -FilePath $newExe
-}
-Remove-Item -Recurse -Force -LiteralPath $env:INTCLIP_UPDATE_ROOT -ErrorAction SilentlyContinue
-"#;
-                fs::write(&apply_script_path, apply_script)
+                fs::write(&apply_script_path, build_portable_updater_script())
                     .map_err(|e| format!("Could not write updater helper: {e}"))?;
                 Command::new("powershell.exe")
                     .args([
@@ -3400,10 +3880,23 @@ mod tests {
         let defaults = load_desktop_prefs(&root);
         assert!(!defaults.minimize_to_tray);
         assert!(defaults.notifications_enabled);
+        assert!(!defaults.auto_update_ytdlp);
+
+        // Legacy desktop-prefs.json without autoUpdateYtdlp defaults cleanly to false.
+        fs::write(
+            desktop_prefs_path(&root),
+            r#"{"minimizeToTray":true,"notificationsEnabled":false}"#,
+        )
+        .unwrap();
+        let legacy = load_desktop_prefs(&root);
+        assert!(legacy.minimize_to_tray);
+        assert!(!legacy.notifications_enabled);
+        assert!(!legacy.auto_update_ytdlp);
 
         let updated = DesktopPrefs {
             minimize_to_tray: true,
             notifications_enabled: false,
+            auto_update_ytdlp: true,
         };
         save_desktop_prefs(&root, &updated).unwrap();
         let reloaded = load_desktop_prefs(&root);
@@ -3640,6 +4133,12 @@ mod tests {
         assert!(is_newer_version("1.0.0", "0.9.9"));
         assert!(!is_newer_version("0.1.0", "0.1.0"));
         assert!(!is_newer_version("0.0.9", "0.1.0"));
+        assert!(is_newer_version("0.4.0", "0.4.0-rc.1"));
+        assert!(is_newer_version("v0.4.0-rc.2", "0.4.0-rc.1"));
+        assert!(is_newer_version("0.4.0-rc.10", "0.4.0-rc.2"));
+        assert!(is_newer_version("0.4.0-rc.1", "0.4.0-beta.3"));
+        assert!(!is_newer_version("0.4.0-rc.1", "0.4.0"));
+        assert!(!is_newer_version("0.4.0-rc.1", "0.4.0-rc.1"));
     }
 
     #[test]
@@ -4085,5 +4584,349 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
             parse_ffmpeg_version_line("ffmpeg version 2025-02-10-git-abcdef"),
             None
         );
+    }
+
+    #[test]
+    fn allowed_route_permits_group_patch_and_duplicates_check() {
+        assert!(allowed_route("PATCH", "/jobs/group"));
+        assert!(allowed_route("POST", "/jobs/duplicates"));
+        assert!(!allowed_route("PATCH", "/jobs/123"));
+        assert!(!allowed_route("PATCH", "/settings"));
+        assert!(!allowed_route("GET", "/jobs/group"));
+    }
+
+    #[test]
+    fn allowed_route_permits_queue_move_top_and_reorder() {
+        assert!(allowed_route("POST", "/jobs/12345-abc/move-top"));
+        assert!(allowed_route("POST", "/queue/reorder"));
+        assert!(!allowed_route("GET", "/queue/reorder"));
+        assert!(!allowed_route("POST", "/jobs/../evil/move-top"));
+    }
+
+    #[test]
+    fn allowed_route_and_timeout_permit_local_postprocess_actions() {
+        assert!(allowed_route("POST", "/jobs/12345-abc/extract-audio"));
+        assert!(allowed_route("POST", "/jobs/12345-abc/retrim"));
+        assert!(!allowed_route("GET", "/jobs/12345-abc/extract-audio"));
+        assert!(!allowed_route("POST", "/jobs/../evil/retrim"));
+        assert_eq!(
+            request_timeout_for("http://127.0.0.1:8787/jobs/12345-abc/extract-audio"),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            request_timeout_for("http://127.0.0.1:8787/jobs/12345-abc/retrim"),
+            Duration::from_secs(120)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installed_updater_script_waits_for_pid_runs_passive_update_and_relaunches() {
+        use std::os::windows::process::CommandExt;
+
+        assert_eq!(INSTALLED_NSIS_UPDATE_ARGS, &["/P", "/UPDATE"]);
+        let script = build_installed_updater_script();
+        assert!(script.contains("'/P', '/UPDATE'"));
+        assert!(script.contains("INTCLIP_OLD_PID"));
+
+        let root = temp_desktop_dir("installed-updater");
+        let update_root = root.join("update-stage");
+        fs::create_dir_all(&update_root).unwrap();
+        let script_path = update_root.join("apply-installer-update.ps1");
+        fs::write(&script_path, script).unwrap();
+
+        let args_log = root.join("installer-args.txt");
+        let relaunch_log = root.join("relaunch.txt");
+        let mock_installer = root.join("IntClip-setup.cmd");
+        let mock_exe = root.join("intclip-desktop-mock.cmd");
+
+        fs::write(
+            &mock_installer,
+            format!(
+                "@echo off\r\necho %* > \"{}\"\r\nexit /b 0\r\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &mock_exe,
+            format!(
+                "@echo off\r\necho relaunched > \"{}\"\r\nexit /b 0\r\n",
+                relaunch_log.display()
+            ),
+        )
+        .unwrap();
+
+        // Spawn a short-lived dummy process so Wait-Process actually waits on a real PID.
+        let dummy = Command::new("cmd.exe")
+            .args(["/C", "ping -n 2 127.0.0.1 >nul"])
+            .creation_flags(0x08000000)
+            .spawn()
+            .unwrap();
+        let dummy_pid = dummy.id();
+
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &script_path.to_string_lossy(),
+            ])
+            .env("INTCLIP_OLD_PID", dummy_pid.to_string())
+            .env("INTCLIP_INSTALLER", &mock_installer)
+            .env("INTCLIP_TARGET_EXE", &mock_exe)
+            .env("INTCLIP_UPDATE_ROOT", &update_root)
+            .creation_flags(0x08000000)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let captured_args = fs::read_to_string(&args_log).unwrap_or_default();
+        assert!(
+            captured_args.contains("/P") && captured_args.contains("/UPDATE"),
+            "unexpected installer args: {captured_args}"
+        );
+        // Start-Process -FilePath *.cmd runs asynchronously; poll briefly for marker.
+        for _ in 0..25 {
+            if relaunch_log.is_file() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(relaunch_log.is_file(), "relaunch marker was not created");
+        assert!(!update_root.exists(), "temp update root should be cleaned up");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn portable_updater_script_swaps_desktop_and_engine_cleanly() {
+        use std::os::windows::process::CommandExt;
+
+        let root = temp_desktop_dir("portable-updater");
+        let update_root = root.join("update-stage");
+        let extracted = update_root.join("extracted");
+        let target_dir = root.join("portable-app");
+        fs::create_dir_all(&extracted).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+
+        fs::write(extracted.join("intclip-desktop.exe"), b"new-desktop-bin").unwrap();
+        fs::write(extracted.join("intclip-engine.exe"), b"new-engine-bin").unwrap();
+        fs::write(target_dir.join("intclip-desktop.exe"), b"old-desktop-bin").unwrap();
+        fs::write(target_dir.join("intclip-engine.exe"), b"old-engine-bin").unwrap();
+
+        let script_path = update_root.join("apply-update.ps1");
+        fs::write(&script_path, build_portable_updater_script()).unwrap();
+
+        let dummy = Command::new("cmd.exe")
+            .args(["/C", "exit /b 0"])
+            .creation_flags(0x08000000)
+            .spawn()
+            .unwrap();
+
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &script_path.to_string_lossy(),
+            ])
+            .env("INTCLIP_OLD_PID", dummy.id().to_string())
+            .env("INTCLIP_EXTRACT_DIR", &extracted)
+            .env("INTCLIP_TARGET_DIR", &target_dir)
+            .env("INTCLIP_UPDATE_ROOT", &update_root)
+            .creation_flags(0x08000000)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            fs::read(target_dir.join("intclip-desktop.exe")).unwrap(),
+            b"new-desktop-bin"
+        );
+        assert_eq!(
+            fs::read(target_dir.join("intclip-engine.exe")).unwrap(),
+            b"new-engine-bin"
+        );
+        assert!(!update_root.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tools_update_cache_throttle_and_zero_network_when_fresh() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let root = temp_desktop_dir("tools-cache");
+        let cache = ToolsUpdateCache {
+            checked_at_unix: 1_700_000_000,
+            ytdlp_latest: Some("2026.01.10".into()),
+            ytdlp_release_url: Some("https://github.com/yt-dlp/yt-dlp/releases/tag/2026.01.10".into()),
+            ffmpeg_latest: Some("7.1.1".into()),
+            ffmpeg_release_url: Some("https://github.com/GyanD/codexffmpeg/releases/tag/7.1.1".into()),
+        };
+        save_tools_update_cache(&root, &cache).unwrap();
+        let loaded = load_tools_update_cache(&root).unwrap();
+        assert_eq!(loaded, cache);
+
+        // Within 24h interval -> throttled.
+        assert!(!is_tools_check_due(
+            Some(&loaded),
+            1_700_000_000 + 3600,
+            TOOLS_UPDATE_CHECK_INTERVAL_SECS,
+            false,
+            true,
+            true
+        ));
+        // Past 24h interval -> due.
+        assert!(is_tools_check_due(
+            Some(&loaded),
+            1_700_000_000 + TOOLS_UPDATE_CHECK_INTERVAL_SECS,
+            TOOLS_UPDATE_CHECK_INTERVAL_SECS,
+            false,
+            true,
+            true
+        ));
+        // Force -> due.
+        assert!(is_tools_check_due(
+            Some(&loaded),
+            1_700_000_000 + 10,
+            TOOLS_UPDATE_CHECK_INTERVAL_SECS,
+            true,
+            true,
+            true
+        ));
+        // Future clock skew (> 1h ahead) -> due.
+        assert!(is_tools_check_due(
+            Some(&loaded),
+            1_700_000_000 - 4000,
+            TOOLS_UPDATE_CHECK_INTERVAL_SECS,
+            false,
+            true,
+            true
+        ));
+
+        // Verify zero network requests are made when throttled.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let api_url = format!("http://{addr}/releases/latest");
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    hits_bg.fetch_add(1, Ordering::Relaxed);
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let throttled_res = check_media_tools_updates_with(
+            &root,
+            false,
+            false,
+            1_700_000_000 + 60,
+            &api_url,
+            &api_url,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(throttled_res["throttled"], true);
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn desktop_proxy_resolution_and_client_fail_closed() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let root = temp_desktop_dir("desktop-proxy");
+        fs::create_dir_all(&root).unwrap();
+
+        // Embedded credentials in saved URL must be rejected.
+        assert!(validate_saved_proxy_url("http://user:pass@127.0.0.1:8080").is_err());
+
+        // No env and no config.json -> Ok(None), and use_proxy=true fails closed.
+        assert_eq!(resolve_desktop_proxy_url(None, &root, None).unwrap(), None);
+        assert!(build_desktop_http_client(
+            Duration::from_secs(5),
+            None,
+            None,
+            true,
+            None
+        )
+        .is_err());
+
+        // Saved proxyUrl in config.json + credential injection.
+        fs::write(
+            root.join("config.json"),
+            r#"{"proxyUrl":"socks5h://127.0.0.1:9050"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_desktop_proxy_url(None, &root, Some(("alice", "s3cr3t"))).unwrap(),
+            Some("socks5h://alice:s3cr3t@127.0.0.1:9050".to_owned())
+        );
+
+        // HLS_PROXY_URL overrides saved config, and invalid env fails closed.
+        assert_eq!(
+            resolve_desktop_proxy_url(Some("http://127.0.0.1:8118"), &root, None).unwrap(),
+            Some("http://127.0.0.1:8118".to_owned())
+        );
+        assert!(resolve_desktop_proxy_url(Some("ftp://127.0.0.1:21"), &root, None).is_err());
+
+        // Sending through an unreachable proxy never leaks directly to target server.
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let dead_proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_proxy_port = dead_proxy_listener.local_addr().unwrap().port();
+        drop(dead_proxy_listener);
+
+        let target_hits = Arc::new(AtomicU64::new(0));
+        let target_hits_bg = Arc::clone(&target_hits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = target_listener.accept() {
+                    target_hits_bg.fetch_add(1, Ordering::Relaxed);
+                    let mut buf = [0u8; 64];
+                    let _ = s.read(&mut buf);
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let client = build_desktop_http_client(
+            Duration::from_secs(2),
+            Some(Duration::from_secs(1)),
+            None,
+            true,
+            Some(&format!("http://127.0.0.1:{dead_proxy_port}")),
+        )
+        .unwrap();
+        let req_res = client.get(format!("http://{target_addr}/health")).send();
+        assert!(req_res.is_err());
+        assert_eq!(target_hits.load(Ordering::Relaxed), 0);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&root);
     }
 }

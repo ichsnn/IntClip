@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "IntClip - Media Downloader",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "description": "Detects supported media streams on the current tab and downloads them via the local IntClip engine.",
   "homepage_url": "https://ichsnn.github.io/IntClip/",
   "icons": {

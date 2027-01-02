@@ -3,7 +3,7 @@
 - **Status**: Draft (Pending Design Lock)
 - **Target Version**: `v0.4.0` (Desktop + Engine) & Mobile Track — Android First, iOS-Ready (`v0.4.0-android-alpha` / `v0.5.0`)
 - **Theme**: *Download Organization, Media Power, Seamless Updates & Mobile Foundation*
-- **Baseline**: `v0.3.2`
+- **Baseline**: `v0.3.4`
 
 ## Proposed Design Decisions
 
@@ -59,10 +59,10 @@ Organize playlist, batch, and related standalone downloads into collapsible grou
   - Prompt **Skip duplicates** vs. **Download anyway** when matching normalized URL hashes are detected.
 
 ### Verification Checklist
-- [ ] Unit tests for `groupId` / `groupTitle` persistence, `PATCH /jobs/group` mutations, and backward-compatible loading of legacy `.jobs/<id>.json` files.
-- [ ] Unit tests for normalized URL duplicate detection confirming `sourceUrl` remains omitted from `public_job` and logs.
-- [ ] Verify `<output_dir>/<group_title>/` subfolder sanitization and collision-safe naming in both Installed and Portable modes.
-- [ ] Verify collapsible group UI, search auto-expand, and bulk grouping comply strictly with WebView CSP.
+- [x] Unit tests for `groupId` / `groupTitle` persistence, `PATCH /jobs/group` mutations, and backward-compatible loading of legacy `.jobs/<id>.json` files.
+- [x] Unit tests for normalized URL duplicate detection confirming `sourceUrl` remains omitted from `public_job` and logs.
+- [x] Verify `<output_dir>/<group_title>/` subfolder sanitization and collision-safe naming in both Installed and Portable modes.
+- [x] Verify collapsible group UI, search auto-expand, and bulk grouping comply strictly with WebView CSP.
 
 ---
 
@@ -82,9 +82,9 @@ Let users prioritize urgent downloads ahead of large queues and control where in
   - Post-queue action selector when all active downloads finish (**Notify only** / **Sleep** / **Shutdown**).
 
 ### Verification Checklist
-- [ ] Unit tests for `FifoQueue` move-to-top and reorder operations under concurrent slot limits.
-- [ ] Verify `POST /download` `outputDir` override respects sanitization and falls back cleanly when unset.
-- [ ] Verify drag-and-drop / **Move to top** queue controls update live SSE state without disrupting active downloads.
+- [x] Unit tests for `FifoQueue` move-to-top and reorder operations under concurrent slot limits.
+- [x] Verify `POST /download` `outputDir` override respects sanitization and falls back cleanly when unset.
+- [x] Verify drag-and-drop / **Move to top** queue controls update live SSE state without disrupting active downloads.
 
 ---
 
@@ -106,9 +106,9 @@ Unlock multi-language audio tracks and local post-processing on completed downlo
   - Support direct HTTP/HTTPS media downloads via parallel HTTP Range connections.
 
 ### Verification Checklist
-- [ ] Unit and integration tests for multi-audio `AudioRendition` selection and MP4 multi-track muxing verified via `ffprobe`.
-- [ ] Integration tests verifying local **Extract Audio** and **Quick Re-trim** produce valid outputs without network requests.
-- [ ] Verify cover art / metadata embedding skips cleanly when FFmpeg is unavailable and surfaces clear UI guidance.
+- [x] Unit and integration tests for multi-audio `AudioRendition` selection and MP4 multi-track muxing verified via `ffprobe`.
+- [x] Integration tests verifying local **Extract Audio** and **Quick Re-trim** produce valid outputs without network requests.
+- [x] Verify cover art / metadata embedding skips cleanly when FFmpeg is unavailable and surfaces clear UI guidance.
 
 ---
 
@@ -123,9 +123,9 @@ Eliminate manual uninstall/reinstall prompts on Windows updates and keep `yt-dlp
   - Add a throttled (e.g., daily) release tag check for managed `yt-dlp` (`install_ytdlp`) and an opt-in **Auto-update `yt-dlp`** toggle under **Settings → Engine & Tools**, honoring active fail-closed proxy routing.
 
 ### Verification Checklist
-- [ ] Verify Installed-mode update waits for PID exit, completes `/P` or `/S` upgrade without manual wizard steps, and relaunches `intclip-desktop.exe`.
-- [ ] Verify Portable-mode in-place update continues to swap `intclip-desktop.exe` and `intclip-engine.exe` cleanly.
-- [ ] Verify `yt-dlp` update checks respect throttle interval and fail-closed proxy rules.
+- [x] Verify Installed-mode update waits for PID exit, completes `/P` or `/S` upgrade without manual wizard steps, and relaunches `intclip-desktop.exe`.
+- [x] Verify Portable-mode in-place update continues to swap `intclip-desktop.exe` and `intclip-engine.exe` cleanly.
+- [x] Verify `yt-dlp` update checks respect throttle interval and fail-closed proxy rules.
 
 ---
 
@@ -143,10 +143,10 @@ Decouple the engine core from its desktop CLI/HTTP entrypoint so Android can emb
   - Run full verification (`cargo test --workspace`, `cargo test --manifest-path crates/intclip-desktop/Cargo.toml`, `node --check`, and `scripts/package-windows.ps1`) and cut tag `v0.4.0`.
 
 ### Verification Checklist
-- [ ] `intclip-engine` exposes an embeddable Rust API with zero behavior regression in the Windows sidecar binary and extension SSE flow.
-- [ ] `intclip-core`, `intclip-hls`, and `intclip-engine` lib compile cleanly without Windows-only dependencies leaking outside `cfg(windows)`.
-- [ ] All workspace and desktop tests, JS syntax checks, and Windows packaging succeed cleanly.
-- [ ] Annotated tag `v0.4.0` published via `.github/workflows/release.yml` with `SHA256SUMS.txt`.
+- [x] `intclip-engine` exposes an embeddable Rust API with zero behavior regression in the Windows sidecar binary and extension SSE flow.
+- [x] `intclip-core`, `intclip-hls`, and `intclip-engine` lib compile cleanly without Windows-only dependencies leaking outside `cfg(windows)`.
+- [x] All workspace and desktop tests, JS syntax checks, and Windows packaging succeed cleanly.
+- [x] Annotated tag `v0.4.0` published via `.github/workflows/release.yml` with `SHA256SUMS.txt`.
 
 ---
 
