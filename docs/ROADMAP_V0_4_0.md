@@ -123,9 +123,9 @@ Eliminate manual uninstall/reinstall prompts on Windows updates and keep `yt-dlp
   - Add a throttled (e.g., daily) release tag check for managed `yt-dlp` (`install_ytdlp`) and an opt-in **Auto-update `yt-dlp`** toggle under **Settings → Engine & Tools**, honoring active fail-closed proxy routing.
 
 ### Verification Checklist
-- [ ] Verify Installed-mode update waits for PID exit, completes `/P` or `/S` upgrade without manual wizard steps, and relaunches `intclip-desktop.exe`.
-- [ ] Verify Portable-mode in-place update continues to swap `intclip-desktop.exe` and `intclip-engine.exe` cleanly.
-- [ ] Verify `yt-dlp` update checks respect throttle interval and fail-closed proxy rules.
+- [x] Verify Installed-mode update waits for PID exit, completes `/P` or `/S` upgrade without manual wizard steps, and relaunches `intclip-desktop.exe`.
+- [x] Verify Portable-mode in-place update continues to swap `intclip-desktop.exe` and `intclip-engine.exe` cleanly.
+- [x] Verify `yt-dlp` update checks respect throttle interval and fail-closed proxy rules.
 
 ---
 

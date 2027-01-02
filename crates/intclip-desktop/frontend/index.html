@@ -559,6 +559,11 @@
                     </dd>
                   </div>
                 </dl>
+                <label class="checkbox-label">
+                  <input id="setting-auto-update-ytdlp" type="checkbox">
+                  <span>Auto-update managed <code>yt-dlp</code> (checked daily)</span>
+                </label>
+                <p class="settings-note">Checks at most once every 24 hours using your active network route (direct or fail-closed proxy) and updates automatically when no web download is running.</p>
                 <p id="setting-tools-update-feedback" class="settings-feedback" role="status" hidden></p>
 
                 <p id="setting-ffmpeg-note" class="info-banner" hidden>
@@ -598,7 +603,7 @@
                 <dl class="settings-info">
                   <div class="settings-info-row">
                     <dt>Current version</dt>
-                    <dd id="setting-app-version" class="mono-dd">v0.3.4</dd>
+                    <dd id="setting-app-version" class="mono-dd">v0.4.0-rc.1</dd>
                   </div>
                   <div class="settings-info-row">
                     <dt>Status</dt>
@@ -626,7 +631,7 @@
                   <input id="setting-auto-check-updates" type="checkbox">
                   <span>Check for updates automatically on startup</span>
                 </label>
-                <p class="settings-note">Installed mode launches the new NSIS setup installer; portable mode replaces <code>intclip-desktop.exe</code> and <code>intclip-engine.exe</code> while keeping <code>data\</code> and <code>downloads\</code>.</p>
+                <p class="settings-note">Installed mode runs a passive NSIS upgrade (<code>/P /UPDATE</code>) and relaunches automatically; portable mode replaces <code>intclip-desktop.exe</code> and <code>intclip-engine.exe</code> while keeping <code>data\</code> and <code>downloads\</code>.</p>
               </div>
             </div>
           </div>

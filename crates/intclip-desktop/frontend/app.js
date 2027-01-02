@@ -59,6 +59,7 @@ let addMode = "single";
 let desktopPrefs = {
   minimizeToTray: false,
   notificationsEnabled: true,
+  autoUpdateYtdlp: false,
   startWithWindows: false
 };
 let deleteIds = [];
@@ -2329,8 +2330,13 @@ function applyDesktopPrefsSnapshot(data) {
   desktopPrefs = {
     minimizeToTray: data.minimizeToTray === true,
     notificationsEnabled: data.notificationsEnabled !== false,
+    autoUpdateYtdlp: data.autoUpdateYtdlp === true,
     startWithWindows: data.startWithWindows === true
   };
+  if (data.appVersion) {
+    const versionEl = byId("setting-app-version");
+    if (versionEl) versionEl.textContent = `v${data.appVersion}`;
+  }
 }
 
 async function refreshDesktopPrefs() {
@@ -2379,6 +2385,8 @@ function syncSettingsUI() {
   byId("setting-minimize-to-tray").checked = desktopPrefs.minimizeToTray;
   byId("setting-start-with-windows").checked = desktopPrefs.startWithWindows;
   byId("setting-notifications").checked = desktopPrefs.notificationsEnabled;
+  const autoYtdlpEl = byId("setting-auto-update-ytdlp");
+  if (autoYtdlpEl) autoYtdlpEl.checked = desktopPrefs.autoUpdateYtdlp;
   const dirInput = byId("setting-download-dir");
   if (document.activeElement !== dirInput) {
     dirInput.value = downloadDir || engineHealth?.outputDir || "";
@@ -2756,7 +2764,9 @@ async function installFfmpeg(source = "settings") {
   if (isOnboarding) syncToolsOnboardingUI();
   let ok = false;
   try {
-    const res = await invoke("install_ffmpeg");
+    const res = await invoke("install_ffmpeg", {
+      useProxy: settings.defaultRoute === "proxy"
+    });
     if (online) {
       try {
         await refreshHealth();
@@ -2812,12 +2822,13 @@ async function installYtdlp(source = "settings") {
   if (installingYtdlp) return false;
   installingYtdlp = true;
   const isOnboarding = source === "onboarding";
+  const isAuto = source === "auto";
   const prefix = isOnboarding ? "onboarding-ytdlp" : "setting-ytdlp";
   const btn = byId(isOnboarding ? "onboarding-ytdlp-install" : "setting-install-ytdlp");
   const feedback = byId(`${prefix}-feedback`);
   const progressBox = byId(`${prefix}-progress-box`);
   btn.disabled = true;
-  btn.textContent = "Installing…";
+  btn.textContent = isAuto ? "Auto-updating…" : "Installing…";
   feedback.classList.remove("ok", "error");
   feedback.hidden = true;
   byId(`${prefix}-progress`).value = 0;
@@ -2827,7 +2838,9 @@ async function installYtdlp(source = "settings") {
   if (isOnboarding) syncToolsOnboardingUI();
   let ok = false;
   try {
-    const res = await invoke("install_ytdlp");
+    const res = await invoke("install_ytdlp", {
+      useProxy: settings.defaultRoute === "proxy"
+    });
     if (online) {
       try {
         await refreshHealth();
@@ -2838,21 +2851,31 @@ async function installYtdlp(source = "settings") {
       ytdlpAvailable = true;
     }
     const sizeText = res?.sizeBytes ? ` (${formatSize(res.sizeBytes)})` : "";
+    const verText = res?.version ? ` to ${res.version}` : "";
     feedback.classList.add("ok");
-    feedback.textContent = `yt-dlp installed successfully${sizeText}. Ready to fetch YouTube and web URLs.`;
+    feedback.textContent = isAuto
+      ? `yt-dlp auto-updated${verText}${sizeText}.`
+      : `yt-dlp installed successfully${sizeText}. Ready to fetch YouTube and web URLs.`;
     feedback.hidden = false;
     byId("add-ytdlp-hint").hidden = true;
     if (toolsUpdateInfo?.ytdlp) {
       toolsUpdateInfo.ytdlp.updateAvailable = false;
-      if (toolsUpdateInfo.ytdlp.latestVersion) {
+      if (res?.version) {
+        toolsUpdateInfo.ytdlp.currentVersion = res.version;
+      } else if (toolsUpdateInfo.ytdlp.latestVersion) {
         toolsUpdateInfo.ytdlp.currentVersion = toolsUpdateInfo.ytdlp.latestVersion;
       }
       toolsUpdateInfo.anyUpdateAvailable = Boolean(toolsUpdateInfo?.ffmpeg?.updateAvailable);
     }
     syncUpdateDots();
     renderUpdateBanners();
-    if (source === "banner") {
-      message(`yt-dlp updated successfully${sizeText}.`, "ok");
+    if (source === "banner" || isAuto) {
+      message(
+        isAuto
+          ? `yt-dlp auto-updated${verText}${sizeText}.`
+          : `yt-dlp updated successfully${sizeText}.`,
+        "ok"
+      );
     }
     ok = true;
   } catch (error) {
@@ -2870,6 +2893,19 @@ async function installYtdlp(source = "settings") {
     if (byId("tools-onboarding-dialog").open) syncToolsOnboardingUI();
   }
   return ok;
+}
+
+async function maybeAutoUpdateYtdlp() {
+  if (!desktopPrefs.autoUpdateYtdlp) return false;
+  if (installingYtdlp) return false;
+  const yt = toolsUpdateInfo?.ytdlp;
+  if (!yt?.installed || yt?.source !== "managed" || yt?.updateAvailable !== true) {
+    return false;
+  }
+  if (jobs.some(j => active(j) && j.sourceType === "web")) {
+    return false;
+  }
+  return installYtdlp("auto");
 }
 
 async function installAllMissingTools() {
@@ -4740,9 +4776,10 @@ function renderUpdateBanners() {
   container.hidden = appBanner.hidden && toolsBanner.hidden;
 }
 
-async function checkMediaToolsUpdates(silent = false) {
+async function checkMediaToolsUpdates(silent = false, options = {}) {
   if (checkingToolsUpdate) return;
   checkingToolsUpdate = true;
+  const force = options.force ?? !silent;
   const btn = byId("setting-check-tools-update");
   const feedback = byId("setting-tools-update-feedback");
   if (btn) {
@@ -4754,11 +4791,17 @@ async function checkMediaToolsUpdates(silent = false) {
     feedback.hidden = true;
   }
   try {
-    const info = await invoke("check_media_tools_updates");
+    const info = await invoke("check_media_tools_updates", {
+      force,
+      useProxy: settings.defaultRoute === "proxy"
+    });
     toolsUpdateInfo = info;
     syncUpdateDots();
     syncSettingsUI();
     renderUpdateBanners();
+    if (options.allowAutoUpdate && desktopPrefs.autoUpdateYtdlp) {
+      await maybeAutoUpdateYtdlp();
+    }
     if (!silent && feedback) {
       const updates = [];
       if (info?.ytdlp?.updateAvailable) {
@@ -4838,7 +4881,9 @@ async function checkAppUpdate(silent = false) {
     setDiagPill(statusPill, "Checking…", null);
   }
   try {
-    const info = await invoke("check_app_update");
+    const info = await invoke("check_app_update", {
+      useProxy: settings.defaultRoute === "proxy"
+    });
     updateInfo = info;
     if (info?.currentVersion) {
       byId("setting-app-version").textContent = `v${info.currentVersion}`;
@@ -4914,7 +4959,8 @@ async function installAppUpdate() {
   try {
     await invoke("install_app_update", {
       assetUrl: updateInfo.assetUrl,
-      assetName: updateInfo.assetName
+      assetName: updateInfo.assetName,
+      useProxy: settings.defaultRoute === "proxy"
     });
     feedback.classList.add("ok");
     feedback.textContent = "Update downloaded. IntClip will restart to finish installing…";
@@ -5043,7 +5089,21 @@ byId("setting-auto-check-updates").addEventListener("change", event => {
 });
 byId("setting-install-ffmpeg").addEventListener("click", () => installFfmpeg("settings"));
 byId("setting-install-ytdlp").addEventListener("click", () => installYtdlp("settings"));
-byId("setting-check-tools-update").addEventListener("click", () => checkMediaToolsUpdates(false));
+byId("setting-check-tools-update").addEventListener("click", () => checkMediaToolsUpdates(false, { force: true }));
+byId("setting-auto-update-ytdlp").addEventListener("change", async event => {
+  const enabled = event.target.checked;
+  await updateDesktopPrefs(
+    { autoUpdateYtdlp: enabled },
+    enabled ? "Auto-update for managed yt-dlp enabled." : "Auto-update for yt-dlp disabled."
+  );
+  if (enabled) {
+    if (toolsUpdateInfo?.ytdlp) {
+      await maybeAutoUpdateYtdlp();
+    } else {
+      await checkMediaToolsUpdates(true, { force: false, allowAutoUpdate: true });
+    }
+  }
+});
 byId("app-update-banner-action").addEventListener("click", () => {
   if (updateInfo?.assetUrl && updateInfo?.assetName) {
     installAppUpdate();
@@ -5099,6 +5159,7 @@ byId("settings-reset").addEventListener("click", async () => {
     const res = await invoke("set_desktop_prefs", {
       minimizeToTray: false,
       notificationsEnabled: true,
+      autoUpdateYtdlp: false,
       startWithWindows: false
     });
     applyDesktopPrefsSnapshot(res);
@@ -6423,9 +6484,13 @@ async function initialize() {
       await focusJobById(initState.pendingFocusJobId);
     }
     maybeShowToolsOnboarding();
-    if (settings.autoCheckUpdates && initState?.shouldAutoCheckUpdate !== false) {
-      checkAppUpdate(true);
-      checkMediaToolsUpdates(true);
+    if (initState?.shouldAutoCheckUpdate !== false) {
+      if (settings.autoCheckUpdates) {
+        checkAppUpdate(true);
+      }
+      if (settings.autoCheckUpdates || desktopPrefs.autoUpdateYtdlp) {
+        checkMediaToolsUpdates(true, { force: false, allowAutoUpdate: true });
+      }
     }
     setInterval(() => { if (!sseConnected) refreshJobs(); }, 5000);
     setInterval(() => {
