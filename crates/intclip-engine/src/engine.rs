@@ -527,8 +527,8 @@ impl EventHub {
 
 pub(crate) struct App {
     pub(crate) jobs: Jobs,
-    pub(crate) controls: Controls,
-    pub(crate) scheduler: Mutex<SchedulerState>,
+    controls: Controls,
+    scheduler: Mutex<SchedulerState>,
     next_run_id: AtomicU64,
     job_run_ids: Mutex<HashMap<String, u64>>,
     session_headers: Mutex<HashMap<String, SessionHeaders>>,

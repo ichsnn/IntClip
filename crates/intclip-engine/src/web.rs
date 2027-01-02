@@ -243,6 +243,7 @@ pub fn inspect_ytdlp(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_ytdlp_env(&mut cmd);
     hide_window(&mut cmd);
 
     let output = cmd
@@ -566,6 +567,7 @@ pub fn inspect_ytdlp_playlist(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_ytdlp_env(&mut cmd);
     hide_window(&mut cmd);
 
     let output = cmd
@@ -854,25 +856,34 @@ fn ffmpeg_location_dir(ffmpeg: Option<&Path>) -> Option<&Path> {
         .filter(|dir| !dir.as_os_str().is_empty())
 }
 
+fn escape_ytdlp_template_literal(raw: &str) -> String {
+    raw.replace('%', "%%")
+}
+
 fn ytdlp_output_target(out_path: &Path, output_format: OutputFormat) -> PathBuf {
+    let escaped = escape_ytdlp_template_literal(&out_path.to_string_lossy());
+    let escaped_path = PathBuf::from(escaped);
     if output_format.is_audio_only() {
-        out_path.with_extension("%(ext)s")
+        escaped_path.with_extension("%(ext)s")
     } else {
-        out_path.to_path_buf()
+        escaped_path
     }
 }
 
 fn ytdlp_relative_output_target(out_path: &Path, output_format: OutputFormat) -> Option<(PathBuf, std::ffi::OsString)> {
     let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty())?.to_path_buf();
-    let target = if output_format.is_audio_only() {
-        let stem = out_path.file_stem()?;
-        let mut s = stem.to_os_string();
-        s.push(".%(ext)s");
-        s
+    let rel = if output_format.is_audio_only() {
+        let stem = escape_ytdlp_template_literal(&out_path.file_stem()?.to_string_lossy());
+        format!("{stem}.%(ext)s")
     } else {
-        out_path.file_name()?.to_os_string()
+        escape_ytdlp_template_literal(&out_path.file_name()?.to_string_lossy())
     };
-    Some((parent, target))
+    let safe_rel = if rel.starts_with('-') {
+        format!("./{rel}")
+    } else {
+        rel
+    };
+    Some((parent, std::ffi::OsString::from(safe_rel)))
 }
 
 #[cfg(test)]
@@ -1084,6 +1095,65 @@ pub fn is_ffmpeg_section_http_error(error: &str) -> bool {
             && (lower.contains("403 forbidden") || lower.contains("http error 403")))
 }
 
+pub fn is_ytdlp_path_errno22_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("errno 22")
+        || lower.contains("invalid argument")
+        || lower.contains("file name too long")
+        || lower.contains("errno 36")
+        || lower.contains("unable to open for writing")
+}
+
+fn move_file_replace(src: &Path, dst: &Path) -> Result<(), String> {
+    if src == dst {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create destination folder: {e}"))?;
+    }
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    if dst.exists() {
+        let _ = std::fs::remove_file(dst);
+        if std::fs::rename(src, dst).is_ok() {
+            return Ok(());
+        }
+    }
+    std::fs::copy(src, dst).map_err(|e| format!("Could not move downloaded file: {e}"))?;
+    let _ = std::fs::remove_file(src);
+    Ok(())
+}
+
+fn relocate_staged_ytdlp_output(
+    staged: &Path,
+    final_out: &Path,
+    move_subtitles: bool,
+) -> Result<(), String> {
+    move_file_replace(staged, final_out)?;
+    if move_subtitles {
+        if let (Some(final_parent), Some(final_stem)) = (final_out.parent(), final_out.file_stem())
+        {
+            let staged_stem = staged.file_stem().map(|s| s.to_string_lossy().into_owned());
+            for sub in collect_sidecar_subtitles(staged) {
+                if let (Some(sub_name), Some(st_stem)) =
+                    (sub.file_name().and_then(|n| n.to_str()), staged_stem.as_deref())
+                {
+                    let prefix = format!("{st_stem}.");
+                    if let Some(suffix) = sub_name.strip_prefix(&prefix) {
+                        let mut dst_name = final_stem.to_os_string();
+                        dst_name.push(".");
+                        dst_name.push(suffix);
+                        let _ = move_file_replace(&sub, &final_parent.join(dst_name));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn is_retryable_ytdlp_error(error: &str) -> bool {
     if is_ffmpeg_section_http_error(error) {
         return true;
@@ -1290,10 +1360,23 @@ pub fn download_ytdlp(
     let last_bytes = Arc::new(Mutex::new(0u64));
     let active_clip = clip.filter(|c| c.is_active());
     let mut fallback_local_trim = false;
+    let mut fallback_safe_filename = false;
     let full_temp_path = if let Some(pdir) = partial_dir {
         pdir.join(format!("clip-full.{}", output_format.extension()))
     } else {
         out_path.with_extension(format!("clipfull.{}", output_format.extension()))
+    };
+    let safe_temp_path = if let Some(pdir) = partial_dir {
+        pdir.join(format!("download.{}", output_format.extension()))
+    } else {
+        out_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(
+                ".intclip-dl-{}.{}",
+                std::process::id(),
+                output_format.extension()
+            ))
     };
 
     for attempt in 0..MAX_YTDLP_TRANSIENT_ATTEMPTS {
@@ -1304,6 +1387,8 @@ pub fn download_ytdlp(
         };
         let effective_out = if fallback_local_trim {
             full_temp_path.as_path()
+        } else if fallback_safe_filename {
+            safe_temp_path.as_path()
         } else {
             out_path
         };
@@ -1335,6 +1420,7 @@ pub fn download_ytdlp(
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        configure_ytdlp_env(&mut cmd);
         hide_window(&mut cmd);
 
         let mut child = cmd
@@ -1382,6 +1468,7 @@ pub fn download_ytdlp(
                 }
                 let _ = std::fs::remove_file(out_path);
                 let _ = std::fs::remove_file(&full_temp_path);
+                let _ = std::fs::remove_file(&safe_temp_path);
                 if let Some(pdir) = partial_dir {
                     let _ = std::fs::remove_dir_all(pdir);
                 }
@@ -1418,6 +1505,7 @@ pub fn download_ytdlp(
         if cancel.load(Ordering::Relaxed) {
             let _ = std::fs::remove_file(out_path);
             let _ = std::fs::remove_file(&full_temp_path);
+            let _ = std::fs::remove_file(&safe_temp_path);
             if let Some(pdir) = partial_dir {
                 let _ = std::fs::remove_dir_all(pdir);
             }
@@ -1438,12 +1526,20 @@ pub fn download_ytdlp(
             fallback_local_trim = true;
             continue;
         }
+        if !fallback_local_trim
+            && !fallback_safe_filename
+            && is_ytdlp_path_errno22_error(&stderr_text)
+        {
+            fallback_safe_filename = true;
+            continue;
+        }
         if attempt + 1 < MAX_YTDLP_TRANSIENT_ATTEMPTS && is_retryable_ytdlp_error(&cleaned) {
             let backoff = Duration::from_secs(if attempt == 0 { 2 } else { 5 });
             if let Err(stop_err) = sleep_interruptible(backoff, cancel, pause) {
                 if stop_err == WebDownloadError::Cancelled {
                     let _ = std::fs::remove_file(out_path);
                     let _ = std::fs::remove_file(&full_temp_path);
+                    let _ = std::fs::remove_file(&safe_temp_path);
                     if let Some(pdir) = partial_dir {
                         let _ = std::fs::remove_dir_all(pdir);
                     }
@@ -1454,6 +1550,10 @@ pub fn download_ytdlp(
         }
         return Err(WebDownloadError::Failed(cleaned));
     }
+
+    let has_sidecar_subs = effective_subs
+        .as_ref()
+        .is_some_and(|s| matches!(s.mode, SubtitleMode::SidecarVtt | SubtitleMode::SidecarSrt));
 
     if fallback_local_trim
         && let Some(clip_range) = active_clip
@@ -1477,6 +1577,9 @@ pub fn download_ytdlp(
         )
         .map_err(WebDownloadError::Failed)?;
         let _ = std::fs::remove_file(&full_temp_path);
+    } else if fallback_safe_filename {
+        relocate_staged_ytdlp_output(&safe_temp_path, out_path, has_sidecar_subs)
+            .map_err(WebDownloadError::Failed)?;
     }
 
     let size_bytes = std::fs::metadata(out_path)
@@ -1486,10 +1589,7 @@ pub fn download_ytdlp(
         let _ = std::fs::remove_dir_all(pdir);
     }
     let downloaded_bytes = (*last_bytes.lock().unwrap()).max(size_bytes);
-    let subtitle_files = if effective_subs
-        .as_ref()
-        .is_some_and(|s| matches!(s.mode, SubtitleMode::SidecarVtt | SubtitleMode::SidecarSrt))
-    {
+    let subtitle_files = if has_sidecar_subs {
         collect_sidecar_subtitles(out_path)
     } else {
         Vec::new()
@@ -1575,6 +1675,11 @@ fn apply_proxy_arg(
         cmd.arg("--proxy").arg("");
     }
     Ok(())
+}
+
+fn configure_ytdlp_env(cmd: &mut Command) {
+    cmd.env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8:replace");
 }
 
 fn hide_window(cmd: &mut Command) {
@@ -2854,5 +2959,57 @@ mod tests {
         assert!(!without_ffmpeg.contains(&"--embed-metadata".into()));
         assert!(!without_ffmpeg.contains(&"--embed-thumbnail".into()));
         assert!(!without_ffmpeg.contains(&"--embed-chapters".into()));
+    }
+
+    #[test]
+    fn ytdlp_output_target_escapes_percent_and_leading_dash() {
+        let pct = PathBuf::from(r"C:\Downloads\100% Real.mp4");
+        assert_eq!(
+            ytdlp_output_target(&pct, OutputFormat::Mp4),
+            PathBuf::from(r"C:\Downloads\100%% Real.mp4")
+        );
+        let (dir, rel_mp4) = ytdlp_relative_output_target(&pct, OutputFormat::Mp4).unwrap();
+        assert_eq!(dir, PathBuf::from(r"C:\Downloads"));
+        assert_eq!(rel_mp4, "100%% Real.mp4");
+
+        let dash_audio = PathBuf::from(r"C:\Downloads\-leading 50%.m4a");
+        let (_, rel_audio) = ytdlp_relative_output_target(&dash_audio, OutputFormat::M4a).unwrap();
+        assert_eq!(rel_audio, "./-leading 50%%.%(ext)s");
+    }
+
+    #[test]
+    fn ytdlp_errno22_detection_and_staged_output_relocation() {
+        assert!(is_ytdlp_path_errno22_error(
+            "ERROR: Unable to download video: [Errno 22] Invalid argument"
+        ));
+        assert!(!is_ytdlp_path_errno22_error(
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        ));
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("intclip-ytdlp-relocate-{nanos}"));
+        let stage_dir = root.join("partial");
+        let out_dir = root.join("out");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+
+        let staged_mp4 = stage_dir.join("download.mp4");
+        let staged_sub = stage_dir.join("download.en.srt");
+        std::fs::write(&staged_mp4, b"video-bytes").unwrap();
+        std::fs::write(&staged_sub, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
+
+        let final_mp4 = out_dir.join("Asmongold's $100K AI Game Jam — Avoid These 6 Mistakes.mp4");
+        relocate_staged_ytdlp_output(&staged_mp4, &final_mp4, true).unwrap();
+
+        assert!(final_mp4.is_file());
+        assert_eq!(std::fs::read(&final_mp4).unwrap(), b"video-bytes");
+        assert!(out_dir
+            .join("Asmongold's $100K AI Game Jam — Avoid These 6 Mistakes.en.srt")
+            .is_file());
+        assert!(!staged_mp4.exists());
+        assert!(!staged_sub.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

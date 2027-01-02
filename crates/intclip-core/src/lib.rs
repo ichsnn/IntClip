@@ -300,10 +300,18 @@ fn is_windows_reserved_name(stem: &str) -> bool {
     )
 }
 
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+    )
+}
+
 pub fn sanitize_filename_stem(raw: &str) -> String {
     let stripped = strip_known_media_ext(raw.trim());
     let replaced: String = stripped
         .chars()
+        .filter(|c| !is_invisible_format_char(*c))
         .map(|c| {
             if c.is_control() || "<>:\"/\\|?*".contains(c) {
                 '_'
@@ -1574,6 +1582,10 @@ mod tests {
         assert_eq!(sanitize_filename_stem("   "), "hls-video");
         let long = "a".repeat(140);
         assert_eq!(sanitize_filename_stem(&long).chars().count(), 100);
+        assert_eq!(
+            sanitize_filename_stem("Asmongold's \u{200B}$100K\u{FEFF} AI Game Jam — Avoid\u{200E} These 6 Mistakes.mp4"),
+            "Asmongold's $100K AI Game Jam — Avoid These 6 Mistakes"
+        );
     }
 
     #[test]
