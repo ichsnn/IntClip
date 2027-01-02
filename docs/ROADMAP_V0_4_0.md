@@ -106,9 +106,9 @@ Unlock multi-language audio tracks and local post-processing on completed downlo
   - Support direct HTTP/HTTPS media downloads via parallel HTTP Range connections.
 
 ### Verification Checklist
-- [ ] Unit and integration tests for multi-audio `AudioRendition` selection and MP4 multi-track muxing verified via `ffprobe`.
-- [ ] Integration tests verifying local **Extract Audio** and **Quick Re-trim** produce valid outputs without network requests.
-- [ ] Verify cover art / metadata embedding skips cleanly when FFmpeg is unavailable and surfaces clear UI guidance.
+- [x] Unit and integration tests for multi-audio `AudioRendition` selection and MP4 multi-track muxing verified via `ffprobe`.
+- [x] Integration tests verifying local **Extract Audio** and **Quick Re-trim** produce valid outputs without network requests.
+- [x] Verify cover art / metadata embedding skips cleanly when FFmpeg is unavailable and surfaces clear UI guidance.
 
 ---
 

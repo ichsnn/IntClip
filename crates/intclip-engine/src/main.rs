@@ -1,4 +1,7 @@
+#![recursion_limit = "256"]
+
 mod direct;
+mod postprocess;
 mod web;
 
 use intclip_core::{
@@ -6,9 +9,10 @@ use intclip_core::{
     DEFAULT_MAX_CONCURRENT_JOBS, DEFAULT_SPEED_LIMIT_KBPS, FifoQueue, MAX_MAX_CONCURRENT_JOBS,
     MAX_SPEED_LIMIT_KBPS, MIN_MAX_CONCURRENT_JOBS, NetworkRoute, OperationContext, OutputFormat,
     RoutingConfig, SourceAdapter, SubtitleMode, SubtitleOptions, is_valid_filename_template,
-    is_valid_group_id, normalize_group_source, normalize_subtitle_languages, normalized_url_hash,
-    render_filename_template_with_clip, sanitize_filename_stem, sanitize_group_title,
-    sanitize_subfolder_name, unique_output_path, validate_output_dir_override,
+    is_valid_group_id, normalize_audio_track_ids, normalize_group_source,
+    normalize_subtitle_languages, normalized_url_hash, render_filename_template_with_clip,
+    sanitize_filename_stem, sanitize_group_title, sanitize_subfolder_name, unique_output_path,
+    validate_output_dir_override,
 };
 use intclip_hls::{DownloadRequest, HlsAdapter, HostRateController};
 use reqwest::blocking::Client;
@@ -82,6 +86,8 @@ struct StoredEngineConfig {
     audio_subfolders: bool,
     #[serde(default = "default_audio_subfolder_name")]
     audio_subfolder_name: String,
+    #[serde(default)]
+    embed_metadata: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +101,7 @@ struct EngineSettings {
     group_subfolders: bool,
     audio_subfolders: bool,
     audio_subfolder_name: String,
+    embed_metadata: bool,
 }
 
 #[derive(Clone)]
@@ -222,6 +229,8 @@ struct DownloadParams {
     prior_elapsed_ms: u64,
     clip: Option<ClipRange>,
     subtitles: Option<SubtitleOptions>,
+    audio_track_ids: Vec<String>,
+    embed_metadata: bool,
 }
 
 struct PendingTask {
@@ -566,7 +575,8 @@ impl App {
             "proxyAuthConfigured": self.has_proxy_auth(),
             "groupSubfolders": s.group_subfolders,
             "audioSubfolders": s.audio_subfolders,
-            "audioSubfolderName": s.audio_subfolder_name
+            "audioSubfolderName": s.audio_subfolder_name,
+            "embedMetadata": s.embed_metadata
         })
     }
 
@@ -1146,6 +1156,7 @@ fn load_engine_config(data_dir: &Path, default_output_dir: &Path) -> EngineSetti
                 } else {
                     sanitize_subfolder_name(&cfg.audio_subfolder_name)
                 },
+                embed_metadata: cfg.embed_metadata,
             }
         }
         None => EngineSettings {
@@ -1158,6 +1169,7 @@ fn load_engine_config(data_dir: &Path, default_output_dir: &Path) -> EngineSetti
             group_subfolders: true,
             audio_subfolders: false,
             audio_subfolder_name: DEFAULT_AUDIO_SUBFOLDER_NAME.to_owned(),
+            embed_metadata: false,
         },
     }
 }
@@ -1189,6 +1201,7 @@ fn save_engine_config(data_dir: &Path, settings: &EngineSettings) -> std::io::Re
         } else {
             sanitize_subfolder_name(&settings.audio_subfolder_name)
         },
+        embed_metadata: settings.embed_metadata,
     };
     let payload = serde_json::to_string(&stored)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
@@ -1482,6 +1495,16 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
                 return move_job_top(&mut stream, id, &app);
             }
         }
+        if let Some(id) = id.strip_suffix("/extract-audio") {
+            if method == "POST" {
+                return extract_audio_job(&mut stream, id, &payload, &app);
+            }
+        }
+        if let Some(id) = id.strip_suffix("/retrim") {
+            if method == "POST" {
+                return retrim_job(&mut stream, id, &payload, &app);
+            }
+        }
         if let Some(id) = id.strip_suffix("/pause") {
             if method == "POST" {
                 return pause_job(&mut stream, id, &app);
@@ -1734,6 +1757,7 @@ struct HlsInspectResult {
     selected_id: String,
     duration_secs: Option<f64>,
     subtitles: Vec<Value>,
+    audio_tracks: Vec<Value>,
     is_master: bool,
     variant_urls: Vec<String>,
 }
@@ -1749,6 +1773,7 @@ fn inspect_hls_text(
     let parsed = HlsAdapter.inspect(text, &ctx).map_err(|e| e.message())?;
     let mut duration_secs: Option<f64> = None;
     let mut subtitles: Vec<Value> = Vec::new();
+    let mut audio_tracks: Vec<Value> = Vec::new();
     let mut is_master = false;
     let mut variant_urls: Vec<String> = Vec::new();
     let mut seen_variants = HashSet::new();
@@ -1790,9 +1815,19 @@ fn inspect_hls_text(
             for q in &qualities {
                 push_variant(&q.uri);
             }
-            for audio in &audio_renditions {
+            for (idx, audio) in audio_renditions.iter().enumerate() {
                 if let Some(uri) = audio.uri.as_deref() {
                     push_variant(uri);
+                    let lang = audio.effective_lang();
+                    audio_tracks.push(json!({
+                        "id": audio.track_id(idx),
+                        "lang": lang,
+                        "label": audio.display_label(),
+                        "groupId": audio.group_id,
+                        "channels": audio.channels,
+                        "isDefault": audio.is_default,
+                        "source": "hls"
+                    }));
                 }
             }
             for sub in &subtitle_renditions {
@@ -1899,6 +1934,7 @@ fn inspect_hls_text(
         selected_id: selected,
         duration_secs,
         subtitles,
+        audio_tracks,
         is_master,
         variant_urls,
     })
@@ -1936,6 +1972,7 @@ fn qualities(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()
                 "qualities": hls.qualities,
                 "selectedId": hls.selected_id,
                 "subtitles": hls.subtitles,
+                "audioTracks": hls.audio_tracks,
                 "isMaster": hls.is_master,
                 "variantUrls": hls.variant_urls
             }))
@@ -1962,7 +1999,8 @@ fn qualities(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()
                     "title": info.title,
                     "qualities": [{ "id": "direct-source", "label": info.quality_label }],
                     "selectedId": "direct-source",
-                    "subtitles": []
+                    "subtitles": [],
+                    "audioTracks": []
                 }));
             }
         }
@@ -1981,6 +2019,7 @@ fn qualities(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()
                     "qualities": hls.qualities,
                     "selectedId": hls.selected_id,
                     "subtitles": hls.subtitles,
+                    "audioTracks": hls.audio_tracks,
                     "isMaster": hls.is_master,
                     "variantUrls": hls.variant_urls
                 }));
@@ -2001,6 +2040,7 @@ fn qualities(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()
                     "qualities": hls.qualities,
                     "selectedId": hls.selected_id,
                     "subtitles": hls.subtitles,
+                    "audioTracks": hls.audio_tracks,
                     "isMaster": hls.is_master,
                     "variantUrls": hls.variant_urls
                 }));
@@ -2036,7 +2076,8 @@ fn qualities(stream: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()
                         "durationSecs": info.duration_secs,
                         "qualities": info.qualities,
                         "selectedId": info.selected_id,
-                        "subtitles": info.subtitles
+                        "subtitles": info.subtitles,
+                        "audioTracks": info.audio_tracks
                     }));
                 }
                 Err(ytdlp_err) => try_html_or_hls(Some(ytdlp_err)),
@@ -2437,6 +2478,40 @@ fn resolve_download_source_type(
     }
 }
 
+fn resolve_effective_embed_metadata(requested: bool, ffmpeg_available: bool) -> (bool, Option<String>) {
+    if requested && !ffmpeg_available {
+        (
+            false,
+            Some(
+                "FFmpeg is not installed; skipped embedding metadata, chapters, and cover art."
+                    .to_owned(),
+            ),
+        )
+    } else {
+        (requested, None)
+    }
+}
+
+fn parse_audio_track_ids_from_payload(p: &Value) -> Result<Vec<String>, String> {
+    let Some(raw) = p.get("audioTrackIds") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = raw.as_array() else {
+        return Err("audioTrackIds must be an array of track IDs.".to_owned());
+    };
+    let mut items = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(s) = entry.as_str() else {
+            return Err("audioTrackIds entries must be strings.".to_owned());
+        };
+        items.push(s.to_owned());
+    }
+    normalize_audio_track_ids(&items)
+}
+
 fn resolve_job_output_dir(
     default_dir: &Path,
     explicit_output_dir: Option<PathBuf>,
@@ -2516,6 +2591,15 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         Err(e) => return response(stream, 400, json!({"error": e})),
     };
     let subtitles = raw_subtitles.and_then(|s| s.effective_for(output_format));
+    let audio_track_ids = match parse_audio_track_ids_from_payload(p) {
+        Ok(ids) => ids,
+        Err(e) => return response(stream, 400, json!({"error": e})),
+    };
+    let audio_track_label = p["audioTrackLabel"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     if subtitles.as_ref().is_some_and(|s| s.mode.requires_ffmpeg()) && web::find_ffmpeg().is_none() {
         return response(
             stream,
@@ -2609,6 +2693,12 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         None
     };
     let settings_snap = app.settings.read().unwrap().clone();
+    let embed_requested = p
+        .get("embedMetadata")
+        .and_then(Value::as_bool)
+        .unwrap_or(settings_snap.embed_metadata);
+    let (embed_metadata, metadata_warning) =
+        resolve_effective_embed_metadata(embed_requested, web::find_ffmpeg().is_some());
     let use_group_subfolder = p
         .get("groupSubfolder")
         .and_then(Value::as_bool)
@@ -2670,6 +2760,10 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         "subtitleLanguages": subtitles.as_ref().map(|s| s.languages.clone()).unwrap_or_default(),
         "subtitleLabel": subtitles.as_ref().and_then(SubtitleOptions::display_label),
         "subtitleFiles": [],
+        "audioTrackIds": audio_track_ids,
+        "audioTrackLabel": audio_track_label,
+        "embedMetadata": embed_metadata,
+        "metadataWarning": metadata_warning,
         "createdAt": now_ts,
         "updatedAt": now_ts,
         "startedAt": null,
@@ -2720,6 +2814,8 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
             prior_elapsed_ms: 0,
             clip,
             subtitles,
+            audio_track_ids,
+            embed_metadata,
         },
         control: RunControl::new(),
     };
@@ -2796,6 +2892,16 @@ fn prepare_retry_task_with_options(
     let date_token = utc_date_iso();
     let clip = clip_range_from_job(job);
     let subtitles = subtitle_options_from_job(job).and_then(|s| s.effective_for(output_format));
+    let audio_track_ids = job["audioTrackIds"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let embed_metadata = job["embedMetadata"].as_bool().unwrap_or(false);
     let clip_token = clip.and_then(|c| c.filename_token());
     let templated_stem = render_filename_template_with_clip(
         &template,
@@ -2912,6 +3018,8 @@ fn prepare_retry_task_with_options(
             prior_elapsed_ms,
             clip,
             subtitles,
+            audio_track_ids,
+            embed_metadata,
         },
         control: RunControl::new(),
     };
@@ -3079,6 +3187,16 @@ fn prepare_resume_task(
 
     let clip = clip_range_from_job(job);
     let subtitles = subtitle_options_from_job(job).and_then(|s| s.effective_for(output_format));
+    let audio_track_ids = job["audioTrackIds"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let embed_metadata = job["embedMetadata"].as_bool().unwrap_or(false);
     let prior_elapsed_ms = job["elapsedMs"].as_u64().unwrap_or(0);
     job["status"] = json!("queued");
     job["phase"] = json!("queued");
@@ -3116,6 +3234,8 @@ fn prepare_resume_task(
             prior_elapsed_ms,
             clip,
             subtitles,
+            audio_track_ids,
+            embed_metadata,
         },
         control: RunControl::new(),
     };
@@ -3350,6 +3470,8 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                 Some(&partial_dir),
                 params.clip.as_ref(),
                 params.subtitles.as_ref(),
+                &params.audio_track_ids,
+                params.embed_metadata,
                 &cancel,
                 &pause,
                 {
@@ -3450,6 +3572,19 @@ fn run_download(task: PendingTask, app: Arc<App>) {
                 .as_ref()
                 .map(|s| s.languages.clone())
                 .unwrap_or_default(),
+            audio_track_ids: params.audio_track_ids.clone(),
+            metadata_title: if params.embed_metadata {
+                Some(
+                    Path::new(&params.file_name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&params.file_name)
+                        .to_owned(),
+                )
+            } else {
+                None
+            },
+            cover_art_path: None,
         };
         let session_base_bytes = Arc::new(Mutex::new(None::<u64>));
         let last_phase_persist = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(5)));
@@ -3923,6 +4058,16 @@ fn apply_settings_update(a: &Arc<App>, p: &Value) -> Result<Value, (u16, String)
                     400,
                     "audioSubfolderName must be a folder name string or null.".into(),
                 ));
+            }
+        }
+    }
+
+    if let Some(raw_embed) = obj.get("embedMetadata") {
+        match raw_embed {
+            Value::Bool(val) => next.embed_metadata = *val,
+            Value::Null => next.embed_metadata = false,
+            _ => {
+                return Err((400, "embedMetadata must be a boolean or null.".into()));
             }
         }
     }
@@ -4527,6 +4672,263 @@ fn reorder_queue(s: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io::Resul
     }
 }
 
+fn resolve_completed_source_job(
+    app: &App,
+    id: &str,
+) -> Result<(Value, PathBuf), (u16, String)> {
+    let default_out = app.output_dir();
+    let job = {
+        let jobs = app.jobs.lock().unwrap();
+        let Some(j) = jobs.get(id) else {
+            return Err((404, "Job tidak ditemukan.".into()));
+        };
+        j.clone()
+    };
+    if job["status"].as_str() != Some("completed") {
+        return Err((
+            409,
+            "Only completed downloads can be processed locally.".into(),
+        ));
+    }
+    let Some(src_path) = job_output_path(&job, &default_out).filter(|p| p.is_file()) else {
+        return Err((
+            409,
+            "Source media file is missing on disk.".into(),
+        ));
+    };
+    Ok((job, src_path))
+}
+
+fn parse_optional_local_output_dir(
+    p: &Value,
+    fallback_dir: &Path,
+) -> Result<PathBuf, (u16, String)> {
+    match p.get("outputDir") {
+        None | Some(Value::Null) => Ok(fallback_dir.to_path_buf()),
+        Some(Value::String(raw)) if raw.trim().is_empty() => Ok(fallback_dir.to_path_buf()),
+        Some(Value::String(raw)) => {
+            let dir = validate_output_dir_override(raw).map_err(|msg| (400, msg))?;
+            fs::create_dir_all(&dir)
+                .map_err(|err| (400, format!("Cannot create or access outputDir folder: {err}")))?;
+            Ok(dir)
+        }
+        Some(_) => Err((400, "outputDir must be a folder path string or null.".into())),
+    }
+}
+
+fn persist_local_derived_job(
+    app: &Arc<App>,
+    src_job: &Value,
+    dst_dir: &Path,
+    file_name: &str,
+    dst_path: &Path,
+    size_bytes: u64,
+    ext: &str,
+    quality_label: &str,
+    clip: Option<ClipRange>,
+) -> Result<Value, (u16, String)> {
+    let new_id = format!("{}-{}", now_nanos(), std::process::id());
+    let now_ts = now();
+    let base_stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("clip");
+    let new_job = json!({
+        "id": new_id,
+        "schemaVersion": 1,
+        "sourceType": "local",
+        "outputFormat": ext,
+        "status": "completed",
+        "phase": "completed",
+        "progress": 100,
+        "downloadedBytes": size_bytes,
+        "totalSegments": 0,
+        "completedSegments": 0,
+        "speedBytesPerSec": 0,
+        "error": null,
+        "route": "local",
+        "egressIp": null,
+        "fileName": file_name,
+        "outputName": base_stem,
+        "outputDir": dst_dir.to_string_lossy().into_owned(),
+        "clipStartSeconds": clip.and_then(|c| c.start_seconds),
+        "clipEndSeconds": clip.and_then(|c| c.end_seconds),
+        "clipAccurate": clip.is_some_and(|c| c.accurate),
+        "clipLabel": clip.and_then(|c| c.display_label()),
+        "subtitleMode": "none",
+        "subtitleLanguages": [],
+        "subtitleFiles": [],
+        "createdAt": now_ts,
+        "updatedAt": now_ts,
+        "startedAt": now_ts,
+        "finishedAt": now_ts,
+        "output": {
+            "path": dst_path.to_string_lossy().into_owned(),
+            "sizeBytes": size_bytes
+        },
+        "fileSize": size_bytes,
+        "fileUrl": format!("/files/{new_id}"),
+        "elapsedMs": 0,
+        "qualityLabel": quality_label,
+        "groupId": src_job["groupId"].clone(),
+        "groupTitle": src_job["groupTitle"].clone(),
+        "groupSource": src_job["groupSource"].clone(),
+        "groupIndex": Value::Null,
+        "derivedFromJobId": src_job["id"].clone()
+    });
+    persist(&app.job_dir, &new_job)
+        .map_err(|_| (500, "Failed saving post-processed job metadata.".into()))?;
+    app.jobs.lock().unwrap().insert(new_id.clone(), new_job.clone());
+    release_job_reservation(app, &new_id);
+    app.notify_jobs();
+    let pub_j = public_job(&new_job, &app.output_dir());
+    Ok(pub_j)
+}
+
+fn extract_audio_job_inner(
+    app: &Arc<App>,
+    id: &str,
+    p: &Value,
+) -> Result<Value, (u16, String)> {
+    let ffmpeg = web::find_ffmpeg().ok_or_else(|| {
+        (
+            400,
+            "FFmpeg is required to extract audio locally. Open Settings -> Engine & Tools to install FFmpeg, or add it to PATH."
+                .to_owned(),
+        )
+    })?;
+    let (src_job, src_path) = resolve_completed_source_job(app, id)?;
+    let fmt = postprocess::LocalExtractFormat::parse(
+        p.get("format").and_then(Value::as_str).unwrap_or("m4a"),
+    )
+    .map_err(|e| (400, e))?;
+    let fallback_dir = src_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| app.output_dir());
+    let dst_dir = parse_optional_local_output_dir(p, &fallback_dir)?;
+    let default_stem = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("audio");
+    let raw_name = p
+        .get("outputName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_stem);
+    let stem = sanitize_filename_stem(raw_name);
+    let (file_name, _) = reserve_unique_file_name(app, &dst_dir, &stem, fmt.extension());
+    let dst_path = dst_dir.join(&file_name);
+    let size_bytes = postprocess::run_local_extract_audio(
+        &ffmpeg,
+        &src_path,
+        &dst_path,
+        fmt,
+        Some(&stem),
+    )
+    .map_err(|e| (500, e))?;
+    persist_local_derived_job(
+        app,
+        &src_job,
+        &dst_dir,
+        &file_name,
+        &dst_path,
+        size_bytes,
+        fmt.extension(),
+        fmt.label(),
+        None,
+    )
+}
+
+fn extract_audio_job(
+    s: &mut TcpStream,
+    id: &str,
+    p: &Value,
+    app: &Arc<App>,
+) -> std::io::Result<()> {
+    match extract_audio_job_inner(app, id, p) {
+        Ok(job) => response(s, 201, job),
+        Err((status, msg)) => response(s, status, json!({ "error": msg })),
+    }
+}
+
+fn retrim_job_inner(
+    app: &Arc<App>,
+    id: &str,
+    p: &Value,
+) -> Result<Value, (u16, String)> {
+    let ffmpeg = web::find_ffmpeg().ok_or_else(|| {
+        (
+            400,
+            "FFmpeg is required for local re-trimming and GIF/WebP export. Open Settings -> Engine & Tools to install FFmpeg, or add it to PATH."
+                .to_owned(),
+        )
+    })?;
+    let (src_job, src_path) = resolve_completed_source_job(app, id)?;
+    let fmt = postprocess::LocalClipFormat::parse(
+        p.get("format").and_then(Value::as_str).unwrap_or("mp4"),
+    )
+    .map_err(|e| (400, e))?;
+    let clip = parse_clip_range_from_payload(p)
+        .map_err(|e| (400, e))?
+        .unwrap_or_default();
+    let fallback_dir = src_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| app.output_dir());
+    let dst_dir = parse_optional_local_output_dir(p, &fallback_dir)?;
+    let src_stem = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("clip");
+    let default_stem = match clip.filename_token() {
+        Some(tok) => format!("{src_stem} [{tok}]"),
+        None => format!("{src_stem} [clip]"),
+    };
+    let raw_name = p
+        .get("outputName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_stem);
+    let stem = sanitize_filename_stem(raw_name);
+    let (file_name, _) = reserve_unique_file_name(app, &dst_dir, &stem, fmt.extension());
+    let dst_path = dst_dir.join(&file_name);
+    let size_bytes = postprocess::run_local_retrim_clip(
+        &ffmpeg,
+        &src_path,
+        &dst_path,
+        &clip,
+        fmt,
+        Some(&stem),
+    )
+    .map_err(|e| (400, e))?;
+    persist_local_derived_job(
+        app,
+        &src_job,
+        &dst_dir,
+        &file_name,
+        &dst_path,
+        size_bytes,
+        fmt.extension(),
+        fmt.label(),
+        Some(clip),
+    )
+}
+
+fn retrim_job(
+    s: &mut TcpStream,
+    id: &str,
+    p: &Value,
+    app: &Arc<App>,
+) -> std::io::Result<()> {
+    match retrim_job_inner(app, id, p) {
+        Ok(job) => response(s, 201, job),
+        Err((status, msg)) => response(s, status, json!({ "error": msg })),
+    }
+}
+
 fn find_duplicate_jobs(app: &App, p: &Value) -> Result<Value, (u16, String)> {
     let urls: Vec<String> = if let Some(arr) = p.get("urls").and_then(Value::as_array) {
         if arr.len() > 500 {
@@ -4830,7 +5232,14 @@ fn serve_file(s: &mut TcpStream, id: &str, a: &App) -> std::io::Result<()> {
         return response(s, 404, json!({"error":"File tidak ditemukan."}));
     };
     let name = filename.replace(['"', '\\'], "_");
-    let content_type = OutputFormat::from_file_name(filename).content_type();
+    let lower_name = filename.to_ascii_lowercase();
+    let content_type = if lower_name.ends_with(".gif") {
+        "image/gif"
+    } else if lower_name.ends_with(".webp") {
+        "image/webp"
+    } else {
+        OutputFormat::from_file_name(filename).content_type()
+    };
     let cors = current_cors_headers(false);
     write!(
         s,
@@ -5245,6 +5654,7 @@ mod tests {
             group_subfolders: false,
             audio_subfolders: false,
             audio_subfolder_name: DEFAULT_AUDIO_SUBFOLDER_NAME.to_owned(),
+            embed_metadata: false,
         };
         Arc::new(load_app(data_dir, job_dir, default_output_dir, settings, &root.join("legacy")).unwrap())
     }
@@ -5344,6 +5754,8 @@ mod tests {
                     prior_elapsed_ms: 0,
                     clip: None,
                     subtitles: None,
+                    audio_track_ids: Vec::new(),
+                    embed_metadata: false,
                 },
                 control: RunControl::new(),
             }
@@ -5713,6 +6125,8 @@ mod tests {
                     prior_elapsed_ms: 0,
                     clip: None,
                     subtitles: None,
+                    audio_track_ids: Vec::new(),
+                    embed_metadata: false,
                 },
                 control: RunControl::new(),
             };
@@ -5773,6 +6187,7 @@ mod tests {
             group_subfolders: false,
             audio_subfolders: false,
             audio_subfolder_name: DEFAULT_AUDIO_SUBFOLDER_NAME.to_owned(),
+            embed_metadata: false,
         };
         let app = Arc::new(
             load_app(portable_data.clone(), job_dir, downloads, settings, &root.join("legacy"))
@@ -6008,6 +6423,7 @@ mod tests {
                 group_subfolders: false,
                 audio_subfolders: false,
                 audio_subfolder_name: DEFAULT_AUDIO_SUBFOLDER_NAME.to_owned(),
+                embed_metadata: false,
             },
             &root,
         )
@@ -7138,6 +7554,8 @@ mod tests {
                     prior_elapsed_ms: 0,
                     clip: None,
                     subtitles: None,
+                    audio_track_ids: Vec::new(),
+                    embed_metadata: false,
                 },
                 control: RunControl::new(),
             }
@@ -7292,6 +7710,104 @@ mod tests {
 
         // Invalid outputDir override is rejected.
         assert!(validate_output_dir_override("relative/folder").is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn embed_metadata_setting_persists_and_reports_skip_when_ffmpeg_missing() {
+        let root = temp_engine_dir("embed-meta");
+        let app = test_app(&root, 2);
+
+        assert_eq!(app.settings_snapshot()["embedMetadata"], false);
+        let snap = apply_settings_update(&app, &json!({ "embedMetadata": true })).unwrap();
+        assert_eq!(snap["embedMetadata"], true);
+
+        let reloaded = load_engine_config(&app.data_dir, &app.default_output_dir);
+        assert!(reloaded.embed_metadata);
+
+        let (eff_off, warn_off) = resolve_effective_embed_metadata(true, false);
+        assert!(!eff_off);
+        assert!(warn_off.is_some());
+
+        let (eff_on, warn_on) = resolve_effective_embed_metadata(true, true);
+        assert!(eff_on);
+        assert!(warn_on.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_extract_audio_and_retrim_endpoints_create_jobs_without_network() {
+        let Some(ffmpeg) = web::find_ffmpeg() else {
+            return;
+        };
+        let root = temp_engine_dir("local-postprocess");
+        let app = test_app(&root, 2);
+        let out_dir = app.output_dir();
+        let src_mp4 = out_dir.join("sample-source.mp4");
+
+        let fixture_status = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "testsrc=size=160x120:rate=15:duration=2", "-f", "lavfi", "-i",
+                "sine=frequency=440:duration=2", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest",
+            ])
+            .arg(&src_mp4)
+            .status()
+            .unwrap();
+        assert!(fixture_status.success());
+
+        let src_id = "22222-1";
+        let src_job = json!({
+            "id": src_id,
+            "schemaVersion": 1,
+            "sourceType": "hls",
+            "outputFormat": "mp4",
+            "status": "completed",
+            "phase": "completed",
+            "progress": 100,
+            "createdAt": 1000,
+            "updatedAt": 1000,
+            "fileName": "sample-source.mp4",
+            "output": { "path": src_mp4.to_string_lossy(), "sizeBytes": fs::metadata(&src_mp4).unwrap().len() },
+            "groupId": "grp-local",
+            "groupTitle": "Local Group",
+            "groupSource": "manual"
+        });
+        persist(&app.job_dir, &src_job).unwrap();
+        app.jobs.lock().unwrap().insert(src_id.to_owned(), src_job);
+
+        let seq_before = app.events.current();
+        let m4a_job = extract_audio_job_inner(&app, src_id, &json!({ "format": "m4a" })).unwrap();
+        assert_eq!(m4a_job["sourceType"], "local");
+        assert_eq!(m4a_job["outputFormat"], "m4a");
+        assert_eq!(m4a_job["fileAvailable"], true);
+        assert_eq!(m4a_job["groupId"], "grp-local");
+        assert!(Path::new(m4a_job["output"]["path"].as_str().unwrap()).is_file());
+        assert!(app.events.current() > seq_before);
+
+        let gif_job = retrim_job_inner(
+            &app,
+            src_id,
+            &json!({
+                "format": "gif",
+                "clipStartSeconds": 0.2,
+                "clipEndSeconds": 1.2
+            }),
+        )
+        .unwrap();
+        assert_eq!(gif_job["sourceType"], "local");
+        assert_eq!(gif_job["outputFormat"], "gif");
+        assert_eq!(gif_job["fileAvailable"], true);
+        assert!(Path::new(gif_job["output"]["path"].as_str().unwrap()).is_file());
+
+        // Missing source job returns 404.
+        assert_eq!(
+            extract_audio_job_inner(&app, "99999-missing", &json!({})).unwrap_err().0,
+            404
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

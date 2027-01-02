@@ -98,6 +98,9 @@ fn download_request(playlist_url: String, output_dir: std::path::PathBuf) -> Dow
         clip_accurate: false,
         subtitle_mode: SubtitleMode::None,
         subtitle_languages: Vec::new(),
+        audio_track_ids: Vec::new(),
+        metadata_title: None,
+        cover_art_path: None,
     }
 }
 
@@ -1031,6 +1034,9 @@ fn remuxes_hls_with_explicit_managed_ffmpeg_path() {
         clip_accurate: false,
         subtitle_mode: SubtitleMode::None,
         subtitle_languages: Vec::new(),
+        audio_track_ids: Vec::new(),
+        metadata_title: None,
+        cover_art_path: None,
     };
     let result = HlsAdapter
         .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1236,6 +1242,9 @@ fn exports_audio_only_m4a_skipping_video_segments() {
         clip_accurate: false,
         subtitle_mode: SubtitleMode::None,
         subtitle_languages: Vec::new(),
+        audio_track_ids: Vec::new(),
+        metadata_title: None,
+        cover_art_path: None,
     };
     let result = HlsAdapter
         .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1280,6 +1289,9 @@ fn exports_audio_only_mp3_via_ffmpeg_transcode() {
         clip_accurate: false,
         subtitle_mode: SubtitleMode::None,
         subtitle_languages: Vec::new(),
+        audio_track_ids: Vec::new(),
+        metadata_title: None,
+        cover_art_path: None,
     };
     let result = HlsAdapter
         .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1372,6 +1384,9 @@ fn pause_mid_download_and_resume_skips_completed_segments_and_remuxes_mp4() {
         clip_accurate: false,
         subtitle_mode: SubtitleMode::None,
         subtitle_languages: Vec::new(),
+        audio_track_ids: Vec::new(),
+        metadata_title: None,
+        cover_art_path: None,
     };
     let mut ctx = direct_context();
     ctx.concurrency = 1;
@@ -1481,6 +1496,9 @@ fn resume_redownloads_truncated_or_missing_segment_file() {
         clip_accurate: false,
         subtitle_mode: SubtitleMode::None,
         subtitle_languages: Vec::new(),
+        audio_track_ids: Vec::new(),
+        metadata_title: None,
+        cover_art_path: None,
     };
     let mut ctx = direct_context();
     ctx.concurrency = 1;
@@ -1638,6 +1656,9 @@ fn clip_trim_fetches_only_overlapping_segments_and_matches_duration() {
         clip_accurate: false,
         subtitle_mode: SubtitleMode::None,
         subtitle_languages: Vec::new(),
+        audio_track_ids: Vec::new(),
+        metadata_title: None,
+        cover_art_path: None,
     };
     let fast_res = HlsAdapter
         .download_to(
@@ -1676,6 +1697,9 @@ fn clip_trim_fetches_only_overlapping_segments_and_matches_duration() {
         clip_accurate: true,
         subtitle_mode: SubtitleMode::None,
         subtitle_languages: Vec::new(),
+        audio_track_ids: Vec::new(),
+        metadata_title: None,
+        cover_art_path: None,
     };
     let acc_res = HlsAdapter
         .download_to(
@@ -1730,6 +1754,9 @@ fn clip_trim_audio_only_m4a_and_mp3_produces_trimmed_audio() {
             clip_accurate: false,
             subtitle_mode: SubtitleMode::None,
             subtitle_languages: Vec::new(),
+        audio_track_ids: Vec::new(),
+        metadata_title: None,
+        cover_art_path: None,
         };
         let res = HlsAdapter
             .download_to(
@@ -1799,6 +1826,9 @@ fn downloads_bmp_disguised_hls_segments_and_remuxes_playable_mp4() {
         clip_accurate: false,
         subtitle_mode: SubtitleMode::None,
         subtitle_languages: Vec::new(),
+        audio_track_ids: Vec::new(),
+        metadata_title: None,
+        cover_art_path: None,
     };
     let result = HlsAdapter
         .download_to(
@@ -1846,6 +1876,9 @@ fn download_reports_merging_and_remuxing_phases() {
         clip_accurate: false,
         subtitle_mode: SubtitleMode::None,
         subtitle_languages: Vec::new(),
+        audio_track_ids: Vec::new(),
+        metadata_title: None,
+        cover_art_path: None,
     };
     let events = Arc::new(Mutex::new(Vec::<(intclip_hls::HlsPhase, u8)>::new()));
     let events_cb = Arc::clone(&events);
@@ -1934,6 +1967,9 @@ media.m3u8
         clip_accurate: false,
         subtitle_mode: SubtitleMode::SidecarVtt,
         subtitle_languages: vec!["en".into()],
+        audio_track_ids: Vec::new(),
+        metadata_title: None,
+        cover_art_path: None,
     };
     assert!(HlsAdapter
         .download_to(&proxy_req, &bad_proxy_ctx, &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1955,6 +1991,9 @@ media.m3u8
         clip_accurate: false,
         subtitle_mode: SubtitleMode::SidecarVtt,
         subtitle_languages: vec!["en".into(), "id".into()],
+        audio_track_ids: Vec::new(),
+        metadata_title: None,
+        cover_art_path: None,
     };
     let vtt_res = HlsAdapter
         .download_to(&vtt_req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -1982,6 +2021,9 @@ media.m3u8
         clip_accurate: false,
         subtitle_mode: SubtitleMode::SidecarSrt,
         subtitle_languages: vec!["en".into()],
+        audio_track_ids: Vec::new(),
+        metadata_title: None,
+        cover_art_path: None,
     };
     let srt_res = HlsAdapter
         .download_to(&srt_req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -2006,6 +2048,9 @@ media.m3u8
         clip_accurate: false,
         subtitle_mode: SubtitleMode::EmbedMp4,
         subtitle_languages: vec!["en".into(), "id".into()],
+        audio_track_ids: Vec::new(),
+        metadata_title: None,
+        cover_art_path: None,
     };
     let embed_res = HlsAdapter
         .download_to(&embed_req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -2052,6 +2097,9 @@ media.m3u8
         clip_accurate: false,
         subtitle_mode: SubtitleMode::SidecarVtt,
         subtitle_languages: vec!["en".into(), "id".into()],
+        audio_track_ids: Vec::new(),
+        metadata_title: None,
+        cover_art_path: None,
     };
     let audio_res = HlsAdapter
         .download_to(&audio_req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
@@ -2487,6 +2535,113 @@ fn failed_download_preserves_checkpoint_and_retry_resumes_from_failed_segment() 
     );
     assert_eq!(hits.lock().unwrap().get("/seg2.ts").copied(), Some(1));
     assert!(!partial_dir.exists(), "partial_dir must be cleaned up after completion");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn multi_audio_renditions_mux_multiple_language_tracks_into_mp4() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let root = output_dir();
+    let fixture_dir = root.join("fixture");
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+
+    // Generate a 1.5s video-only TS segment and two distinct audio-only TS segments.
+    let vid_ts = fixture_dir.join("vid.ts");
+    let aud_en_ts = fixture_dir.join("aud_en.ts");
+    let aud_ja_ts = fixture_dir.join("aud_ja.ts");
+    for (out, args) in [
+        (
+            &vid_ts,
+            vec![
+                "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "testsrc=size=160x120:rate=15:duration=1.5", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-f", "mpegts",
+            ],
+        ),
+        (
+            &aud_en_ts,
+            vec![
+                "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "sine=frequency=440:duration=1.5", "-c:a", "aac", "-f", "mpegts",
+            ],
+        ),
+        (
+            &aud_ja_ts,
+            vec![
+                "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "sine=frequency=880:duration=1.5", "-c:a", "aac", "-f", "mpegts",
+            ],
+        ),
+    ] {
+        let status = Command::new("ffmpeg").args(&args).arg(out).status().unwrap();
+        assert!(status.success(), "ffmpeg failed generating fixture {}", out.display());
+    }
+
+    let master_m3u8 = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,URI=\"/aud_en.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Japanese\",LANGUAGE=\"ja\",DEFAULT=NO,AUTOSELECT=YES,URI=\"/aud_ja.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=160x120,AUDIO=\"aud\"
+/video.m3u8
+";
+    let video_m3u8 = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.500,\n/vid.ts\n#EXT-X-ENDLIST\n";
+    let aud_en_m3u8 = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.500,\n/aud_en.ts\n#EXT-X-ENDLIST\n";
+    let aud_ja_m3u8 = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.500,\n/aud_ja.ts\n#EXT-X-ENDLIST\n";
+
+    let mut routes = HashMap::new();
+    routes.insert("/master.m3u8".into(), ("application/vnd.apple.mpegurl", master_m3u8.as_bytes().to_vec()));
+    routes.insert("/video.m3u8".into(), ("application/vnd.apple.mpegurl", video_m3u8.as_bytes().to_vec()));
+    routes.insert("/aud_en.m3u8".into(), ("application/vnd.apple.mpegurl", aud_en_m3u8.as_bytes().to_vec()));
+    routes.insert("/aud_ja.m3u8".into(), ("application/vnd.apple.mpegurl", aud_ja_m3u8.as_bytes().to_vec()));
+    routes.insert("/vid.ts".into(), ("video/mp2t", std::fs::read(&vid_ts).unwrap()));
+    routes.insert("/aud_en.ts".into(), ("video/mp2t", std::fs::read(&aud_en_ts).unwrap()));
+    routes.insert("/aud_ja.ts".into(), ("video/mp2t", std::fs::read(&aud_ja_ts).unwrap()));
+
+    let (base_url, _hits, stop, server) = serve_counting_routes(routes);
+    let req = DownloadRequest {
+        playlist_url: format!("{base_url}/master.m3u8"),
+        output_dir: root.join("out"),
+        file_name: "dual-audio.mp4".into(),
+        selected_quality_id: None,
+        ffmpeg_path: None,
+        speed_limit_kbps: 0,
+        partial_dir: None,
+        clip_start_seconds: None,
+        clip_end_seconds: None,
+        clip_accurate: false,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_languages: Vec::new(),
+        audio_track_ids: vec!["aud-0-en".into(), "aud-1-ja".into()],
+        metadata_title: Some("Dual Audio Sample".into()),
+        cover_art_path: None,
+    };
+    let result = HlsAdapter
+        .download_to(&req, &direct_context(), &AtomicBool::new(false), Arc::new(|_, _| {}))
+        .unwrap();
+    assert_playable_mp4(&result.path, true);
+
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v", "error", "-show_entries", "stream=codec_type:stream_tags=language,title",
+            "-of", "json",
+        ])
+        .arg(&result.path)
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let streams = parsed["streams"].as_array().unwrap();
+    let audio_streams: Vec<_> = streams.iter().filter(|s| s["codec_type"] == "audio").collect();
+    assert_eq!(audio_streams.len(), 2, "expected 2 audio tracks in MP4");
+    assert_eq!(audio_streams[0]["tags"]["language"], "eng");
+    assert_eq!(audio_streams[0]["tags"]["title"], "English");
+    assert_eq!(audio_streams[1]["tags"]["language"], "jpn");
+    assert_eq!(audio_streams[1]["tags"]["title"], "Japanese");
 
     stop.store(true, Ordering::Relaxed);
     let _ = server.join();

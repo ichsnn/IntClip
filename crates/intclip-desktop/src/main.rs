@@ -1574,6 +1574,8 @@ fn allowed_route(method: &str, path: &str) -> bool {
                     .or_else(|| rest.strip_suffix("/pause"))
                     .or_else(|| rest.strip_suffix("/resume"))
                     .or_else(|| rest.strip_suffix("/move-top"))
+                    .or_else(|| rest.strip_suffix("/extract-audio"))
+                    .or_else(|| rest.strip_suffix("/retrim"))
             })
             .is_some_and(valid_id),
         _ => false,
@@ -1605,6 +1607,7 @@ fn request_timeout_for(url: &str) -> Duration {
     match path.as_str() {
         "/playlist" => Duration::from_secs(120),
         "/qualities" => Duration::from_secs(60),
+        p if p.ends_with("/extract-audio") || p.ends_with("/retrim") => Duration::from_secs(120),
         _ => Duration::from_secs(30),
     }
 }
@@ -4163,5 +4166,21 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
         assert!(allowed_route("POST", "/queue/reorder"));
         assert!(!allowed_route("GET", "/queue/reorder"));
         assert!(!allowed_route("POST", "/jobs/../evil/move-top"));
+    }
+
+    #[test]
+    fn allowed_route_and_timeout_permit_local_postprocess_actions() {
+        assert!(allowed_route("POST", "/jobs/12345-abc/extract-audio"));
+        assert!(allowed_route("POST", "/jobs/12345-abc/retrim"));
+        assert!(!allowed_route("GET", "/jobs/12345-abc/extract-audio"));
+        assert!(!allowed_route("POST", "/jobs/../evil/retrim"));
+        assert_eq!(
+            request_timeout_for("http://127.0.0.1:8787/jobs/12345-abc/extract-audio"),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            request_timeout_for("http://127.0.0.1:8787/jobs/12345-abc/retrim"),
+            Duration::from_secs(120)
+        );
     }
 }

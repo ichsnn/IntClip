@@ -759,6 +759,56 @@ body.is-dragging-jobs .group-row:not(.drop-target) {
   color: var(--accent);
   background: rgba(56, 189, 248, .12);
 }
+.detail-local-tools {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.detail-local-tools-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dim);
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+.detail-local-tools-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.postprocess-dialog {
+  width: min(440px, calc(100vw - 32px));
+  padding: 18px 20px;
+  border-radius: 14px;
+  border: 1px solid var(--line-hi);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, .6);
+}
+.postprocess-dialog::backdrop {
+  background: rgba(5, 7, 11, .68);
+  backdrop-filter: blur(4px);
+}
+.postprocess-dialog .dialog-sub {
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.postprocess-dialog .form-field {
+  margin-bottom: 10px;
+}
+.postprocess-dialog .controls {
+  margin-top: 14px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
 .drag-ghost {
   position: fixed;
   left: 0;

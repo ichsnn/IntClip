@@ -145,6 +145,33 @@ pub fn normalize_subtitle_languages(raw: &[String]) -> Result<Vec<String>, Strin
     Ok(out)
 }
 
+/// Validates and deduplicates requested audio track IDs or language codes.
+pub fn normalize_audio_track_ids(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 80
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        {
+            return Err(format!("Invalid audio track identifier: {trimmed}."));
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_owned());
+            if out.len() > 16 {
+                return Err("Too many audio tracks selected (max 16).".to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn to_iso639_2_language(lang: &str) -> String {
     let primary = lang
         .trim()
@@ -2023,5 +2050,23 @@ mod tests {
         assert!(validate_output_dir_override("bad\npath").is_err());
         let parent_dir = valid.join("..").join("escape");
         assert!(validate_output_dir_override(&parent_dir.to_string_lossy()).is_err());
+    }
+
+    #[test]
+    fn normalize_audio_track_ids_validates_dedups_and_rejects_bad_chars() {
+        let res = normalize_audio_track_ids(&[
+            "  aud-0-en  ".into(),
+            "".into(),
+            "AUD-0-EN".into(),
+            "251".into(),
+            "ja:main_1.0".into(),
+        ])
+        .unwrap();
+        assert_eq!(res, vec!["aud-0-en", "251", "ja:main_1.0"]);
+
+        assert!(normalize_audio_track_ids(&["bad/id".into()]).is_err());
+        assert!(normalize_audio_track_ids(&["x".repeat(81)]).is_err());
+        let too_many: Vec<String> = (0..17).map(|i| format!("t-{i}")).collect();
+        assert!(normalize_audio_track_ids(&too_many).is_err());
     }
 }

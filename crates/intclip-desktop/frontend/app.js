@@ -51,6 +51,8 @@ let filenameTemplate = "{title}";
 let groupSubfolders = true;
 let audioSubfolders = false;
 let audioSubfolderName = "Audio";
+let embedMetadata = false;
+let postprocessJobId = null;
 let partialCacheBytes = 0;
 let partialCacheCount = 0;
 let addMode = "single";
@@ -1007,6 +1009,8 @@ function renderSelection() {
     ...(isQueued && Number.isFinite(job.queuePosition)
       ? [["Queue", job.queuePosition === 1 ? "#1 (Next)" : `#${job.queuePosition}`]]
       : []),
+    ...(job.audioTrackLabel ? [["Audio", job.audioTrackLabel]] : []),
+    ...(job.metadataWarning ? [["Metadata", job.metadataWarning]] : []),
     ...(job.clipLabel ? [["Clip", job.clipAccurate ? `${job.clipLabel} (exact)` : job.clipLabel]] : []),
     ...(job.subtitleLabel || job.subtitleLanguages?.length ? [[
       "Subtitles",
@@ -1036,6 +1040,42 @@ function renderSelection() {
   byId("show-folder").hidden = !job.fileAvailable;
   byId("detail-delete").hidden = isActive;
   byId("cancel-job").hidden = !(isActive || paused);
+
+  const localTools = byId("detail-local-tools");
+  const extractBtn = byId("detail-extract-audio");
+  const retrimBtn = byId("detail-retrim");
+  const localNote = byId("detail-local-ffmpeg-note");
+  if (localTools) {
+    const canLocal = job.status === "completed" && job.fileAvailable;
+    localTools.hidden = !canLocal;
+    if (canLocal) {
+      const noFfmpeg = ffmpegAvailable === false;
+      const isAnim = /\.(gif|webp)$/i.test(job.fileName || "") || ["gif", "webp"].includes(job.outputFormat);
+      if (extractBtn) {
+        extractBtn.disabled = noFfmpeg || isAudio || isAnim;
+        setTooltip(
+          extractBtn,
+          noFfmpeg
+            ? "Install FFmpeg in Settings → Engine & Tools first"
+            : isAudio || isAnim
+              ? "Audio extraction applies to video files"
+              : "Extract M4A or MP3 audio locally without re-downloading"
+        );
+      }
+      if (retrimBtn) {
+        retrimBtn.disabled = noFfmpeg || isAnim;
+        setTooltip(
+          retrimBtn,
+          noFfmpeg
+            ? "Install FFmpeg in Settings → Engine & Tools first"
+            : isAnim
+              ? "Source is already an animated clip"
+              : "Trim a clip or export GIF / WebP locally without re-downloading"
+        );
+      }
+      if (localNote) localNote.hidden = !noFfmpeg;
+    }
+  }
 }
 
 function ensureJobRow(job) {
@@ -2137,6 +2177,9 @@ function applyEngineSettingsSnapshot(data) {
   if (typeof data.audioSubfolderName === "string" && data.audioSubfolderName.trim()) {
     audioSubfolderName = data.audioSubfolderName.trim();
   }
+  if (typeof data.embedMetadata === "boolean") {
+    embedMetadata = data.embedMetadata;
+  }
   if (typeof data.partialCacheBytes === "number" && Number.isFinite(data.partialCacheBytes)) {
     partialCacheBytes = Math.max(0, Math.round(data.partialCacheBytes));
   }
@@ -2203,6 +2246,21 @@ function setGroupSubfolderFeedback(text, variant) {
 
 function setAudioSubfolderFeedback(text, variant) {
   const el = byId("setting-audio-subfolder-feedback");
+  if (!el) return;
+  if (!text) {
+    el.hidden = true;
+    el.textContent = "";
+    el.classList.remove("ok", "error");
+    return;
+  }
+  el.textContent = text;
+  el.classList.remove("ok", "error");
+  if (variant) el.classList.add(variant);
+  el.hidden = false;
+}
+
+function setEmbedMetadataFeedback(text, variant) {
+  const el = byId("setting-embed-metadata-feedback");
   if (!el) return;
   if (!text) {
     el.hidden = true;
@@ -2361,6 +2419,15 @@ function syncSettingsUI() {
   }
   const audioSubSaveBtn = byId("setting-audio-subfolder-save");
   if (audioSubSaveBtn) audioSubSaveBtn.disabled = !online;
+  const embedMetaEl = byId("setting-embed-metadata");
+  if (embedMetaEl) {
+    embedMetaEl.checked = embedMetadata === true;
+    embedMetaEl.disabled = !online;
+  }
+  const embedMetaWarn = byId("setting-embed-metadata-warn");
+  if (embedMetaWarn) {
+    embedMetaWarn.hidden = !(embedMetadata && ffmpegAvailable === false);
+  }
 
   if (online && engineHealth) {
     const name = engineHealth.engine || "IntClip Rust Engine";
@@ -3537,14 +3604,17 @@ async function fetchStreamInfo() {
       ? Number(data.durationSecs)
       : null;
     const subtitles = Array.isArray(data.subtitles) ? data.subtitles.filter(s => s && typeof s.lang === "string" && s.lang.trim()) : [];
-    addStream = { url, resolvedUrl, sourceType, host: check.parsed.hostname, durationSecs, subtitles };
+    const audioTracks = Array.isArray(data.audioTracks) ? data.audioTracks.filter(t => t && typeof t.id === "string" && t.id.trim()) : [];
+    addStream = { url, resolvedUrl, sourceType, host: check.parsed.hostname, durationSecs, subtitles, audioTracks };
     byId("add-clip-end").placeholder = durationSecs ? formatDuration(durationSecs) : "End of video";
     renderAddSubtitles(subtitles);
+    renderAddAudioTracks(audioTracks);
     byId("add-preview").hidden = false;
     byId("add-start").disabled = false;
     updateAddRouteHint();
     evaluateAddClipState();
     evaluateAddSubtitleState();
+    evaluateAddAudioState();
   } catch (error) {
     if (seq !== addFetchSeq) return;
     byId("add-error").textContent = String(error);
@@ -3715,6 +3785,69 @@ function evaluateAddSubtitleState() {
   const clipStateOk = !byId("add-clip-summary").classList.contains("error") && byId("add-clip-ffmpeg-warn").hidden;
   if (addMode === "single" && clipStateOk && online) byId("add-start").disabled = false;
   return { ok: true, active: true, mode, languages };
+}
+
+function renderAddAudioTracks(audioTracks) {
+  const details = byId("add-audio-details");
+  const list = byId("add-audio-list");
+  if (!details || !list) return;
+  list.replaceChildren();
+  details.open = false;
+  if (!Array.isArray(audioTracks) || audioTracks.length < 2) {
+    details.hidden = true;
+    return;
+  }
+  details.hidden = false;
+  for (const track of audioTracks) {
+    const label = element("label", undefined, "sub-lang-item");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = track.id;
+    checkbox.checked = track.isDefault === true;
+    checkbox.dataset.label = track.label || track.lang || track.id;
+    const name = element("span", track.label || track.lang || track.id, "sub-lang-name");
+    const tag = element("span", track.lang || "und", "sub-lang-tag");
+    const badgeText = track.isDefault ? "default" : (track.source === "hls" ? "hls" : "yt-dlp");
+    const badge = element("span", badgeText, "sub-source-badge");
+    badge.dataset.source = track.isDefault ? "manual" : "hls";
+    label.append(checkbox, name, tag, badge);
+    list.append(label);
+  }
+}
+
+function getSelectedAudioTracks() {
+  return [...document.querySelectorAll("#add-audio-list input[type=checkbox]:checked")]
+    .map(cb => ({ id: cb.value, label: cb.dataset.label || cb.value }))
+    .filter(t => Boolean(t.id));
+}
+
+function evaluateAddAudioState() {
+  const details = byId("add-audio-details");
+  const badgeEl = byId("add-audio-badge");
+  const noteEl = byId("add-audio-note");
+  if (!details || !badgeEl) return { ids: [], label: "" };
+  if (!addStream || !Array.isArray(addStream.audioTracks) || addStream.audioTracks.length < 2 || details.hidden) {
+    badgeEl.hidden = true;
+    badgeEl.textContent = "";
+    return { ids: [], label: "" };
+  }
+  const qVal = byId("add-quality").value || "";
+  const isAudioOnly = qVal === "audio-m4a" || qVal === "audio-mp3";
+  if (noteEl) {
+    noteEl.textContent = isAudioOnly
+      ? "For audio-only exports, the first selected audio track is used."
+      : "Select one or more audio tracks to mux into MP4 (or leave default).";
+  }
+  const selected = getSelectedAudioTracks();
+  if (!selected.length) {
+    badgeEl.textContent = "Default";
+    badgeEl.hidden = false;
+    return { ids: [], label: "" };
+  }
+  const label = selected.map(s => s.label).join(", ");
+  badgeEl.textContent = selected.length === 1 ? selected[0].label : `${selected.length} tracks`;
+  badgeEl.hidden = false;
+  return { ids: selected.map(s => s.id), label };
 }
 
 function updatePlaylistRouteHint() {
@@ -4290,6 +4423,11 @@ async function submitAddDownload() {
       body.subtitleMode = subState.mode;
       body.subtitleLanguages = subState.languages;
     }
+    const audioState = evaluateAddAudioState();
+    if (audioState.ids.length) {
+      body.audioTrackIds = audioState.ids;
+      if (audioState.label) body.audioTrackLabel = audioState.label;
+    }
     const result = await call("POST", "/download", body);
     byId("add-dialog").close();
     await refreshJobs();
@@ -4364,6 +4502,26 @@ byId("setting-audio-subfolder-name").addEventListener("keydown", event => {
   if (event.key === "Enter") {
     event.preventDefault();
     saveAudioSubfolderNameSetting();
+  }
+});
+byId("setting-embed-metadata").addEventListener("change", async event => {
+  if (!online) return;
+  const checked = event.target.checked === true;
+  try {
+    const res = await call("POST", "/settings", { embedMetadata: checked });
+    applyEngineSettingsSnapshot(res);
+    syncSettingsUI();
+    setEmbedMetadataFeedback(
+      checked
+        ? (ffmpegAvailable === false
+            ? "Enabled (FFmpeg is missing — embedding will be skipped until installed)."
+            : "Metadata, chapters, and cover art will be embedded when supported.")
+        : "Automatic metadata and cover art embedding disabled.",
+      "ok"
+    );
+  } catch (error) {
+    syncSettingsUI();
+    setEmbedMetadataFeedback(String(error), "error");
   }
 });
 byId("setting-clear-partial").addEventListener("click", async () => {
@@ -5051,7 +5209,13 @@ byId("add-clip-reset").addEventListener("click", () => {
   evaluateAddClipState();
   evaluateAddSubtitleState();
 });
-byId("add-quality").addEventListener("change", evaluateAddSubtitleState);
+byId("add-quality").addEventListener("change", () => {
+  evaluateAddSubtitleState();
+  evaluateAddAudioState();
+});
+byId("add-audio-list").addEventListener("change", () => {
+  evaluateAddAudioState();
+});
 byId("add-sub-mode").addEventListener("change", () => {
   const mode = byId("add-sub-mode").value;
   if (mode !== "none" && !getSelectedSubtitleLanguages().length) {
@@ -5624,6 +5788,122 @@ byId("detail-move-top").addEventListener("click", async () => {
   try { await moveJobToTop(id); }
   finally { btn.disabled = false; }
 });
+function openExtractAudioDialog(jobId) {
+  const job = jobs.find(j => j.id === jobId);
+  if (!job) return;
+  postprocessJobId = job.id;
+  byId("extract-audio-source").textContent = job.fileName || "Download";
+  byId("extract-audio-format").value = "m4a";
+  byId("extract-audio-name").value = "";
+  byId("extract-audio-error").hidden = true;
+  byId("extract-audio-confirm").disabled = false;
+  byId("extract-audio-confirm").textContent = "Extract";
+  byId("extract-audio-dialog").showModal();
+  byId("extract-audio-format").focus();
+}
+
+function openRetrimDialog(jobId) {
+  const job = jobs.find(j => j.id === jobId);
+  if (!job) return;
+  postprocessJobId = job.id;
+  byId("retrim-source").textContent = job.fileName || "Download";
+  byId("retrim-format").value = "mp4";
+  byId("retrim-start").value = "";
+  byId("retrim-end").value = "";
+  byId("retrim-accurate").checked = false;
+  byId("retrim-name").value = "";
+  byId("retrim-error").hidden = true;
+  byId("retrim-confirm").disabled = false;
+  byId("retrim-confirm").textContent = "Export Clip";
+  syncRetrimFormatUI();
+  byId("retrim-dialog").showModal();
+  byId("retrim-start").focus();
+}
+
+function syncRetrimFormatUI() {
+  const fmt = byId("retrim-format").value;
+  const isAnim = fmt === "gif" || fmt === "webp";
+  byId("retrim-accurate-wrap").hidden = isAnim || fmt === "mp3";
+  byId("retrim-anim-note").hidden = !isAnim;
+}
+
+byId("detail-extract-audio").addEventListener("click", () => {
+  if (selectedId) openExtractAudioDialog(selectedId);
+});
+byId("detail-retrim").addEventListener("click", () => {
+  if (selectedId) openRetrimDialog(selectedId);
+});
+byId("extract-audio-close").addEventListener("click", () => byId("extract-audio-dialog").close());
+byId("extract-audio-cancel").addEventListener("click", () => byId("extract-audio-dialog").close());
+byId("extract-audio-confirm").addEventListener("click", async () => {
+  if (!postprocessJobId || !online) return;
+  const btn = byId("extract-audio-confirm");
+  const errEl = byId("extract-audio-error");
+  btn.disabled = true;
+  btn.textContent = "Extracting…";
+  errEl.hidden = true;
+  try {
+    const payload = { format: byId("extract-audio-format").value };
+    const name = byId("extract-audio-name").value.trim();
+    if (name) payload.outputName = name;
+    const created = await call("POST", `/jobs/${postprocessJobId}/extract-audio`, payload);
+    byId("extract-audio-dialog").close();
+    await refreshJobs();
+    if (created?.id) selectJob(created.id);
+    message(`Extracted ${created?.fileName || "audio"} locally.`, "ok");
+  } catch (error) {
+    errEl.textContent = String(error);
+    errEl.hidden = false;
+    btn.disabled = false;
+    btn.textContent = "Extract";
+  }
+});
+byId("retrim-format").addEventListener("change", syncRetrimFormatUI);
+byId("retrim-close").addEventListener("click", () => byId("retrim-dialog").close());
+byId("retrim-cancel").addEventListener("click", () => byId("retrim-dialog").close());
+byId("retrim-confirm").addEventListener("click", async () => {
+  if (!postprocessJobId || !online) return;
+  const btn = byId("retrim-confirm");
+  const errEl = byId("retrim-error");
+  const startRaw = byId("retrim-start").value.trim();
+  const endRaw = byId("retrim-end").value.trim();
+  const startSecs = startRaw ? parseClipTimestamp(startRaw) : null;
+  const endSecs = endRaw ? parseClipTimestamp(endRaw) : null;
+  if (startRaw && startSecs === null) {
+    errEl.textContent = "Invalid Start timestamp. Use SS, MM:SS, or HH:MM:SS.";
+    errEl.hidden = false;
+    return;
+  }
+  if (endRaw && endSecs === null) {
+    errEl.textContent = "Invalid End timestamp. Use SS, MM:SS, or HH:MM:SS.";
+    errEl.hidden = false;
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = "Exporting…";
+  errEl.hidden = true;
+  try {
+    const payload = {
+      format: byId("retrim-format").value,
+      clipAccurate: byId("retrim-accurate").checked === true
+    };
+    if (startSecs !== null) payload.clipStartSeconds = startSecs;
+    if (endSecs !== null) payload.clipEndSeconds = endSecs;
+    const name = byId("retrim-name").value.trim();
+    if (name) payload.outputName = name;
+    const created = await call("POST", `/jobs/${postprocessJobId}/retrim`, payload);
+    byId("retrim-dialog").close();
+    await refreshJobs();
+    if (created?.id) selectJob(created.id);
+    message(`Exported ${created?.fileName || "clip"} locally.`, "ok");
+  } catch (error) {
+    errEl.textContent = String(error);
+    errEl.hidden = false;
+    btn.disabled = false;
+    btn.textContent = "Export Clip";
+  }
+});
+
 byId("detail-resume").addEventListener("click", async () => {
   const id = selectedId;
   if (!id) return;
@@ -5682,6 +5962,8 @@ function hasOpenDialog() {
     || byId("group-dialog").open
     || byId("duplicate-dialog").open
     || byId("tools-onboarding-dialog").open
+    || byId("extract-audio-dialog").open
+    || byId("retrim-dialog").open
   );
 }
 

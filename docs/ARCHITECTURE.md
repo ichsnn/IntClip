@@ -47,18 +47,19 @@ All routes are served on `http://127.0.0.1:8787`.
 | --- | --- |
 | `GET /health` | Runtime identity, version, proxy, `yt-dlp`, FFmpeg (`ffmpegSource`), storage mode, and `apiAuth` |
 | `GET /events` | Chunked SSE stream emitting `event: jobs` snapshots and 15s keepalives |
-| `GET /settings` / `POST /settings` | Read or update `outputDir`, `maxConcurrentJobs`, `speedLimitKBps`, `filenameTemplate`, `groupSubfolders`, `audioSubfolders`, `audioSubfolderName`, and non-secret `proxyUrl` |
+| `GET /settings` / `POST /settings` | Read or update `outputDir`, `maxConcurrentJobs`, `speedLimitKBps`, `filenameTemplate`, `groupSubfolders`, `audioSubfolders`, `audioSubfolderName`, `embedMetadata`, and non-secret `proxyUrl` |
 | `POST /proxy-auth` | Token-only endpoint setting/clearing in-memory proxy credentials |
 | `POST /partial-cache/clear` | Remove inactive/paused `.partial/` checkpoints |
 | `GET /ip-check?proxy=0\|1` | Egress IP check through the selected route |
 | `GET /jobs` / `GET /jobs/:id` | List or read job snapshots (omits `sourceUrl`, includes `queuePosition`) |
-| `POST /qualities` | Inspect HLS variants, subtitles, or web video formats |
+| `POST /qualities` | Inspect HLS variants, audio tracks (`audioTracks`), subtitles, or web video formats |
 | `POST /playlist` | Flat playlist inspection via `yt-dlp` (`offset` / `limit`) |
 | `POST /thumbnail` | Extract a preview frame from a short HLS sample or proxy-aware `imageUrl` |
-| `POST /download` | Queue a download job (MP4, audio-only M4A/MP3, optional `outputDir` override, clip range, subtitles, and group metadata) |
+| `POST /download` | Queue a download job (MP4, audio-only M4A/MP3, optional `outputDir` override, clip range, subtitles, `audioTrackIds`, `embedMetadata`, and group metadata) |
 | `PATCH /jobs/group` | Assign, move, rename, or ungroup jobs non-destructively |
 | `POST /jobs/duplicates` | Check normalized URL hashes against active/completed jobs without exposing `sourceUrl` |
 | `POST /jobs/:id/move-top` / `POST /queue/reorder` | Move a queued job to the front or reorder pending queue items and emit SSE updates |
+| `POST /jobs/:id/extract-audio` / `POST /jobs/:id/retrim` | Locally extract M4A/MP3 audio or re-trim / export MP4/GIF/WebP clips from completed jobs via FFmpeg without re-downloading |
 | `POST /jobs/:id/pause` / `POST /jobs/:id/resume` | Pause an active/queued job or resume from checkpoint |
 | `POST /jobs/:id/retry` | Re-queue a failed or cancelled job |
 | `POST /jobs/:id/cancel` | Cancel an active or queued job |

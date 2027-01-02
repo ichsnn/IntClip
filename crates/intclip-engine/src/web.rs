@@ -45,6 +45,7 @@ pub struct WebInspect {
     pub qualities: Vec<Value>,
     pub selected_id: String,
     pub subtitles: Vec<Value>,
+    pub audio_tracks: Vec<Value>,
 }
 
 pub struct HtmlExtraction {
@@ -272,6 +273,7 @@ pub fn inspect_ytdlp(
 
     let (qualities, selected_id) = build_quality_options(&meta);
     let subtitles = extract_ytdlp_subtitles(&meta);
+    let audio_tracks = extract_ytdlp_audio_tracks(&meta);
 
     Ok(WebInspect {
         title,
@@ -281,6 +283,7 @@ pub fn inspect_ytdlp(
         qualities,
         selected_id,
         subtitles,
+        audio_tracks,
     })
 }
 
@@ -682,6 +685,140 @@ fn collect_sidecar_subtitles(out_path: &Path) -> Vec<PathBuf> {
     found
 }
 
+pub fn extract_ytdlp_audio_tracks(meta: &Value) -> Vec<Value> {
+    let Some(formats) = meta["formats"].as_array() else {
+        return Vec::new();
+    };
+    #[derive(Clone)]
+    struct Cand {
+        id: String,
+        lang: String,
+        label: String,
+        abr: u64,
+        ext: String,
+        is_default: bool,
+        is_m4a: bool,
+    }
+    let mut by_key: std::collections::HashMap<String, Cand> = std::collections::HashMap::new();
+    for fmt in formats {
+        let vcodec = fmt["vcodec"].as_str().unwrap_or("none");
+        let acodec = fmt["acodec"].as_str().unwrap_or("none");
+        if vcodec != "none" || acodec == "none" {
+            continue;
+        }
+        let Some(id) = fmt["format_id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let lang = fmt["language"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("und")
+            .to_owned();
+        let note = fmt["format_note"]
+            .as_str()
+            .or_else(|| fmt["format"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        let ext = fmt["ext"].as_str().unwrap_or("m4a").to_owned();
+        let abr = fmt["abr"]
+            .as_f64()
+            .or_else(|| fmt["tbr"].as_f64())
+            .unwrap_or(0.0)
+            .round() as u64;
+        let is_default = fmt["language_preference"].as_i64().unwrap_or(0) > 0
+            || note.to_ascii_lowercase().contains("original")
+            || note.to_ascii_lowercase().contains("default");
+        let label = if !note.is_empty() && lang != "und" && !note.to_ascii_lowercase().contains(&lang.to_ascii_lowercase()) {
+            format!("{lang} · {note}")
+        } else if !note.is_empty() {
+            note.to_owned()
+        } else if lang != "und" {
+            lang.clone()
+        } else {
+            format!("Audio ({ext})")
+        };
+        let key = format!("{}:{}", lang.to_ascii_lowercase(), note.to_ascii_lowercase());
+        let is_m4a = ext.eq_ignore_ascii_case("m4a");
+        let cand = Cand {
+            id: id.to_owned(),
+            lang,
+            label,
+            abr,
+            ext,
+            is_default,
+            is_m4a,
+        };
+        let replace = by_key.get(&key).is_none_or(|cur| {
+            (cand.is_m4a && !cur.is_m4a && cand.abr + 16 >= cur.abr)
+                || cand.abr > cur.abr
+        });
+        if replace {
+            by_key.insert(key, cand);
+        }
+    }
+    let mut items: Vec<Cand> = by_key.into_values().collect();
+    items.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.lang.to_ascii_lowercase().cmp(&b.lang.to_ascii_lowercase()))
+            .then_with(|| b.abr.cmp(&a.abr))
+    });
+    items
+        .into_iter()
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "lang": c.lang,
+                "label": c.label,
+                "bitrateKbps": c.abr,
+                "ext": c.ext,
+                "isDefault": c.is_default,
+                "source": "ytdlp"
+            })
+        })
+        .collect()
+}
+
+pub fn format_selector_for_audio(
+    quality_id: Option<&str>,
+    audio_track_ids: &[String],
+) -> (String, bool) {
+    let clean_ids: Vec<&str> = audio_track_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean_ids.is_empty() {
+        return (format_selector_for(quality_id), false);
+    }
+    let output_format = OutputFormat::from_quality_id(quality_id);
+    if output_format.is_audio_only() {
+        return (format!("{}/bestaudio/best", clean_ids[0]), false);
+    }
+    let video_part = match quality_id {
+        Some(id) if id.starts_with("web-h") => {
+            if let Ok(h) = id[5..].parse::<u32>() {
+                if (144..=8640).contains(&h) {
+                    format!("bestvideo[height<={h}][ext=mp4]/bestvideo[height<={h}]")
+                } else {
+                    "bestvideo[ext=mp4]/bestvideo".to_owned()
+                }
+            } else {
+                "bestvideo[ext=mp4]/bestvideo".to_owned()
+            }
+        }
+        _ => "bestvideo[ext=mp4]/bestvideo".to_owned(),
+    };
+    let joined_audio = clean_ids.join("+");
+    let multistream = clean_ids.len() > 1;
+    (
+        format!("{video_part}+{joined_audio}/best"),
+        multistream,
+    )
+}
+
 pub fn quality_label_for(quality_id: Option<&str>) -> String {
     match quality_id {
         Some("audio-m4a") => "Audio only (M4A)".to_owned(),
@@ -752,6 +889,41 @@ fn build_ytdlp_download_args(
     partial_dir: Option<&Path>,
     clip: Option<&ClipRange>,
     subtitles: Option<&SubtitleOptions>,
+) -> Result<Vec<std::ffi::OsString>, String> {
+    build_ytdlp_download_args_ext(
+        url,
+        out_path,
+        selector,
+        output_format,
+        concurrency,
+        ffmpeg_path,
+        speed_limit_kbps,
+        use_proxy,
+        proxy_url,
+        partial_dir,
+        clip,
+        subtitles,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ytdlp_download_args_ext(
+    url: &str,
+    out_path: &Path,
+    selector: &str,
+    output_format: OutputFormat,
+    concurrency: usize,
+    ffmpeg_path: Option<&Path>,
+    speed_limit_kbps: u64,
+    use_proxy: bool,
+    proxy_url: Option<&str>,
+    partial_dir: Option<&Path>,
+    clip: Option<&ClipRange>,
+    subtitles: Option<&SubtitleOptions>,
+    audio_multistreams: bool,
+    embed_metadata: bool,
 ) -> Result<Vec<std::ffi::OsString>, String> {
     let fragments = concurrency.clamp(1, 16).to_string();
     let mut args: Vec<std::ffi::OsString> = [
@@ -845,6 +1017,16 @@ fn build_ytdlp_download_args(
                 args.push("vtt/srt/best".into());
             }
             SubtitleMode::None => {}
+        }
+    }
+    if audio_multistreams && !output_format.is_audio_only() {
+        args.push("--audio-multistreams".into());
+    }
+    if embed_metadata && ffmpeg_path.is_some() {
+        args.push("--embed-metadata".into());
+        args.push("--embed-thumbnail".into());
+        if output_format == OutputFormat::Mp4 {
+            args.push("--embed-chapters".into());
         }
     }
     if use_proxy {
@@ -1063,6 +1245,8 @@ pub fn download_ytdlp(
     partial_dir: Option<&Path>,
     clip: Option<&ClipRange>,
     subtitles: Option<&SubtitleOptions>,
+    audio_track_ids: &[String],
+    embed_metadata: bool,
     cancel: &Arc<AtomicBool>,
     pause: &Arc<AtomicBool>,
     on_progress: impl Fn(WebProgress) + Send + Sync + 'static,
@@ -1085,7 +1269,7 @@ pub fn download_ytdlp(
     if pause.load(Ordering::Relaxed) {
         return Err(WebDownloadError::Paused);
     }
-    let selector = format_selector_for(quality_id);
+    let (selector, audio_multistreams) = format_selector_for_audio(quality_id, audio_track_ids);
     let label = quality_label_for(quality_id);
     let output_format = OutputFormat::from_quality_id(quality_id);
     let ffmpeg = find_ffmpeg();
@@ -1127,7 +1311,7 @@ pub fn download_ytdlp(
         } else {
             active_clip
         };
-        let args = build_ytdlp_download_args(
+        let args = build_ytdlp_download_args_ext(
             url,
             effective_out,
             &selector,
@@ -1140,6 +1324,8 @@ pub fn download_ytdlp(
             partial_dir,
             effective_clip,
             effective_subs.as_ref(),
+            audio_multistreams,
+            embed_metadata,
         )
         .map_err(WebDownloadError::Failed)?;
 
@@ -2587,5 +2773,85 @@ mod tests {
         .collect();
         assert!(mp3_args.contains(&"-vn".to_owned()));
         assert!(mp3_args.windows(2).any(|w| w == ["-c:a", "libmp3lame"]));
+    }
+
+    #[test]
+    fn extract_ytdlp_audio_tracks_and_multistream_selector() {
+        let meta = json!({
+            "formats": [
+                { "format_id": "137", "vcodec": "avc1", "acodec": "none", "ext": "mp4" },
+                { "format_id": "140-en", "vcodec": "none", "acodec": "mp4a", "ext": "m4a", "abr": 128.0, "language": "en", "format_note": "English original", "language_preference": 10 },
+                { "format_id": "251-ja", "vcodec": "none", "acodec": "opus", "ext": "webm", "abr": 160.0, "language": "ja", "format_note": "Japanese" }
+            ]
+        });
+        let tracks = extract_ytdlp_audio_tracks(&meta);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0]["id"], "140-en");
+        assert_eq!(tracks[0]["isDefault"], true);
+        assert_eq!(tracks[1]["id"], "251-ja");
+
+        let (sel_single, multi_single) =
+            format_selector_for_audio(Some("web-h1080"), &["140-en".into()]);
+        assert!(!multi_single);
+        assert!(sel_single.contains("+140-en"));
+
+        let (sel_multi, multi_flag) =
+            format_selector_for_audio(Some("web-h720"), &["140-en".into(), "251-ja".into()]);
+        assert!(multi_flag);
+        assert!(sel_multi.contains("+140-en+251-ja"));
+    }
+
+    #[test]
+    fn ytdlp_embed_metadata_adds_flags_with_ffmpeg_and_skips_without() {
+        let out = PathBuf::from(r"C:\Downloads\video.mp4");
+        let ffmpeg = PathBuf::from(r"C:\Tools\ffmpeg.exe");
+        let with_ffmpeg: Vec<String> = build_ytdlp_download_args_ext(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            Some(&ffmpeg),
+            0,
+            false,
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(with_ffmpeg.contains(&"--audio-multistreams".into()));
+        assert!(with_ffmpeg.contains(&"--embed-metadata".into()));
+        assert!(with_ffmpeg.contains(&"--embed-thumbnail".into()));
+        assert!(with_ffmpeg.contains(&"--embed-chapters".into()));
+
+        let without_ffmpeg: Vec<String> = build_ytdlp_download_args_ext(
+            "https://example.com/watch",
+            &out,
+            "best",
+            OutputFormat::Mp4,
+            4,
+            None,
+            0,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(!without_ffmpeg.contains(&"--embed-metadata".into()));
+        assert!(!without_ffmpeg.contains(&"--embed-thumbnail".into()));
+        assert!(!without_ffmpeg.contains(&"--embed-chapters".into()));
     }
 }
