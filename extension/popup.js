@@ -2163,7 +2163,7 @@ $("refreshStreams").addEventListener("click", () => {
 async function renderExtUpdateInfo(info) {
   extUpdateInfo = info || null;
   const manifest = chrome.runtime?.getManifest?.();
-  const manifestVersion = manifest?.version_name || manifest?.version || "0.4.0-rc.1";
+  const manifestVersion = manifest?.version_name || manifest?.version || "0.4.0-rc.2";
   $("extUpdateVersion").textContent = `v${info?.currentVersion || manifestVersion}`;
   const pill = $("extUpdateStatus");
   const installBtn = $("installExtUpdate");

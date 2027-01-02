@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0-rc.2] - 2027-01-02
+
+### Added
+- **Multi-audio track selection & local post-download FFmpeg actions (Milestone 3)**:
+  - Surfaced HLS `AudioRendition` entries and `yt-dlp` audio tracks in `POST /qualities` (`audioTracks`), with multi-track selection (`audioTrackIds`) and language-tagged MP4 muxing.
+  - Added local post-download FFmpeg actions (`POST /jobs/:id/extract-audio` for M4A/MP3 and `POST /jobs/:id/retrim` for MP4/M4A/MP3/GIF/WebP) with zero network requests, plus opt-in `embedMetadata` / cover-art / chapter embedding that skips cleanly when FFmpeg is unavailable.
+- **Seamless passive NSIS updates & daily `yt-dlp` auto-update (Milestone 4)**:
+  - Updated Windows Installed-mode in-app updater (`install_app_update`) to wait for process exit, run passive NSIS upgrade (`/P /UPDATE`), and automatically relaunch `intclip-desktop.exe`, plus retry-hardened portable binary swapping.
+  - Added 24-hour throttled media-tool update cache (`tools-update-cache.json`), opt-in `autoUpdateYtdlp` preference under **Settings → Engine & Tools**, and fail-closed desktop proxy routing (`HLS_PROXY_URL` / `config.json` + Credential Manager) for app & media-tool updates.
+
+### Fixed
+- **Playlist Load More button (`intclip-desktop`)**: Moved `#add-playlist-more-row` inside `#add-playlist-picker` so **Load more** only appears inside the video picker list when expanded.
+
+### Changed
+- Prepared `0.4.0-rc.2` pre-release version across crates, Tauri config, and extension (`version: 0.3.99.2`, `version_name: 0.4.0-rc.2`).
+
 ## [0.4.0-rc.1] - 2027-01-02
 
 ### Added
