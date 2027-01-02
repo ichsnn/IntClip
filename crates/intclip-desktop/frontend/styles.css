@@ -739,6 +739,26 @@ body.is-dragging-jobs .group-row:not(.drop-target) {
   background: rgba(52, 211, 153, .12);
   box-shadow: inset 0 0 0 1.5px var(--ok);
 }
+.job-row.drop-before {
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+.job-row.drop-after {
+  box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+.audio-subfolder-row {
+  margin: 8px 0 0 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.audio-subfolder-row label {
+  font-size: 11px;
+  color: var(--dim);
+}
+.row-action.move-top:hover:not(:disabled) {
+  color: var(--accent);
+  background: rgba(56, 189, 248, .12);
+}
 .drag-ghost {
   position: fixed;
   left: 0;

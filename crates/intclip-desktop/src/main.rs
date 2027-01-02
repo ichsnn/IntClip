@@ -1562,7 +1562,8 @@ fn allowed_route(method: &str, path: &str) -> bool {
                 | "/download"
                 | "/settings"
                 | "/partial-cache/clear"
-                | "/jobs/duplicates",
+                | "/jobs/duplicates"
+                | "/queue/reorder",
         )
         | ("PATCH", "/jobs/group") => true,
         ("POST", path) => path
@@ -1572,6 +1573,7 @@ fn allowed_route(method: &str, path: &str) -> bool {
                     .or_else(|| rest.strip_suffix("/retry"))
                     .or_else(|| rest.strip_suffix("/pause"))
                     .or_else(|| rest.strip_suffix("/resume"))
+                    .or_else(|| rest.strip_suffix("/move-top"))
             })
             .is_some_and(valid_id),
         _ => false,
@@ -1655,7 +1657,7 @@ async fn pick_download_folder(initial_dir: Option<String>) -> Result<Option<Stri
             let script = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-$dialog.Description = 'Select default download folder'
+$dialog.Description = 'Select download folder'
 $dialog.ShowNewFolderButton = $true
 if ($env:INTCLIP_INITIAL_DIR -and (Test-Path -LiteralPath $env:INTCLIP_INITIAL_DIR)) {
   $dialog.SelectedPath = $env:INTCLIP_INITIAL_DIR
@@ -2871,9 +2873,17 @@ fn stop_engine(state: &DesktopState) {
     }
 }
 
-fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw.trim().strip_prefix('v').or_else(|| raw.trim().strip_prefix('V')).unwrap_or(raw.trim());
-    let core = trimmed.split(['-', '+']).next()?;
+fn parse_semver_full(raw: &str) -> Option<((u64, u64, u64), Option<String>)> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| raw.trim().strip_prefix('V'))
+        .unwrap_or(raw.trim());
+    let without_build = trimmed.split('+').next()?;
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p.trim()).filter(|s| !s.is_empty()).map(str::to_owned)),
+        None => (without_build, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
@@ -2881,12 +2891,46 @@ fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    Some(((major, minor, patch), pre))
+}
+
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    parse_semver_full(raw).map(|(core, _)| core)
+}
+
+fn compare_prerelease(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(pa), Some(pb)) => {
+            let parts_a: Vec<&str> = pa.split('.').collect();
+            let parts_b: Vec<&str> = pb.split('.').collect();
+            for (ia, ib) in parts_a.iter().zip(parts_b.iter()) {
+                let ord = match (ia.parse::<u64>(), ib.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => ia.cmp(ib),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            parts_a.len().cmp(&parts_b.len())
+        }
+    }
 }
 
 fn is_newer_version(latest: &str, current: &str) -> bool {
-    match (parse_semver(latest), parse_semver(current)) {
-        (Some(l), Some(c)) => l > c,
+    match (parse_semver_full(latest), parse_semver_full(current)) {
+        (Some((l_core, l_pre)), Some((c_core, c_pre))) => {
+            l_core
+                .cmp(&c_core)
+                .then_with(|| compare_prerelease(l_pre.as_deref(), c_pre.as_deref()))
+                == std::cmp::Ordering::Greater
+        }
         _ => false,
     }
 }
@@ -3651,6 +3695,12 @@ mod tests {
         assert!(is_newer_version("1.0.0", "0.9.9"));
         assert!(!is_newer_version("0.1.0", "0.1.0"));
         assert!(!is_newer_version("0.0.9", "0.1.0"));
+        assert!(is_newer_version("0.4.0", "0.4.0-rc.1"));
+        assert!(is_newer_version("v0.4.0-rc.2", "0.4.0-rc.1"));
+        assert!(is_newer_version("0.4.0-rc.10", "0.4.0-rc.2"));
+        assert!(is_newer_version("0.4.0-rc.1", "0.4.0-beta.3"));
+        assert!(!is_newer_version("0.4.0-rc.1", "0.4.0"));
+        assert!(!is_newer_version("0.4.0-rc.1", "0.4.0-rc.1"));
     }
 
     #[test]
@@ -4105,5 +4155,13 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
         assert!(!allowed_route("PATCH", "/jobs/123"));
         assert!(!allowed_route("PATCH", "/settings"));
         assert!(!allowed_route("GET", "/jobs/group"));
+    }
+
+    #[test]
+    fn allowed_route_permits_queue_move_top_and_reorder() {
+        assert!(allowed_route("POST", "/jobs/12345-abc/move-top"));
+        assert!(allowed_route("POST", "/queue/reorder"));
+        assert!(!allowed_route("GET", "/queue/reorder"));
+        assert!(!allowed_route("POST", "/jobs/../evil/move-top"));
     }
 }

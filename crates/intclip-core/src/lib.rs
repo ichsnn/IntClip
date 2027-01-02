@@ -11,6 +11,7 @@ pub const MAX_MAX_CONCURRENT_JOBS: usize = 6;
 pub const DEFAULT_SPEED_LIMIT_KBPS: u64 = 0;
 pub const MAX_SPEED_LIMIT_KBPS: u64 = 1_000_000;
 pub const DEFAULT_FILENAME_TEMPLATE: &str = "{title}";
+pub const DEFAULT_AUDIO_SUBFOLDER_NAME: &str = "Audio";
 pub const ALLOWED_FILENAME_TEMPLATES: &[&str] = &[
     "{title}",
     "{title} [{quality}]",
@@ -356,6 +357,28 @@ pub fn sanitize_subfolder_name(raw: &str) -> String {
     } else {
         final_name.into()
     }
+}
+
+/// Validates a per-download output folder override (`outputDir`).
+pub fn validate_output_dir_override(raw: &str) -> Result<PathBuf, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("Output folder path cannot contain control characters.".to_owned());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Output folder path cannot be empty.".to_owned());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err("Output folder override must be an absolute path.".to_owned());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Output folder override cannot contain '..' segments.".to_owned());
+    }
+    Ok(path)
 }
 
 /// Computes lowercase hex-encoded SHA-256 of `data`.
@@ -1049,6 +1072,66 @@ impl FifoQueue {
 
     pub fn is_active_job(&self, job_id: &str) -> bool {
         self.active_runs.values().any(|active_id| active_id == job_id)
+    }
+
+    pub fn pending_job_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for (job_id, _) in &self.pending {
+            if seen.insert(job_id.clone()) {
+                out.push(job_id.clone());
+            }
+        }
+        out
+    }
+
+    pub fn queue_position(&self, job_id: &str) -> Option<usize> {
+        self.pending_job_ids().iter().position(|id| id == job_id)
+    }
+
+    pub fn move_to_front(&mut self, job_id: &str) -> bool {
+        let mut front = Vec::new();
+        let mut rest = Vec::new();
+        for item in self.pending.drain(..) {
+            if item.0 == job_id {
+                front.push(item);
+            } else {
+                rest.push(item);
+            }
+        }
+        let found = !front.is_empty();
+        self.pending.extend(front);
+        self.pending.extend(rest);
+        found
+    }
+
+    pub fn reorder_pending(&mut self, ordered_job_ids: &[String]) -> bool {
+        if self.pending.is_empty() || ordered_job_ids.is_empty() {
+            return false;
+        }
+        let before: Vec<(String, u64)> = self.pending.iter().cloned().collect();
+        let mut remaining: Vec<(String, u64)> = self.pending.drain(..).collect();
+        let mut next = VecDeque::with_capacity(remaining.len());
+        let mut seen = HashSet::new();
+        for target_id in ordered_job_ids {
+            let trimmed = target_id.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+                continue;
+            }
+            let mut rest = Vec::with_capacity(remaining.len());
+            for item in remaining {
+                if item.0 == trimmed {
+                    next.push_back(item);
+                } else {
+                    rest.push(item);
+                }
+            }
+            remaining = rest;
+        }
+        next.extend(remaining);
+        let changed = next.iter().cloned().collect::<Vec<_>>() != before;
+        self.pending = next;
+        changed
     }
 }
 
@@ -1875,5 +1958,70 @@ mod tests {
         assert_eq!(normalize_group_source(Some("manual")), Some("manual"));
         assert_eq!(normalize_group_source(Some("other")), None);
         assert_eq!(normalize_group_source(None), None);
+    }
+
+    #[test]
+    fn fifo_queue_move_to_front_and_reorder_preserve_active_slots_and_single_run_per_job() {
+        let mut q = FifoQueue::new(2);
+        q.enqueue("j1", 1);
+        q.enqueue("j2", 2);
+        q.enqueue("j3", 3);
+        q.enqueue("j4", 4);
+        q.enqueue("j1", 5);
+
+        // Dispatch first active job (j1).
+        assert_eq!(q.next_dispatchable(), Some(("j1".to_owned(), 1)));
+        assert_eq!(q.active_count(), 1);
+
+        // Moving j4 to front places it at position 0 ahead of j2, j3, and pending j1.
+        assert!(q.move_to_front("j4"));
+        assert!(!q.move_to_front("missing"));
+        assert_eq!(
+            q.pending_job_ids(),
+            vec!["j4".to_owned(), "j2".to_owned(), "j3".to_owned(), "j1".to_owned()]
+        );
+        assert_eq!(q.queue_position("j4"), Some(0));
+        assert_eq!(q.queue_position("j3"), Some(2));
+
+        // Partial reorder with duplicates & unknown IDs preserves all pending items without duplication.
+        assert!(q.reorder_pending(&[
+            "unknown".into(),
+            "j3".into(),
+            "j2".into(),
+            "j3".into(),
+        ]));
+        assert!(!q.reorder_pending(&["j3".into(), "j2".into()]));
+        assert_eq!(
+            q.pending_job_ids(),
+            vec!["j3".to_owned(), "j2".to_owned(), "j4".to_owned(), "j1".to_owned()]
+        );
+        assert_eq!(q.queued_count(), 4);
+
+        // Second slot dispatches j3; then max_concurrent=2 blocks further dispatch.
+        assert_eq!(q.next_dispatchable(), Some(("j3".to_owned(), 3)));
+        assert_eq!(q.next_dispatchable(), None);
+
+        // Finish j3, then j1 (which was active) still isn't dispatched until j1 finishes; j2 goes first.
+        q.finish(3);
+        assert_eq!(q.next_dispatchable(), Some(("j2".to_owned(), 2)));
+        q.finish(1);
+        q.finish(2);
+        assert_eq!(q.next_dispatchable(), Some(("j4".to_owned(), 4)));
+        assert_eq!(q.next_dispatchable(), Some(("j1".to_owned(), 5)));
+    }
+
+    #[test]
+    fn validate_output_dir_override_rejects_relative_parent_and_control_chars() {
+        let valid = std::env::temp_dir().join("intclip-test");
+        let valid_str = valid.to_string_lossy().into_owned();
+        assert_eq!(validate_output_dir_override(&valid_str).unwrap(), valid);
+
+        assert!(validate_output_dir_override("").is_err());
+        assert!(validate_output_dir_override("   ").is_err());
+        assert!(validate_output_dir_override("relative/path").is_err());
+        assert!(validate_output_dir_override("bad\0path").is_err());
+        assert!(validate_output_dir_override("bad\npath").is_err());
+        let parent_dir = valid.join("..").join("escape");
+        assert!(validate_output_dir_override(&parent_dir.to_string_lossy()).is_err());
     }
 }

@@ -197,6 +197,7 @@
         <div class="bulk-actions">
           <button id="bulk-group" type="button">Group…</button>
           <button id="bulk-ungroup" class="subtle-btn" type="button" hidden>Ungroup</button>
+          <button id="bulk-move-top" class="subtle-btn" type="button" hidden>Download next</button>
           <button id="bulk-resume" class="primary" type="button" hidden>Resume</button>
           <button id="bulk-pause" class="pause-btn" type="button" hidden>Pause</button>
           <button id="bulk-retry" class="primary" type="button" hidden>Retry</button>
@@ -290,6 +291,18 @@
                   <span>Save grouped downloads into subfolders (<code>&lt;output_dir&gt;/&lt;group_title&gt;/</code>)</span>
                 </label>
                 <p id="setting-group-subfolder-feedback" class="settings-feedback" role="status" hidden></p>
+                <label class="checkbox-label">
+                  <input id="setting-audio-subfolders" type="checkbox">
+                  <span>Route audio-only downloads (M4A / MP3) into a subfolder</span>
+                </label>
+                <div id="setting-audio-subfolder-row" class="audio-subfolder-row" hidden>
+                  <label for="setting-audio-subfolder-name">Audio subfolder name</label>
+                  <div class="folder-picker-row">
+                    <input id="setting-audio-subfolder-name" class="text-input" type="text" placeholder="Audio" maxlength="80" autocomplete="off" spellcheck="false">
+                    <button id="setting-audio-subfolder-save" class="subtle-btn" type="button">Save</button>
+                  </div>
+                </div>
+                <p id="setting-audio-subfolder-feedback" class="settings-feedback" role="status" hidden></p>
               </div>
 
               <div class="settings-section">
@@ -653,6 +666,7 @@
           <p id="detail-error" class="error-banner" hidden></p>
         </div>
         <div id="detail-actions" class="detail-actions" hidden>
+          <button id="detail-move-top" class="subtle-btn" type="button" hidden>Download next</button>
           <button id="detail-resume" class="primary" type="button" hidden>
             <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
               <path fill="currentColor" d="M4.5 3.6c0-.8.87-1.3 1.56-.88l7.06 4.4c.65.4.65 1.36 0 1.76l-7.06 4.4c-.69.43-1.56-.07-1.56-.88z"/>
@@ -865,6 +879,15 @@
           <input id="add-single-group-input" class="text-input" type="text" list="existing-groups-datalist" placeholder="None — type new or pick existing…" autocomplete="off">
         </div>
 
+        <div class="form-field">
+          <label for="add-single-output-dir">Save folder (optional)</label>
+          <div class="folder-picker-row">
+            <input id="add-single-output-dir" class="text-input" type="text" placeholder="Default download folder" spellcheck="false" autocomplete="off">
+            <button id="add-single-output-browse" type="button">Browse…</button>
+            <button id="add-single-output-clear" class="subtle-btn" type="button" hidden>Reset</button>
+          </div>
+        </div>
+
         <details id="add-clip-details" class="clip-section">
           <summary class="clip-summary">
             <span>Clip range (optional)</span>
@@ -995,6 +1018,15 @@
         </div>
         <input id="add-batch-group-input" class="text-input" type="text" list="existing-groups-datalist" placeholder="None — type new or pick existing…" autocomplete="off">
       </div>
+
+      <div class="form-field">
+        <label for="add-batch-output-dir">Save folder (optional)</label>
+        <div class="folder-picker-row">
+          <input id="add-batch-output-dir" class="text-input" type="text" placeholder="Default download folder" spellcheck="false" autocomplete="off">
+          <button id="add-batch-output-browse" type="button">Browse…</button>
+          <button id="add-batch-output-clear" class="subtle-btn" type="button" hidden>Reset</button>
+        </div>
+      </div>
     </div>
 
     <div id="add-playlist-pane" class="add-pane" hidden>
@@ -1024,6 +1056,15 @@
             </label>
           </div>
           <input id="add-playlist-group-title" class="text-input" type="text" placeholder="Leave blank to queue ungrouped" autocomplete="off">
+        </div>
+
+        <div class="form-field">
+          <label for="add-playlist-output-dir">Save folder (optional)</label>
+          <div class="folder-picker-row">
+            <input id="add-playlist-output-dir" class="text-input" type="text" placeholder="Default download folder" spellcheck="false" autocomplete="off">
+            <button id="add-playlist-output-browse" type="button">Browse…</button>
+            <button id="add-playlist-output-clear" class="subtle-btn" type="button" hidden>Reset</button>
+          </div>
         </div>
 
         <div class="playlist-selection-bar">

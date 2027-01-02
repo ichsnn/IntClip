@@ -82,9 +82,9 @@ Let users prioritize urgent downloads ahead of large queues and control where in
   - Post-queue action selector when all active downloads finish (**Notify only** / **Sleep** / **Shutdown**).
 
 ### Verification Checklist
-- [ ] Unit tests for `FifoQueue` move-to-top and reorder operations under concurrent slot limits.
-- [ ] Verify `POST /download` `outputDir` override respects sanitization and falls back cleanly when unset.
-- [ ] Verify drag-and-drop / **Move to top** queue controls update live SSE state without disrupting active downloads.
+- [x] Unit tests for `FifoQueue` move-to-top and reorder operations under concurrent slot limits.
+- [x] Verify `POST /download` `outputDir` override respects sanitization and falls back cleanly when unset.
+- [x] Verify drag-and-drop / **Move to top** queue controls update live SSE state without disrupting active downloads.
 
 ---
 

@@ -2,13 +2,13 @@ mod direct;
 mod web;
 
 use intclip_core::{
-    ClipRange, CoreError, DEFAULT_FILENAME_TEMPLATE, DEFAULT_MAX_CONCURRENT_JOBS,
-    DEFAULT_SPEED_LIMIT_KBPS, FifoQueue, MAX_MAX_CONCURRENT_JOBS, MAX_SPEED_LIMIT_KBPS,
-    MIN_MAX_CONCURRENT_JOBS, NetworkRoute, OperationContext, OutputFormat, RoutingConfig,
-    SourceAdapter, SubtitleMode, SubtitleOptions, is_valid_filename_template, is_valid_group_id,
-    normalize_group_source, normalize_subtitle_languages, normalized_url_hash,
+    ClipRange, CoreError, DEFAULT_AUDIO_SUBFOLDER_NAME, DEFAULT_FILENAME_TEMPLATE,
+    DEFAULT_MAX_CONCURRENT_JOBS, DEFAULT_SPEED_LIMIT_KBPS, FifoQueue, MAX_MAX_CONCURRENT_JOBS,
+    MAX_SPEED_LIMIT_KBPS, MIN_MAX_CONCURRENT_JOBS, NetworkRoute, OperationContext, OutputFormat,
+    RoutingConfig, SourceAdapter, SubtitleMode, SubtitleOptions, is_valid_filename_template,
+    is_valid_group_id, normalize_group_source, normalize_subtitle_languages, normalized_url_hash,
     render_filename_template_with_clip, sanitize_filename_stem, sanitize_group_title,
-    sanitize_subfolder_name, unique_output_path,
+    sanitize_subfolder_name, unique_output_path, validate_output_dir_override,
 };
 use intclip_hls::{DownloadRequest, HlsAdapter, HostRateController};
 use reqwest::blocking::Client;
@@ -59,6 +59,10 @@ fn default_group_subfolders() -> bool {
     true
 }
 
+fn default_audio_subfolder_name() -> String {
+    DEFAULT_AUDIO_SUBFOLDER_NAME.to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredEngineConfig {
@@ -74,6 +78,10 @@ struct StoredEngineConfig {
     proxy_url: Option<String>,
     #[serde(default = "default_group_subfolders")]
     group_subfolders: bool,
+    #[serde(default)]
+    audio_subfolders: bool,
+    #[serde(default = "default_audio_subfolder_name")]
+    audio_subfolder_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +93,8 @@ struct EngineSettings {
     filename_template: String,
     proxy_url: Option<String>,
     group_subfolders: bool,
+    audio_subfolders: bool,
+    audio_subfolder_name: String,
 }
 
 #[derive(Clone)]
@@ -554,17 +564,38 @@ impl App {
             "proxySource": status.source,
             "proxyEnvOverride": status.env_override,
             "proxyAuthConfigured": self.has_proxy_auth(),
-            "groupSubfolders": s.group_subfolders
+            "groupSubfolders": s.group_subfolders,
+            "audioSubfolders": s.audio_subfolders,
+            "audioSubfolderName": s.audio_subfolder_name
         })
+    }
+
+    fn queue_positions(&self) -> HashMap<String, usize> {
+        let sched = self.scheduler.lock().unwrap();
+        sched
+            .queue
+            .pending_job_ids()
+            .into_iter()
+            .enumerate()
+            .map(|(idx, id)| (id, idx + 1))
+            .collect()
     }
 
     fn jobs_snapshot(&self) -> Value {
         let output_dir = self.output_dir();
+        let positions = self.queue_positions();
         let mut list: Vec<_> = self.jobs.lock().unwrap().values().cloned().collect();
         list.sort_by_key(|j| std::cmp::Reverse(j["createdAt"].as_u64().unwrap_or(0)));
         let list: Vec<_> = list
             .into_iter()
-            .map(|j| public_job(&j, &output_dir))
+            .map(|j| {
+                let mut pub_j = public_job(&j, &output_dir);
+                let qpos = j["id"]
+                    .as_str()
+                    .and_then(|id| positions.get(id).copied());
+                pub_j["queuePosition"] = json!(qpos);
+                pub_j
+            })
             .collect();
         json!({ "jobs": list })
     }
@@ -1109,6 +1140,12 @@ fn load_engine_config(data_dir: &Path, default_output_dir: &Path) -> EngineSetti
                     .as_deref()
                     .and_then(|raw| validate_saved_proxy_url(raw).ok()),
                 group_subfolders: cfg.group_subfolders,
+                audio_subfolders: cfg.audio_subfolders,
+                audio_subfolder_name: if cfg.audio_subfolder_name.trim().is_empty() {
+                    DEFAULT_AUDIO_SUBFOLDER_NAME.to_owned()
+                } else {
+                    sanitize_subfolder_name(&cfg.audio_subfolder_name)
+                },
             }
         }
         None => EngineSettings {
@@ -1119,6 +1156,8 @@ fn load_engine_config(data_dir: &Path, default_output_dir: &Path) -> EngineSetti
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
             proxy_url: None,
             group_subfolders: true,
+            audio_subfolders: false,
+            audio_subfolder_name: DEFAULT_AUDIO_SUBFOLDER_NAME.to_owned(),
         },
     }
 }
@@ -1144,6 +1183,12 @@ fn save_engine_config(data_dir: &Path, settings: &EngineSettings) -> std::io::Re
             .as_deref()
             .and_then(|raw| validate_saved_proxy_url(raw).ok()),
         group_subfolders: settings.group_subfolders,
+        audio_subfolders: settings.audio_subfolders,
+        audio_subfolder_name: if settings.audio_subfolder_name.trim().is_empty() {
+            DEFAULT_AUDIO_SUBFOLDER_NAME.to_owned()
+        } else {
+            sanitize_subfolder_name(&settings.audio_subfolder_name)
+        },
     };
     let payload = serde_json::to_string(&stored)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
@@ -1425,9 +1470,17 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
     if method == "POST" && path == "/jobs/duplicates" {
         return check_job_duplicates(&mut stream, &payload, &app);
     }
+    if method == "POST" && path == "/queue/reorder" {
+        return reorder_queue(&mut stream, &payload, &app);
+    }
     if let Some(id) = path.strip_prefix("/jobs/") {
         if !valid_id(id.split('/').next().unwrap_or("")) {
             return response(&mut stream, 404, json!({"error":"Job tidak ditemukan."}));
+        }
+        if let Some(id) = id.strip_suffix("/move-top") {
+            if method == "POST" {
+                return move_job_top(&mut stream, id, &app);
+            }
         }
         if let Some(id) = id.strip_suffix("/pause") {
             if method == "POST" {
@@ -1471,9 +1524,14 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
         }
         if method == "GET" {
             let output_dir = app.output_dir();
+            let positions = app.queue_positions();
             let job = app.jobs.lock().unwrap().get(id).cloned();
             return match job {
-                Some(j) => response(&mut stream, 200, public_job(&j, &output_dir)),
+                Some(j) => {
+                    let mut pub_j = public_job(&j, &output_dir);
+                    pub_j["queuePosition"] = json!(positions.get(id).copied());
+                    response(&mut stream, 200, pub_j)
+                }
                 None => response(&mut stream, 404, json!({"error":"Job tidak ditemukan."})),
             };
         }
@@ -2379,6 +2437,42 @@ fn resolve_download_source_type(
     }
 }
 
+fn resolve_job_output_dir(
+    default_dir: &Path,
+    explicit_output_dir: Option<PathBuf>,
+    group_title: Option<&str>,
+    use_group_subfolder: bool,
+    output_format: OutputFormat,
+    audio_subfolders: bool,
+    audio_subfolder_name: &str,
+) -> (PathBuf, Option<PathBuf>) {
+    let has_explicit_dir = explicit_output_dir.is_some();
+    let mut target_dir = explicit_output_dir.unwrap_or_else(|| default_dir.to_path_buf());
+    let mut custom_target = has_explicit_dir;
+
+    if !has_explicit_dir && audio_subfolders && output_format.is_audio_only() {
+        let audio_folder = if audio_subfolder_name.trim().is_empty() {
+            DEFAULT_AUDIO_SUBFOLDER_NAME.to_owned()
+        } else {
+            sanitize_subfolder_name(audio_subfolder_name)
+        };
+        target_dir = target_dir.join(audio_folder);
+        custom_target = true;
+    }
+
+    if use_group_subfolder {
+        if let Some(title) = group_title {
+            target_dir = target_dir.join(sanitize_subfolder_name(title));
+            custom_target = true;
+        }
+    }
+
+    (
+        target_dir.clone(),
+        if custom_target { Some(target_dir) } else { None },
+    )
+}
+
 fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io::Result<()> {
     let Some(url) = p["url"].as_str() else {
         return response(
@@ -2429,11 +2523,34 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
             json!({"error":"FFmpeg is required for SRT conversion or embedding subtitles into MP4. Open Settings -> Engine & Tools to install FFmpeg, or add it to PATH."}),
         );
     }
-    let explicit_output_dir = p["outputDir"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let explicit_output_dir = match p.get("outputDir") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            if raw.trim().is_empty() {
+                None
+            } else {
+                let dir = match validate_output_dir_override(raw) {
+                    Ok(valid) => valid,
+                    Err(msg) => return response(stream, 400, json!({ "error": msg })),
+                };
+                if let Err(err) = fs::create_dir_all(&dir) {
+                    return response(
+                        stream,
+                        400,
+                        json!({ "error": format!("Cannot create or access outputDir folder: {err}") }),
+                    );
+                }
+                Some(dir)
+            }
+        }
+        Some(_) => {
+            return response(
+                stream,
+                400,
+                json!({ "error": "outputDir must be a folder path string or null." }),
+            );
+        }
+    };
     let raw_group_id = match p.get("groupId") {
         None | Some(Value::Null) => None,
         Some(Value::String(raw)) => {
@@ -2491,23 +2608,20 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
     } else {
         None
     };
+    let settings_snap = app.settings.read().unwrap().clone();
     let use_group_subfolder = p
         .get("groupSubfolder")
         .and_then(Value::as_bool)
-        .unwrap_or_else(|| app.settings.read().unwrap().group_subfolders);
-    let base_dir = explicit_output_dir
-        .clone()
-        .unwrap_or_else(|| app.output_dir());
-    let (effective_dir, output_dir) = if use_group_subfolder {
-        if let Some(title) = group_title.as_deref() {
-            let sub_dir = base_dir.join(sanitize_subfolder_name(title));
-            (sub_dir.clone(), Some(sub_dir))
-        } else {
-            (base_dir, explicit_output_dir)
-        }
-    } else {
-        (base_dir, explicit_output_dir)
-    };
+        .unwrap_or(settings_snap.group_subfolders);
+    let (effective_dir, output_dir) = resolve_job_output_dir(
+        &settings_snap.output_dir,
+        explicit_output_dir,
+        group_title.as_deref(),
+        use_group_subfolder,
+        output_format,
+        settings_snap.audio_subfolders,
+        &settings_snap.audio_subfolder_name,
+    );
     let url_hash = normalized_url_hash(url);
     let template = app.settings.read().unwrap().filename_template.clone();
     let quality_token = compact_quality_token(quality_id.as_deref(), quality_label.as_deref());
@@ -3783,6 +3897,36 @@ fn apply_settings_update(a: &Arc<App>, p: &Value) -> Result<Value, (u16, String)
         }
     }
 
+    if let Some(raw_audio_sub) = obj.get("audioSubfolders") {
+        match raw_audio_sub {
+            Value::Bool(val) => next.audio_subfolders = *val,
+            Value::Null => next.audio_subfolders = false,
+            _ => {
+                return Err((400, "audioSubfolders must be a boolean or null.".into()));
+            }
+        }
+    }
+
+    if let Some(raw_audio_name) = obj.get("audioSubfolderName") {
+        match raw_audio_name {
+            Value::Null => next.audio_subfolder_name = DEFAULT_AUDIO_SUBFOLDER_NAME.to_owned(),
+            Value::String(s) => {
+                let trimmed = s.trim();
+                next.audio_subfolder_name = if trimmed.is_empty() {
+                    DEFAULT_AUDIO_SUBFOLDER_NAME.to_owned()
+                } else {
+                    sanitize_subfolder_name(trimmed)
+                };
+            }
+            _ => {
+                return Err((
+                    400,
+                    "audioSubfolderName must be a folder name string or null.".into(),
+                ));
+            }
+        }
+    }
+
     save_engine_config(&a.data_dir, &next)
         .map_err(|err| (500, format!("Failed saving engine settings: {err}")))?;
     let next_max = next.max_concurrent_jobs;
@@ -4303,6 +4447,81 @@ fn apply_jobs_group_update(app: &Arc<App>, p: &Value) -> Result<Value, (u16, Str
 
 fn update_jobs_group(s: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io::Result<()> {
     match apply_jobs_group_update(app, p) {
+        Ok(res) => response(s, 200, res),
+        Err((status, msg)) => response(s, status, json!({"error": msg})),
+    }
+}
+
+fn move_job_to_top_inner(app: &Arc<App>, id: &str) -> Result<Value, (u16, String)> {
+    {
+        let jobs = app.jobs.lock().unwrap();
+        let Some(job) = jobs.get(id) else {
+            return Err((404, "Job tidak ditemukan.".into()));
+        };
+        if job["status"].as_str() != Some("queued") {
+            return Err((
+                409,
+                "Only queued downloads can be moved to the top of the queue.".into(),
+            ));
+        }
+    }
+    let queue_order = {
+        let mut sched = app.scheduler.lock().unwrap();
+        if !sched.queue.move_to_front(id) {
+            return Err((409, "Download is no longer waiting in the queue.".into()));
+        }
+        sched.queue.pending_job_ids()
+    };
+    app.notify_jobs();
+    Ok(json!({
+        "ok": true,
+        "id": id,
+        "queuePosition": 1,
+        "queueOrder": queue_order
+    }))
+}
+
+fn move_job_top(s: &mut TcpStream, id: &str, app: &Arc<App>) -> std::io::Result<()> {
+    match move_job_to_top_inner(app, id) {
+        Ok(res) => response(s, 200, res),
+        Err((status, msg)) => response(s, status, json!({"error": msg})),
+    }
+}
+
+fn reorder_queue_inner(app: &Arc<App>, p: &Value) -> Result<Value, (u16, String)> {
+    let raw_ids = p
+        .get("jobIds")
+        .or_else(|| p.get("order"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| (400, "jobIds array is required.".to_owned()))?;
+    if raw_ids.is_empty() {
+        return Err((400, "jobIds must contain at least one job ID.".into()));
+    }
+    let mut ids = Vec::with_capacity(raw_ids.len());
+    for item in raw_ids {
+        let Some(id) = item.as_str().map(str::trim).filter(|s| valid_id(s)) else {
+            return Err((400, "Invalid job ID in jobIds.".into()));
+        };
+        ids.push(id.to_owned());
+    }
+    let (changed, queue_order) = {
+        let mut sched = app.scheduler.lock().unwrap();
+        let changed = sched.queue.reorder_pending(&ids);
+        let order = sched.queue.pending_job_ids();
+        (changed, order)
+    };
+    if changed {
+        app.notify_jobs();
+    }
+    Ok(json!({
+        "ok": true,
+        "changed": changed,
+        "queueOrder": queue_order
+    }))
+}
+
+fn reorder_queue(s: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io::Result<()> {
+    match reorder_queue_inner(app, p) {
         Ok(res) => response(s, 200, res),
         Err((status, msg)) => response(s, status, json!({"error": msg})),
     }
@@ -5024,6 +5243,8 @@ mod tests {
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
             proxy_url: None,
             group_subfolders: false,
+            audio_subfolders: false,
+            audio_subfolder_name: DEFAULT_AUDIO_SUBFOLDER_NAME.to_owned(),
         };
         Arc::new(load_app(data_dir, job_dir, default_output_dir, settings, &root.join("legacy")).unwrap())
     }
@@ -5550,6 +5771,8 @@ mod tests {
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
             proxy_url: None,
             group_subfolders: false,
+            audio_subfolders: false,
+            audio_subfolder_name: DEFAULT_AUDIO_SUBFOLDER_NAME.to_owned(),
         };
         let app = Arc::new(
             load_app(portable_data.clone(), job_dir, downloads, settings, &root.join("legacy"))
@@ -5783,6 +6006,8 @@ mod tests {
                 filename_template: DEFAULT_FILENAME_TEMPLATE.into(),
                 proxy_url: None,
                 group_subfolders: false,
+                audio_subfolders: false,
+                audio_subfolder_name: DEFAULT_AUDIO_SUBFOLDER_NAME.to_owned(),
             },
             &root,
         )
@@ -6872,6 +7097,201 @@ mod tests {
         assert_eq!(noop_res["movedCount"], 0);
         assert!(dir_2027.join("song1.mp4").is_file());
         assert!(!dir_2027.join("song1 (1).mp4").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn queue_move_top_and_reorder_update_dispatch_order_and_sse() {
+        let root = temp_engine_dir("queue-priority");
+        let app = test_app(&root, 1);
+
+        let mut launched = Vec::new();
+        let make_task = |job_id: &str| {
+            let job = json!({
+                "id": job_id,
+                "schemaVersion": 1,
+                "sourceType": "hls",
+                "outputFormat": "mp4",
+                "status": "queued",
+                "phase": "queued",
+                "progress": 0,
+                "createdAt": 1000,
+                "updatedAt": 1000,
+                "fileName": format!("{job_id}.mp4"),
+                "sourceUrl": format!("https://cdn.example.com/{job_id}.m3u8")
+            });
+            app.jobs.lock().unwrap().insert(job_id.to_owned(), job);
+            let run_id = app.alloc_run_id();
+            PendingTask {
+                job_id: job_id.to_owned(),
+                run_id,
+                params: DownloadParams {
+                    url: format!("https://cdn.example.com/{job_id}.m3u8"),
+                    source_type: "hls".to_owned(),
+                    quality_id: None,
+                    concurrency: 4,
+                    use_proxy: false,
+                    file_name: format!("{job_id}.mp4"),
+                    output_dir: None,
+                    browser_headers: HashMap::new(),
+                    prior_elapsed_ms: 0,
+                    clip: None,
+                    subtitles: None,
+                },
+                control: RunControl::new(),
+            }
+        };
+
+        let mut tasks: HashMap<String, PendingTask> = HashMap::new();
+        for id in ["10001-1", "10001-2", "10001-3", "10001-4"] {
+            let task = make_task(id);
+            let run_id = task.run_id;
+            app.job_run_ids.lock().unwrap().insert(id.to_owned(), run_id);
+            app.controls
+                .lock()
+                .unwrap()
+                .insert(id.to_owned(), (run_id, task.control.clone()));
+            let mut sched = app.scheduler.lock().unwrap();
+            sched.pending_tasks.insert(run_id, task);
+            sched.queue.enqueue(id, run_id);
+        }
+
+        // Dispatch 10001-1 into the single active slot; 10001-2, 10001-3, 10001-4 stay queued.
+        dispatch_queued_with(&app, |task, _| {
+            launched.push(task.job_id.clone());
+            tasks.insert(task.job_id.clone(), task);
+        });
+        assert_eq!(launched, vec!["10001-1".to_owned()]);
+
+        // Active job cannot be moved to top of queue.
+        let err = move_job_to_top_inner(&app, "10001-1").unwrap_err();
+        assert_eq!(err.0, 409);
+
+        // Move 10001-4 to top and verify SSE sequence bumped + jobs_snapshot queuePosition updated.
+        let seq_before = app.events.current();
+        let top_res = move_job_to_top_inner(&app, "10001-4").unwrap();
+        assert_eq!(top_res["queuePosition"], 1);
+        assert_eq!(top_res["queueOrder"], json!(["10001-4", "10001-2", "10001-3"]));
+        assert!(app.events.current() > seq_before);
+
+        let snap = app.jobs_snapshot();
+        let snap_jobs = snap["jobs"].as_array().unwrap();
+        let pos_of = |id: &str| {
+            snap_jobs
+                .iter()
+                .find(|j| j["id"] == id)
+                .unwrap()["queuePosition"]
+                .clone()
+        };
+        assert!(pos_of("10001-1").is_null());
+        assert_eq!(pos_of("10001-4"), 1);
+        assert_eq!(pos_of("10001-2"), 2);
+        assert_eq!(pos_of("10001-3"), 3);
+
+        // Reorder queue explicitly to ["10001-3", "10001-4", "10001-2"].
+        let reorder_res = reorder_queue_inner(
+            &app,
+            &json!({ "jobIds": ["10001-3", "10001-4", "10001-2"] }),
+        )
+        .unwrap();
+        assert_eq!(reorder_res["changed"], true);
+        assert_eq!(reorder_res["queueOrder"], json!(["10001-3", "10001-4", "10001-2"]));
+
+        // Finish 10001-1 -> 10001-3 dispatches next, then 10001-4, then 10001-2.
+        for expected in ["10001-3", "10001-4", "10001-2"] {
+            let (prev_id, prev_run) = {
+                let t = tasks.values().next().unwrap();
+                (t.job_id.clone(), t.run_id)
+            };
+            tasks.remove(&prev_id);
+            {
+                let mut sched = app.scheduler.lock().unwrap();
+                sched.queue.finish(prev_run);
+            }
+            dispatch_queued_with(&app, |task, _| {
+                launched.push(task.job_id.clone());
+                tasks.insert(task.job_id.clone(), task);
+            });
+            assert_eq!(launched.last().unwrap(), expected);
+        }
+        assert_eq!(launched, vec!["10001-1", "10001-3", "10001-4", "10001-2"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_output_dir_override_and_audio_subfolder_routing() {
+        let root = temp_engine_dir("output-routing");
+        let app = test_app(&root, 2);
+        let base_dir = app.output_dir();
+        let explicit_dir = root.join("custom-override");
+
+        // Default MP4 stays in base_dir.
+        let (eff_mp4, rec_mp4) = resolve_job_output_dir(
+            &base_dir,
+            None,
+            None,
+            false,
+            OutputFormat::Mp4,
+            true,
+            "Audio",
+        );
+        assert_eq!(eff_mp4, base_dir);
+        assert_eq!(rec_mp4, None);
+
+        // Audio-only routes into sanitized audio subfolder when enabled and no explicit override.
+        let (eff_m4a, rec_m4a) = resolve_job_output_dir(
+            &base_dir,
+            None,
+            None,
+            false,
+            OutputFormat::M4a,
+            true,
+            "Music:Clips?",
+        );
+        assert_eq!(eff_m4a, base_dir.join("Music_Clips_"));
+        assert_eq!(rec_m4a, Some(base_dir.join("Music_Clips_")));
+
+        // Combined audio subfolder + group subfolder.
+        let (eff_combo, _) = resolve_job_output_dir(
+            &base_dir,
+            None,
+            Some("Podcast Ep 1"),
+            true,
+            OutputFormat::Mp3,
+            true,
+            "Audio",
+        );
+        assert_eq!(eff_combo, base_dir.join("Audio").join("Podcast Ep 1"));
+
+        // Explicit per-download outputDir override takes precedence over audio subfolder.
+        let (eff_override, rec_override) = resolve_job_output_dir(
+            &base_dir,
+            Some(explicit_dir.clone()),
+            None,
+            false,
+            OutputFormat::Mp3,
+            true,
+            "Audio",
+        );
+        assert_eq!(eff_override, explicit_dir);
+        assert_eq!(rec_override, Some(explicit_dir));
+
+        // Settings update persists audioSubfolders & audioSubfolderName.
+        let snap = apply_settings_update(
+            &app,
+            &json!({ "audioSubfolders": true, "audioSubfolderName": "Music:Box" }),
+        )
+        .unwrap();
+        assert_eq!(snap["audioSubfolders"], true);
+        assert_eq!(snap["audioSubfolderName"], "Music_Box");
+        let reloaded = load_engine_config(&app.data_dir, &app.default_output_dir);
+        assert!(reloaded.audio_subfolders);
+        assert_eq!(reloaded.audio_subfolder_name, "Music_Box");
+
+        // Invalid outputDir override is rejected.
+        assert!(validate_output_dir_override("relative/folder").is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

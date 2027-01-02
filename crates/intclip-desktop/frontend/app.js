@@ -49,6 +49,8 @@ let maxConcurrentJobs = 2;
 let speedLimitKBps = 0;
 let filenameTemplate = "{title}";
 let groupSubfolders = true;
+let audioSubfolders = false;
+let audioSubfolderName = "Audio";
 let partialCacheBytes = 0;
 let partialCacheCount = 0;
 let addMode = "single";
@@ -340,6 +342,65 @@ async function resumeJob(id) {
   }
 }
 
+async function moveJobToTop(id) {
+  if (!id || !online) return;
+  try {
+    await call("POST", `/jobs/${id}/move-top`, {});
+    await refreshJobs();
+  } catch (error) {
+    message(error);
+  }
+}
+
+function currentQueuedOrder() {
+  return jobs
+    .filter(j => j.status === "queued" && Number.isFinite(j.queuePosition))
+    .sort((a, b) => a.queuePosition - b.queuePosition)
+    .map(j => j.id);
+}
+
+async function moveJobsToTop(jobIds) {
+  const ids = Array.isArray(jobIds) ? jobIds.filter(Boolean) : [];
+  if (!ids.length || !online) return;
+  const current = currentQueuedOrder();
+  const idSet = new Set(ids);
+  const nextOrder = [
+    ...current.filter(id => idSet.has(id)),
+    ...ids.filter(id => !current.includes(id)),
+    ...current.filter(id => !idSet.has(id))
+  ];
+  try {
+    await call("POST", "/queue/reorder", { jobIds: nextOrder });
+    await refreshJobs();
+  } catch (error) {
+    message(error);
+  }
+}
+
+async function reorderQueueRelative(draggedIds, targetJobId, position) {
+  const ids = Array.isArray(draggedIds) ? draggedIds.filter(Boolean) : [];
+  if (!ids.length || !targetJobId || !online) return;
+  const current = currentQueuedOrder();
+  const idSet = new Set(ids);
+  const moving = current.filter(id => idSet.has(id));
+  if (!moving.length) return;
+  const rest = current.filter(id => !idSet.has(id));
+  const targetIdx = rest.indexOf(targetJobId);
+  if (targetIdx === -1) return;
+  const insertIdx = position === "after" ? targetIdx + 1 : targetIdx;
+  const nextOrder = [
+    ...rest.slice(0, insertIdx),
+    ...moving,
+    ...rest.slice(insertIdx)
+  ];
+  try {
+    await call("POST", "/queue/reorder", { jobIds: nextOrder });
+    await refreshJobs();
+  } catch (error) {
+    message(error);
+  }
+}
+
 function element(tag, text, className) {
   const node = document.createElement(tag);
   if (text !== undefined) node.textContent = text;
@@ -464,10 +525,20 @@ function compareJobs(a, b, mode) {
     case "status": {
       const rA = statusRank[jobCategory(a)] ?? 9;
       const rB = statusRank[jobCategory(b)] ?? 9;
-      return rA - rB || timeB - timeA;
+      if (rA !== rB) return rA - rB;
+      if (a.status === "queued" && b.status === "queued") {
+        return (a.queuePosition ?? 999999) - (b.queuePosition ?? 999999);
+      }
+      if (a.status === "queued" && active(b)) return 1;
+      if (b.status === "queued" && active(a)) return -1;
+      return timeB - timeA;
     }
     case "newest":
     default:
+      if (a.status === "queued" && b.status === "queued"
+        && Number.isFinite(a.queuePosition) && Number.isFinite(b.queuePosition)) {
+        return a.queuePosition - b.queuePosition;
+      }
       return timeB - timeA;
   }
 }
@@ -491,7 +562,12 @@ function pluralFiles(count) {
 function buildRowSubtitle(job) {
   if (job.status === "queued") {
     const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 0)));
-    return { text: pct > 0 ? `Waiting in queue · ${pct}% saved` : "Waiting in queue…", isError: false };
+    const qLabel = job.queuePosition === 1
+      ? "Next in queue"
+      : (Number.isFinite(job.queuePosition) && job.queuePosition > 1
+        ? `Queue #${job.queuePosition}`
+        : "Waiting in queue…");
+    return { text: pct > 0 ? `${qLabel} · ${pct}% saved` : qLabel, isError: false };
   }
   if (job.status === "paused") {
     const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 0)));
@@ -594,7 +670,8 @@ const iconPaths = {
   delete: "M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5",
   edit: "M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z",
   ungroup: "M15 7h2a5 5 0 0 1 0 10h-2m-6 0H7A5 5 0 0 1 7 7h2",
-  group: "M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 11v6M9 14h6"
+  group: "M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 11v6M9 14h6",
+  "move-top": "M5 5h14M12 19V9M7 14l5-5 5 5"
 };
 
 function loadCollapsedGroups() {
@@ -830,6 +907,16 @@ function syncSelectionUI() {
   ungroupBtn.hidden = groupedCount === 0;
   ungroupBtn.textContent = groupedCount === 1 ? "Ungroup (1)" : `Ungroup (${groupedCount})`;
 
+  const queuedSelected = selectedJobs.filter(j => j.status === "queued");
+  const moveTopBtn = byId("bulk-move-top");
+  if (moveTopBtn) {
+    const alreadyTopOnly = queuedSelected.length === 1 && queuedSelected[0].queuePosition === 1;
+    moveTopBtn.hidden = queuedSelected.length === 0 || alreadyTopOnly;
+    moveTopBtn.textContent = queuedSelected.length === 1
+      ? "Download next"
+      : `Download next (${queuedSelected.length})`;
+  }
+
   const resumeBtn = byId("bulk-resume");
   resumeBtn.hidden = resumableCount === 0;
   resumeBtn.textContent = resumableCount === 1 ? "Resume (1)" : `Resume (${resumableCount})`;
@@ -917,13 +1004,16 @@ function renderSelection() {
     ["Speed", isActive && !isQueued && !isPostProcess ? `${formatSize(job.speedBytesPerSec || 0)}/s` : "—"],
     ["Segments", job.sourceType !== "hls" && !job.totalSegments ? "—" : `${job.completedSegments || 0} / ${job.totalSegments || 0}`],
     ["Quality", job.qualityLabel || "—"],
+    ...(isQueued && Number.isFinite(job.queuePosition)
+      ? [["Queue", job.queuePosition === 1 ? "#1 (Next)" : `#${job.queuePosition}`]]
+      : []),
     ...(job.clipLabel ? [["Clip", job.clipAccurate ? `${job.clipLabel} (exact)` : job.clipLabel]] : []),
     ...(job.subtitleLabel || job.subtitleLanguages?.length ? [[
       "Subtitles",
       `${job.subtitleLabel || job.subtitleLanguages.join(", ")}${Array.isArray(job.subtitleFiles) && job.subtitleFiles.length ? ` (${job.subtitleFiles.length} file${job.subtitleFiles.length === 1 ? "" : "s"})` : ""}`
     ]] : []),
     ["Connection", job.route || "—"],
-    ["Location", job.output?.path || "—", "path-value"]
+    ["Location", job.output?.path || job.outputDir || downloadDir || "—", "path-value"]
   ];
   byId("detail-fields").replaceChildren(...fields.map(([label, value, cls]) => {
     const line = element("div", undefined, "field-line");
@@ -937,6 +1027,8 @@ function renderSelection() {
   const retryable = canRetry(job);
   const pausable = canPause(job);
   const resumable = canResume(job);
+  const detailMoveTop = byId("detail-move-top");
+  if (detailMoveTop) detailMoveTop.hidden = !(isQueued && job.queuePosition !== 1);
   byId("detail-resume").hidden = !resumable;
   byId("detail-pause").hidden = !pausable;
   byId("detail-retry").hidden = !retryable;
@@ -1001,6 +1093,7 @@ function ensureJobRow(job) {
 
   const actions = element("div", undefined, "row-actions");
   actions.append(
+    rowAction("move-top", "Move to top of queue", () => moveJobToTop(job.id)),
     rowAction("pause", "Pause download", () => pauseJob(job.id)),
     rowAction("resume", "Resume download", () => resumeJob(job.id)),
     rowAction("retry", "Retry download", () => retryJob(job.id)),
@@ -1026,6 +1119,7 @@ function ensureJobRow(job) {
       targetGroupId: null,
       targetJobId: null,
       targetUngroup: false,
+      targetReorder: null,
       scrollRaf: 0
     };
   });
@@ -1052,12 +1146,18 @@ function updateJobRow(row, job, inGroup, showGroupTag, isGroupLast = false) {
   const resumable = canResume(job);
   const retryable = canRetry(job);
   const isQueued = job.status === "queued";
+  const moveTopBtn = row.querySelector(".row-action.move-top");
   const pauseBtn = row.querySelector(".row-action.pause");
   const resumeBtn = row.querySelector(".row-action.resume");
   const retryBtn = row.querySelector(".row-action.retry");
   const playBtn = row.querySelector(".row-action.play");
   const folderBtn = row.querySelector(".row-action.folder");
   const deleteBtn = row.querySelector(".row-action.delete");
+  if (moveTopBtn) {
+    moveTopBtn.hidden = !isQueued;
+    moveTopBtn.disabled = job.queuePosition === 1;
+    setTooltip(moveTopBtn, job.queuePosition === 1 ? "Already next in queue" : "Move to top of queue");
+  }
   pauseBtn.hidden = !pausable;
   resumeBtn.hidden = !resumable;
   retryBtn.hidden = !retryable;
@@ -1653,6 +1753,11 @@ function renderJobs() {
     for (const group of groupedMap.values()) {
       group.items.sort((a, b) => {
         if ((sortMode === "newest" || sortMode === "oldest")
+          && a.status === "queued" && b.status === "queued"
+          && Number.isFinite(a.queuePosition) && Number.isFinite(b.queuePosition)) {
+          return a.queuePosition - b.queuePosition;
+        }
+        if ((sortMode === "newest" || sortMode === "oldest")
           && Number.isFinite(a.groupIndex)
           && Number.isFinite(b.groupIndex)
           && a.groupIndex !== b.groupIndex) {
@@ -2026,6 +2131,12 @@ function applyEngineSettingsSnapshot(data) {
   if (typeof data.groupSubfolders === "boolean") {
     groupSubfolders = data.groupSubfolders;
   }
+  if (typeof data.audioSubfolders === "boolean") {
+    audioSubfolders = data.audioSubfolders;
+  }
+  if (typeof data.audioSubfolderName === "string" && data.audioSubfolderName.trim()) {
+    audioSubfolderName = data.audioSubfolderName.trim();
+  }
   if (typeof data.partialCacheBytes === "number" && Number.isFinite(data.partialCacheBytes)) {
     partialCacheBytes = Math.max(0, Math.round(data.partialCacheBytes));
   }
@@ -2077,6 +2188,21 @@ async function refreshProxyAuthStatus() {
 
 function setGroupSubfolderFeedback(text, variant) {
   const el = byId("setting-group-subfolder-feedback");
+  if (!el) return;
+  if (!text) {
+    el.hidden = true;
+    el.textContent = "";
+    el.classList.remove("ok", "error");
+    return;
+  }
+  el.textContent = text;
+  el.classList.remove("ok", "error");
+  if (variant) el.classList.add(variant);
+  el.hidden = false;
+}
+
+function setAudioSubfolderFeedback(text, variant) {
+  const el = byId("setting-audio-subfolder-feedback");
   if (!el) return;
   if (!text) {
     el.hidden = true;
@@ -2219,6 +2345,22 @@ function syncSettingsUI() {
     groupSubfoldersEl.checked = groupSubfolders === true;
     groupSubfoldersEl.disabled = !online;
   }
+  const audioSubfoldersEl = byId("setting-audio-subfolders");
+  if (audioSubfoldersEl) {
+    audioSubfoldersEl.checked = audioSubfolders === true;
+    audioSubfoldersEl.disabled = !online;
+  }
+  const audioSubRow = byId("setting-audio-subfolder-row");
+  if (audioSubRow) audioSubRow.hidden = !audioSubfolders;
+  const audioSubNameEl = byId("setting-audio-subfolder-name");
+  if (audioSubNameEl) {
+    if (document.activeElement !== audioSubNameEl) {
+      audioSubNameEl.value = audioSubfolderName || "Audio";
+    }
+    audioSubNameEl.disabled = !online;
+  }
+  const audioSubSaveBtn = byId("setting-audio-subfolder-save");
+  if (audioSubSaveBtn) audioSubSaveBtn.disabled = !online;
 
   if (online && engineHealth) {
     const name = engineHealth.engine || "IntClip Rust Engine";
@@ -2953,6 +3095,15 @@ function resetAddDialog() {
   syncExistingGroupsDatalist();
   syncAddGroupInput("single", true);
   syncAddGroupInput("batch", true);
+  for (const mode of ["single", "batch", "playlist"]) {
+    const input = byId(`add-${mode}-output-dir`);
+    const clearBtn = byId(`add-${mode}-output-clear`);
+    if (input) {
+      input.value = "";
+      input.placeholder = downloadDir ? `Default (${downloadDir})` : "Default download folder";
+    }
+    if (clearBtn) clearBtn.hidden = true;
+  }
   byId("add-batch-count").textContent = "Paste one or more HTTP/HTTPS URLs to queue.";
   byId("add-batch-count").classList.remove("warn");
   byId("add-name").value = "";
@@ -3244,6 +3395,15 @@ function openAddDialog() {
   syncExistingGroupsDatalist();
   syncAddGroupInput("single", true);
   syncAddGroupInput("batch", true);
+  for (const mode of ["single", "batch", "playlist"]) {
+    const input = byId(`add-${mode}-output-dir`);
+    const clearBtn = byId(`add-${mode}-output-clear`);
+    if (input) {
+      input.value = "";
+      input.placeholder = downloadDir ? `Default (${downloadDir})` : "Default download folder";
+    }
+    if (clearBtn) clearBtn.hidden = true;
+  }
   byId("add-ffmpeg-hint").hidden = ffmpegAvailable !== false;
   byId("add-ytdlp-hint").hidden = ytdlpAvailable !== false;
   byId("add-dialog").showModal();
@@ -3454,6 +3614,8 @@ async function submitBatchDownloads() {
       payload.groupIndex = idx + 1;
       payload.groupSubfolder = groupCfg.groupSubfolder;
     }
+    const batchOutDir = byId("add-batch-output-dir")?.value.trim();
+    if (batchOutDir) payload.outputDir = batchOutDir;
     try {
       const result = await call("POST", "/download", payload);
       queued++;
@@ -4028,6 +4190,8 @@ async function submitPlaylistDownloads() {
       payload.groupIndex = Number.isFinite(entry.index) ? entry.index : (idx + 1);
       payload.groupSubfolder = groupSubfolder;
     }
+    const playlistOutDir = byId("add-playlist-output-dir")?.value.trim();
+    if (playlistOutDir) payload.outputDir = playlistOutDir;
     if (useSubs) {
       payload.subtitleMode = sub.mode;
       payload.subtitleLanguages = sub.languages;
@@ -4114,6 +4278,8 @@ async function submitAddDownload() {
       body.groupSource = groupCfg.groupSource;
       body.groupSubfolder = groupCfg.groupSubfolder;
     }
+    const singleOutDir = byId("add-single-output-dir")?.value.trim();
+    if (singleOutDir) body.outputDir = singleOutDir;
     if (clipState.active) {
       if (clipState.startSeconds !== null) body.clipStartSeconds = clipState.startSeconds;
       if (clipState.endSeconds !== null) body.clipEndSeconds = clipState.endSeconds;
@@ -4160,6 +4326,44 @@ byId("setting-group-subfolders").addEventListener("change", async event => {
   } catch (error) {
     syncSettingsUI();
     setGroupSubfolderFeedback(String(error), "error");
+  }
+});
+byId("setting-audio-subfolders").addEventListener("change", async event => {
+  if (!online) return;
+  const checked = event.target.checked === true;
+  try {
+    const res = await call("POST", "/settings", { audioSubfolders: checked });
+    applyEngineSettingsSnapshot(res);
+    syncSettingsUI();
+    setAudioSubfolderFeedback(
+      checked
+        ? `Audio-only downloads will be saved into <output_dir>/${audioSubfolderName || "Audio"}/.`
+        : "Audio-only downloads will use the default output folder.",
+      "ok"
+    );
+  } catch (error) {
+    syncSettingsUI();
+    setAudioSubfolderFeedback(String(error), "error");
+  }
+});
+async function saveAudioSubfolderNameSetting() {
+  if (!online) return;
+  const raw = byId("setting-audio-subfolder-name")?.value.trim() || "Audio";
+  try {
+    const res = await call("POST", "/settings", { audioSubfolderName: raw });
+    applyEngineSettingsSnapshot(res);
+    syncSettingsUI();
+    setAudioSubfolderFeedback(`Audio subfolder set to "${audioSubfolderName}".`, "ok");
+  } catch (error) {
+    syncSettingsUI();
+    setAudioSubfolderFeedback(String(error), "error");
+  }
+}
+byId("setting-audio-subfolder-save").addEventListener("click", saveAudioSubfolderNameSetting);
+byId("setting-audio-subfolder-name").addEventListener("keydown", event => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    saveAudioSubfolderNameSetting();
   }
 });
 byId("setting-clear-partial").addEventListener("click", async () => {
@@ -4871,6 +5075,41 @@ byId("add-sub-clear").addEventListener("click", () => {
 byId("add-start").addEventListener("click", submitAddDownload);
 byId("add-single-group-input").addEventListener("input", () => syncAddGroupInput("single"));
 byId("add-batch-group-input").addEventListener("input", () => syncAddGroupInput("batch"));
+function initAddOutputDirPicker(mode) {
+  const input = byId(`add-${mode}-output-dir`);
+  const browseBtn = byId(`add-${mode}-output-browse`);
+  const clearBtn = byId(`add-${mode}-output-clear`);
+  if (!input) return;
+  const syncClear = () => {
+    if (clearBtn) clearBtn.hidden = !input.value.trim();
+  };
+  input.addEventListener("input", syncClear);
+  if (browseBtn) {
+    browseBtn.addEventListener("click", async () => {
+      try {
+        const chosen = await invoke("pick_download_folder", {
+          initialDir: input.value.trim() || downloadDir || null
+        });
+        if (typeof chosen === "string" && chosen.trim()) {
+          input.value = chosen.trim();
+          syncClear();
+        }
+      } catch (error) {
+        byId("add-error").textContent = String(error);
+        byId("add-error").hidden = false;
+      }
+    });
+  }
+  if (clearBtn) {
+    clearBtn.addEventListener("click", () => {
+      input.value = "";
+      syncClear();
+    });
+  }
+}
+initAddOutputDirPicker("single");
+initAddOutputDirPicker("batch");
+initAddOutputDirPicker("playlist");
 byId("view-mode-toggle").addEventListener("click", () => {
   settings.viewMode = settings.viewMode === "flat" ? "grouped" : "flat";
   saveSettings();
@@ -4894,10 +5133,14 @@ function activatePointerDrag() {
     : [pointerDrag.jobId];
   const hasVisibleGroup = [...groupRows.values()].some(g => !g.hidden);
   const anyGrouped = ids.some(dragId => Boolean(jobs.find(j => j.id === dragId)?.groupId));
+  const allDraggedQueued = ids.every(dragId => jobs.find(j => j.id === dragId)?.status === "queued");
+  const hasOtherVisibleQueued = allDraggedQueued && [...rows.entries()].some(
+    ([rowId, r]) => !r.hidden && !ids.includes(rowId) && jobs.find(j => j.id === rowId)?.status === "queued"
+  );
   const hasOtherVisibleUngrouped = [...rows.entries()].some(
     ([rowId, r]) => !r.hidden && !ids.includes(rowId) && !jobs.find(j => j.id === rowId)?.groupId
   );
-  if (!hasVisibleGroup && !anyGrouped && !hasOtherVisibleUngrouped) {
+  if (!hasVisibleGroup && !anyGrouped && !hasOtherVisibleUngrouped && !hasOtherVisibleQueued) {
     pointerDrag = null;
     return;
   }
@@ -4950,7 +5193,10 @@ function updatePointerDragPosition(clientX, clientY) {
   let targetGroupId = null;
   let targetJobId = null;
   let targetUngroup = false;
+  let targetReorder = null;
   const anyGrouped = draggingJobIds.some(dragId => Boolean(jobs.find(j => j.id === dragId)?.groupId));
+  const allDraggedQueued = draggingJobIds.every(dragId => jobs.find(j => j.id === dragId)?.status === "queued");
+  const firstDraggedJob = jobs.find(j => j.id === draggingJobIds[0]);
   const stack = document.elementsFromPoint(clientX, clientY);
   for (const el of stack) {
     if (el.id === "ungroup-drop-zone" && !el.hidden && anyGrouped) {
@@ -4965,6 +5211,23 @@ function updatePointerDragPosition(clientX, clientY) {
     const jRow = el.closest?.(".job-row");
     if (jRow && !jRow.hidden && jRow.dataset.id) {
       const hitJob = jobs.find(j => j.id === jRow.dataset.id);
+      if (allDraggedQueued && hitJob?.status === "queued" && !draggingJobIds.includes(hitJob.id)) {
+        const jRect = jRow.getBoundingClientRect();
+        const relY = (clientY - jRect.top) / Math.max(1, jRect.height);
+        const sameGroupOrFlat = settings.viewMode === "flat"
+          || (hitJob.groupId || "") === (firstDraggedJob?.groupId || "");
+        if (sameGroupOrFlat || (!hitJob.groupId && (relY < 0.28 || relY > 0.72))) {
+          const position = relY < 0.5 ? "before" : "after";
+          const current = currentQueuedOrder();
+          const rest = current.filter(id => !draggingJobIds.includes(id));
+          const targetIdx = rest.indexOf(hitJob.id);
+          const previewPos = targetIdx >= 0
+            ? (position === "after" ? targetIdx + 2 : targetIdx + 1)
+            : 1;
+          targetReorder = { jobId: hitJob.id, position, previewPos };
+          break;
+        }
+      }
       if (hitJob?.groupId) {
         targetGroupId = hitJob.groupId;
         break;
@@ -4984,13 +5247,18 @@ function updatePointerDragPosition(clientX, clientY) {
   pointerDrag.targetGroupId = targetGroupId;
   pointerDrag.targetJobId = targetJobId;
   pointerDrag.targetUngroup = targetUngroup;
+  pointerDrag.targetReorder = targetReorder;
 
-  for (const [, r] of rows) r.classList.remove("drop-target");
+  for (const [, r] of rows) r.classList.remove("drop-target", "drop-before", "drop-after");
   for (const [, gRow] of groupRows) gRow.classList.remove("drop-target");
   const dropZone = byId("ungroup-drop-zone");
   if (dropZone) dropZone.classList.remove("drop-target");
 
-  if (targetGroupId) {
+  if (targetReorder) {
+    rows.get(targetReorder.jobId)?.classList.add(
+      targetReorder.position === "before" ? "drop-before" : "drop-after"
+    );
+  } else if (targetGroupId) {
     groupRows.get(targetGroupId)?.classList.add("drop-target");
   } else if (targetJobId) {
     rows.get(targetJobId)?.classList.add("drop-target");
@@ -5000,7 +5268,13 @@ function updatePointerDragPosition(clientX, clientY) {
 
   const badgeEl = byId("drag-ghost-badge");
   if (ghost && badgeEl) {
-    if (targetGroupId) {
+    if (targetReorder) {
+      badgeEl.textContent = targetReorder.previewPos === 1
+        ? "Next in queue"
+        : `Queue #${targetReorder.previewPos}`;
+      badgeEl.hidden = false;
+      ghost.classList.remove("is-ungroup", "is-create");
+    } else if (targetGroupId) {
       const title = groupRows.get(targetGroupId)?.dataset.groupTitle || "Group";
       badgeEl.textContent = `+ ${title}`;
       badgeEl.hidden = false;
@@ -5047,14 +5321,14 @@ function tickPointerDragAutoScroll() {
 
 async function finishPointerDrag(commit) {
   if (!pointerDrag) return;
-  const { active, targetGroupId, targetJobId, targetUngroup, scrollRaf } = pointerDrag;
+  const { active, targetGroupId, targetJobId, targetUngroup, targetReorder, scrollRaf } = pointerDrag;
   const ids = [...draggingJobIds];
   if (scrollRaf) cancelAnimationFrame(scrollRaf);
   pointerDrag = null;
   draggingJobIds = [];
 
   document.body.classList.remove("is-dragging-jobs");
-  for (const [, r] of rows) r.classList.remove("dragging", "drop-target");
+  for (const [, r] of rows) r.classList.remove("dragging", "drop-target", "drop-before", "drop-after");
   for (const [, g] of groupRows) g.classList.remove("drop-target");
   const dropZone = byId("ungroup-drop-zone");
   if (dropZone) {
@@ -5070,7 +5344,9 @@ async function finishPointerDrag(commit) {
   if (!active) return;
   suppressClickAfterDragUntil = Date.now() + 250;
 
-  if (commit && targetGroupId) {
+  if (commit && targetReorder) {
+    await reorderQueueRelative(ids, targetReorder.jobId, targetReorder.position);
+  } else if (commit && targetGroupId) {
     const toMove = ids.filter(dragId => jobs.find(j => j.id === dragId)?.groupId !== targetGroupId);
     if (toMove.length) {
       await assignJobsToGroup(toMove, { groupId: targetGroupId });
@@ -5235,6 +5511,17 @@ byId("bulk-clear").addEventListener("click", () => {
 byId("bulk-delete").addEventListener("click", () => {
   openDelete([...checkedIds]);
 });
+byId("bulk-move-top").addEventListener("click", async () => {
+  const targets = [...checkedIds]
+    .map(id => jobs.find(item => item.id === id))
+    .filter(job => job && job.status === "queued")
+    .map(job => job.id);
+  if (!targets.length) return;
+  const btn = byId("bulk-move-top");
+  btn.disabled = true;
+  try { await moveJobsToTop(targets); }
+  finally { btn.disabled = false; }
+});
 byId("bulk-resume").addEventListener("click", async () => {
   const targets = [...checkedIds]
     .map(id => jobs.find(item => item.id === id))
@@ -5329,6 +5616,14 @@ byId("delete-confirm").addEventListener("click", async () => {
 });
 
 byId("close-details").addEventListener("click", () => selectJob(null));
+byId("detail-move-top").addEventListener("click", async () => {
+  const id = selectedId;
+  if (!id) return;
+  const btn = byId("detail-move-top");
+  btn.disabled = true;
+  try { await moveJobToTop(id); }
+  finally { btn.disabled = false; }
+});
 byId("detail-resume").addEventListener("click", async () => {
   const id = selectedId;
   if (!id) return;
