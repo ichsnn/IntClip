@@ -1,0 +1,118 @@
+name: Android & Mobile Cross-Check
+
+on:
+  push:
+    branches: [dev, master]
+    paths:
+      - "crates/intclip-core/**"
+      - "crates/intclip-hls/**"
+      - "crates/intclip-engine/**"
+      - "crates/intclip-shields/**"
+      - "crates/intclip-mobile/**"
+      - ".github/workflows/android.yml"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cross-check-core:
+    name: Cross-check Rust core (Android & iOS targets)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust mobile targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cross-check workspace crates for Android arm64
+        run: cargo check --workspace --target aarch64-linux-android
+
+      - name: Cross-check workspace crates for iOS arm64
+        run: cargo check --workspace --target aarch64-apple-ios
+
+  build-android-apk:
+    name: Build Android APK (arm64-v8a + universal)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 27
+        run: sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Install Rust & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Install cargo-binstall & Tauri CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install tauri-cli
+        run: cargo binstall tauri-cli --version "^2" --no-confirm
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            crates/intclip-mobile -> crates/intclip-mobile/target
+
+      - name: Verify mobile JS syntax & strict CSP
+        run: |
+          node --check crates/intclip-mobile/frontend/app.js
+          ! grep -rnE 'title=|onclick=|style=|setAttribute\("style' crates/intclip-mobile/frontend/index.html crates/intclip-mobile/frontend/app.js
+
+      - name: Initialize Tauri Android project & apply Kotlin plugin overlay
+        working-directory: crates/intclip-mobile
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          cargo tauri android init --ci
+          cp -r android/src/main/java/* gen/android/app/src/main/java/
+
+      - name: Build Android APKs
+        working-directory: crates/intclip-mobile
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: cargo tauri android build --apk
+
+      - name: Package APKs & SHA256SUMS.txt
+        shell: bash
+        run: |
+          mkdir -p dist-android
+          find crates/intclip-mobile/gen/android/app/build/outputs/apk -name "*.apk" -exec cp {} dist-android/ \;
+          cd dist-android
+          sha256sum *.apk > SHA256SUMS.txt
+          ls -la
+
+      - name: Upload Android APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: intclip-android-apk
+          path: dist-android/*
+          if-no-files-found: error

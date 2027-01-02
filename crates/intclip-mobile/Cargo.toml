@@ -1,0 +1,26 @@
+[package]
+name = "intclip-mobile"
+version = "0.4.0"
+edition = "2024"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "intclip_mobile_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+intclip-core = { path = "../intclip-core" }
+intclip-engine = { path = "../intclip-engine" }
+intclip-shields = { path = "../intclip-shields" }
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "rustls", "socks"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = [] }
+
+[[bin]]
+name = "intclip-mobile"
+path = "src/main.rs"

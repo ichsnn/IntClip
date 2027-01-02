@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost">
+  <title>IntClip Mobile</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="mobile-shell">
+    <header class="top-bar">
+      <div class="brand-wrap">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <strong class="brand-title">IntClip</strong>
+        <span id="mobile-engine-badge" class="pill-badge">In-process</span>
+      </div>
+      <div class="top-actions">
+        <span id="mobile-proxy-badge" class="pill-badge" hidden>Proxy</span>
+      </div>
+    </header>
+
+    <div id="mobile-toast" class="toast-banner" role="status" hidden></div>
+
+    <main class="view-container">
+      <!-- TAB 1: DOWNLOADS -->
+      <section id="tab-downloads" class="tab-panel" aria-label="Downloads">
+        <div class="panel-head">
+          <h1>Downloads</h1>
+          <div class="chip-row">
+            <button id="dl-view-toggle" class="chip-btn" type="button">Grouped</button>
+            <button id="dl-filter-all" class="chip-btn active" type="button">All</button>
+            <button id="dl-filter-active" class="chip-btn" type="button">Active</button>
+            <button id="dl-filter-done" class="chip-btn" type="button">Done</button>
+          </div>
+        </div>
+        <div id="downloads-empty" class="empty-card">
+          <p class="empty-title">No downloads yet</p>
+          <p class="empty-sub">Share a link to IntClip, paste a stream URL in Add, or browse with Privacy Media Browser.</p>
+          <button id="empty-open-add" class="primary-btn" type="button">Add download</button>
+        </div>
+        <div id="downloads-list" class="cards-stack"></div>
+      </section>
+
+      <!-- TAB 2: PRIVACY MEDIA BROWSER -->
+      <section id="tab-browser" class="tab-panel" aria-label="Privacy Browser" hidden>
+        <form id="browser-nav-form" class="browser-bar">
+          <button id="browser-back" class="icon-btn" type="button" aria-label="Back" disabled>&larr;</button>
+          <input id="browser-url" class="text-input" type="url" inputmode="url" placeholder="Enter URL (blank start page)" autocomplete="off" spellcheck="false">
+          <button id="browser-go" class="primary-btn compact" type="submit">Go</button>
+        </form>
+
+        <div class="browser-status-strip">
+          <button id="browser-shields-btn" class="shields-pill" type="button">
+            <span>Shields ON</span>
+            <strong id="browser-blocked-count">0</strong>
+          </button>
+          <button id="browser-streams-btn" class="streams-pill" type="button" disabled>
+            <span>Streams</span>
+            <strong id="browser-streams-count">0</strong>
+          </button>
+          <button id="browser-burn-btn" class="danger-btn compact" type="button">Burn</button>
+        </div>
+
+        <p id="browser-https-warn" class="warn-banner" hidden>
+          Plaintext HTTP site — connection is not encrypted.
+        </p>
+        <p id="browser-proxy-block" class="error-banner" hidden></p>
+
+        <div id="browser-stage" class="browser-stage">
+          <div id="browser-blank-state" class="empty-card">
+            <p class="empty-title">Ephemeral Media Browser</p>
+            <p class="empty-sub">Zero telemetry, local EasyList/EasyPrivacy blocking, pop-up &amp; redirect guard, and 1-tap Burn. Untrusted pages have zero access to IntClip engine APIs.</p>
+          </div>
+          <div id="browser-active-card" class="active-page-card" hidden>
+            <div class="page-meta-row">
+              <strong id="browser-active-host">—</strong>
+              <span id="browser-stripped-note" class="meta-dim"></span>
+            </div>
+            <p id="browser-active-url" class="mono-url"></p>
+            <p class="meta-dim">Isolated WebView surface active. Detected unencrypted HLS/direct streams appear in the Streams pill above.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: ADD DOWNLOAD -->
+      <section id="tab-add" class="tab-panel" aria-label="Add download" hidden>
+        <div class="panel-head">
+          <h1>Add Download</h1>
+        </div>
+        <form id="add-form" class="form-stack">
+          <label class="field-label" for="add-url">Stream URL (`.m3u8` or direct media)</label>
+          <div class="row-gap">
+            <input id="add-url" class="text-input" type="url" inputmode="url" placeholder="https://example.com/master.m3u8" required autocomplete="off" spellcheck="false">
+            <button id="add-inspect-btn" class="subtle-btn" type="button">Inspect</button>
+          </div>
+
+          <label class="field-label" for="add-title">File name (optional)</label>
+          <input id="add-title" class="text-input" type="text" placeholder="Auto from stream" autocomplete="off">
+
+          <label class="field-label" for="add-quality">Quality / Format</label>
+          <select id="add-quality" class="text-input">
+            <option value="">Best available (MP4)</option>
+            <option value="audio-m4a">Audio only (M4A)</option>
+            <option value="audio-mp3">Audio only (MP3)</option>
+          </select>
+
+          <label class="field-label" for="add-group">Group / Subfolder (optional)</label>
+          <input id="add-group" class="text-input" type="text" placeholder="e.g. Course or Playlist" autocomplete="off">
+
+          <div class="two-col">
+            <div>
+              <label class="field-label" for="add-route">Network</label>
+              <select id="add-route" class="text-input">
+                <option value="direct">Direct</option>
+                <option value="proxy">Fail-closed Proxy</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="add-workers">Workers</label>
+              <select id="add-workers" class="text-input">
+                <option value="4">4</option>
+                <option value="8" selected>8</option>
+                <option value="12">12</option>
+                <option value="16">16</option>
+              </select>
+            </div>
+          </div>
+
+          <p id="add-error" class="error-banner" hidden></p>
+          <button id="add-submit-btn" class="primary-btn full" type="submit">Start Download</button>
+        </form>
+      </section>
+
+      <!-- TAB 4: SETTINGS -->
+      <section id="tab-settings" class="tab-panel" aria-label="Settings" hidden>
+        <div class="panel-head">
+          <h1>Settings</h1>
+        </div>
+        <div class="form-stack">
+          <div class="card-section">
+            <h2>Queue &amp; Privacy</h2>
+            <label class="field-label" for="set-concurrent">Max concurrent downloads</label>
+            <select id="set-concurrent" class="text-input">
+              <option value="1">1</option>
+              <option value="2" selected>2</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+            </select>
+
+            <label class="field-label" for="set-speed">Global speed cap (KB/s, 0 = unlimited)</label>
+            <input id="set-speed" class="text-input" type="number" min="0" max="1000000" value="0">
+            <button id="set-save-queue" class="subtle-btn" type="button">Save queue settings</button>
+          </div>
+
+          <div class="card-section">
+            <h2>Fail-Closed Proxy &amp; Keystore</h2>
+            <label class="field-label" for="set-proxy-url">Proxy URL (`http://`, `socks5h://`)</label>
+            <div class="row-gap">
+              <input id="set-proxy-url" class="text-input" type="url" placeholder="socks5h://127.0.0.1:9050" autocomplete="off" spellcheck="false">
+              <button id="set-save-proxy" class="subtle-btn" type="button">Save</button>
+            </div>
+
+            <label class="field-label" for="set-proxy-user">Proxy Username (Android Keystore / Keychain)</label>
+            <input id="set-proxy-user" class="text-input" type="text" autocomplete="off" spellcheck="false">
+            <label class="field-label" for="set-proxy-pass">Proxy Password</label>
+            <input id="set-proxy-pass" class="text-input" type="password" autocomplete="off">
+            <div class="row-gap">
+              <button id="set-save-creds" class="subtle-btn" type="button">Save credentials</button>
+              <button id="set-clear-creds" class="danger-btn compact" type="button">Clear</button>
+            </div>
+          </div>
+
+          <div class="card-section">
+            <h2>Browser Shields</h2>
+            <label class="check-row">
+              <input id="set-global-shields" type="checkbox" checked>
+              <span>Enable local ad/tracker Shields by default</span>
+            </label>
+            <p class="meta-dim">Bundled EasyList/EasyPrivacy rules run locally with zero telemetry.</p>
+          </div>
+
+          <div class="card-section">
+            <h2>Engine Diagnostics</h2>
+            <dl class="diag-grid">
+              <div><dt>Runtime</dt><dd id="diag-runtime">—</dd></div>
+              <div><dt>Muxer</dt><dd id="diag-muxer">—</dd></div>
+              <div><dt>Proxy</dt><dd id="diag-proxy">—</dd></div>
+              <div><dt>Output</dt><dd id="diag-output" class="mono-url">—</dd></div>
+            </dl>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <nav class="bottom-nav" aria-label="Primary navigation">
+      <button class="nav-btn active" data-tab="downloads" type="button">Downloads</button>
+      <button class="nav-btn" data-tab="browser" type="button">Browser</button>
+      <button class="nav-btn" data-tab="add" type="button">Add</button>
+      <button class="nav-btn" data-tab="settings" type="button">Settings</button>
+    </nav>
+  </div>
+
+  <!-- Shields Sheet -->
+  <dialog id="shields-dialog" class="bottom-sheet">
+    <div class="sheet-head">
+      <strong>Privacy Shields</strong>
+      <button id="shields-close" class="subtle-btn compact" type="button">Done</button>
+    </div>
+    <p id="shields-site-label" class="meta-dim">Global defaults</p>
+    <label class="check-row">
+      <input id="shields-site-toggle" type="checkbox" checked>
+      <span>Enable Shields for this site</span>
+    </label>
+    <p id="shields-stats-text" class="meta-dim">0 requests blocked on this page.</p>
+  </dialog>
+
+  <!-- Detected Streams Sheet -->
+  <dialog id="streams-dialog" class="bottom-sheet">
+    <div class="sheet-head">
+      <strong>Detected Streams</strong>
+      <button id="streams-close" class="subtle-btn compact" type="button">Close</button>
+    </div>
+    <div id="streams-sheet-list" class="cards-stack"></div>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>

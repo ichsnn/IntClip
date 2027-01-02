@@ -1,10 +1,11 @@
 [workspace]
 resolver = "2"
-exclude = ["crates/intclip-desktop"]
+exclude = ["crates/intclip-desktop", "crates/intclip-mobile"]
 members = [
   "crates/intclip-core",
   "crates/intclip-hls",
   "crates/intclip-engine",
+  "crates/intclip-shields",
 ]
 
 [workspace.package]

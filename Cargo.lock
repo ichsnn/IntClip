@@ -473,6 +473,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "intclip-shields"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
