@@ -3,6 +3,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod platform;
+pub use platform::{
+    BackgroundHost, BackgroundProgress, ExportedMedia, FilesystemMediaStorage,
+    InMemorySecretStore, JobTerminalState, MediaCollection, MediaStorage, MuxerBackend,
+    MuxerCapability, MuxerStatus, NoopBackgroundHost, NullMuxerBackend, PlatformServices,
+    SecretCredential, SecretStore,
+};
+
 pub const JOB_SCHEMA_VERSION: u32 = 1;
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 2;

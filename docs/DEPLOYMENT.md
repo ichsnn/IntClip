@@ -56,7 +56,8 @@ The NSIS configuration lives in:
 ### Release Pipeline ([`.github/workflows/release.yml`](../.github/workflows/release.yml))
 - **Triggers**: Pushing a semantic version tag matching `v*.*.*` or manual `workflow_dispatch`.
 - **Runner**: `windows-latest` with `permissions: contents: write`, `cargo-binstall` via `taiki-e/install-action@v2`, and `tauri-cli` installed via `cargo binstall tauri-cli --version "^2" --no-confirm`.
-- **Steps**: Install `cargo-binstall` & Tauri CLI → install FFmpeg → JS syntax checks → `cargo test --workspace` → `scripts/package-windows.ps1 -SkipTests` → upload `intclip-windows-release` artifact → extract matching version section from `CHANGELOG.md` into `dist/RELEASE_NOTES.md` and publish GitHub Release (`softprops/action-gh-release@v2`) on tag pushes.
+- **Steps**: Install `cargo-binstall` & Tauri CLI → install FFmpeg → JS syntax checks → `cargo test --workspace` → `scripts/package-windows.ps1 -SkipTests` → upload `intclip-windows-release` artifact → extract matching version section from `CHANGELOG.md` into `dist/RELEASE_NOTES.md` and publish GitHub Release (`softprops/action-gh-release@v2`) on tag pushes. Tags containing `-rc`, `-beta`, or `-alpha` are automatically published as GitHub **Pre-releases** (`prerelease: true`, `make_latest: false`) so stable installations do not auto-update to release candidates.
+- **In-app Windows upgrades**: Installed mode downloads the new NSIS setup executable, exits the running app, executes `/P /UPDATE` passively, and relaunches `intclip-desktop.exe` automatically; Portable mode swaps `intclip-desktop.exe` and `intclip-engine.exe` in place while preserving `data\` and `downloads\`.
 
 ### GitHub Pages Landing Page ([`.github/workflows/pages.yml`](../.github/workflows/pages.yml))
 - **Triggers**: `push` to `master`/`main` touching `website/**` or `.github/workflows/pages.yml`, plus manual `workflow_dispatch`.

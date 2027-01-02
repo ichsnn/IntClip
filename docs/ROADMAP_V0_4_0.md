@@ -143,9 +143,9 @@ Decouple the engine core from its desktop CLI/HTTP entrypoint so Android can emb
   - Run full verification (`cargo test --workspace`, `cargo test --manifest-path crates/intclip-desktop/Cargo.toml`, `node --check`, and `scripts/package-windows.ps1`) and cut tag `v0.4.0`.
 
 ### Verification Checklist
-- [ ] `intclip-engine` exposes an embeddable Rust API with zero behavior regression in the Windows sidecar binary and extension SSE flow.
-- [ ] `intclip-core`, `intclip-hls`, and `intclip-engine` lib compile cleanly without Windows-only dependencies leaking outside `cfg(windows)`.
-- [ ] All workspace and desktop tests, JS syntax checks, and Windows packaging succeed cleanly.
+- [x] `intclip-engine` exposes an embeddable Rust API with zero behavior regression in the Windows sidecar binary and extension SSE flow.
+- [x] `intclip-core`, `intclip-hls`, and `intclip-engine` lib compile cleanly without Windows-only dependencies leaking outside `cfg(windows)`.
+- [x] All workspace and desktop tests, JS syntax checks, and Windows packaging succeed cleanly.
 - [ ] Annotated tag `v0.4.0` published via `.github/workflows/release.yml` with `SHA256SUMS.txt`.
 
 ---

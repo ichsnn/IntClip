@@ -64,7 +64,7 @@ const GYAN_FFMPEG_RELEASE_API: &str =
 const YTDLP_RELEASE_API: &str =
     "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
 const TOOLS_UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(test)]
 const INSTALLED_NSIS_UPDATE_ARGS: &[&str] = &["/P", "/UPDATE"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2929,6 +2929,7 @@ fn parse_semver_full(raw: &str) -> Option<((u64, u64, u64), Option<String>)> {
     Some(((major, minor, patch), pre))
 }
 
+#[cfg(test)]
 fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     parse_semver_full(raw).map(|(core, _)| core)
 }

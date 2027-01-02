@@ -875,6 +875,7 @@ fn ytdlp_relative_output_target(out_path: &Path, output_format: OutputFormat) ->
     Some((parent, target))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_ytdlp_download_args(
     url: &str,
