@@ -1554,7 +1554,17 @@ fn valid_id(id: &str) -> bool {
 fn allowed_route(method: &str, path: &str) -> bool {
     match (method, path) {
         ("GET", "/jobs" | "/health" | "/settings" | "/ip-check?proxy=0" | "/ip-check?proxy=1")
-        | ("POST", "/qualities" | "/playlist" | "/thumbnail" | "/download" | "/settings" | "/partial-cache/clear") => true,
+        | (
+            "POST",
+            "/qualities"
+                | "/playlist"
+                | "/thumbnail"
+                | "/download"
+                | "/settings"
+                | "/partial-cache/clear"
+                | "/jobs/duplicates",
+        )
+        | ("PATCH", "/jobs/group") => true,
         ("POST", path) => path
             .strip_prefix("/jobs/")
             .and_then(|rest| {
@@ -1606,6 +1616,7 @@ fn request(method: &str, url: &str, token: &str, body: Option<Value>) -> Result<
     let mut builder = match method {
         "GET" => client.get(url),
         "POST" => client.post(url),
+        "PATCH" => client.patch(url),
         "DELETE" => client.delete(url),
         _ => return Err("Unsupported engine request.".into()),
     };
@@ -4085,5 +4096,14 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
             parse_ffmpeg_version_line("ffmpeg version 2025-02-10-git-abcdef"),
             None
         );
+    }
+
+    #[test]
+    fn allowed_route_permits_group_patch_and_duplicates_check() {
+        assert!(allowed_route("PATCH", "/jobs/group"));
+        assert!(allowed_route("POST", "/jobs/duplicates"));
+        assert!(!allowed_route("PATCH", "/jobs/123"));
+        assert!(!allowed_route("PATCH", "/settings"));
+        assert!(!allowed_route("GET", "/jobs/group"));
     }
 }

@@ -284,10 +284,21 @@ footer:has(#footerStatus:empty){display:none}
 #footerStatus{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 /* ============ toast ============ */
-.toast{position:fixed;z-index:20;left:14px;right:14px;bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 13px;background:rgba(21,24,35,.92);color:var(--text);border:1px solid rgba(52,211,153,.4);border-radius:var(--r);box-shadow:var(--shadow);backdrop-filter:blur(8px);font-size:12px;font-weight:600;animation:toast-in .25s ease}
-@keyframes toast-in{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
-.toast button{background:transparent;color:var(--accent);font-weight:750;padding:2px 6px;border-radius:6px}
-.toast button:hover{background:rgba(56,189,248,.12)}
+.toast{position:relative;flex:none;display:flex;align-items:center;width:100%;margin-top:9px;border-radius:10px;background:var(--panel);border:1px solid rgba(52,211,153,.32);color:var(--text);overflow:hidden;transition:border-color .16s,background .16s;animation:toast-in .18s ease}
+.active-dl-bar:not(.hidden) + .toast{margin-top:6px}
+.toast:hover{border-color:var(--ok);background:var(--panel-2)}
+@keyframes toast-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.toast-main{flex:1;min-width:0;display:flex;align-items:center;gap:8px;padding:8px 6px 10px 10px;background:transparent;color:inherit;text-align:left}
+.toast-main:focus-visible{outline-offset:-2px;border-radius:9px}
+.toast-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--ok);box-shadow:0 0 8px rgba(52,211,153,.55)}
+.toast-title{flex:1;min-width:0;font-size:11px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.toast-meta{flex:none;font-size:10px;font-weight:600;color:var(--ok);white-space:nowrap}
+.toast-chevron{flex:none;color:var(--text-faint);display:block}
+.toast-close{flex:none;width:20px;height:20px;margin:0 6px 2px 0;display:inline-grid;place-items:center;padding:0;border-radius:6px;background:transparent;color:var(--text-faint);transition:color .14s,background .14s}
+.toast-close:hover{color:var(--text);background:rgba(255,255,255,.08)}
+.toast-close svg{display:block}
+.toast-track{position:absolute;left:0;right:0;bottom:0;height:2px;background:var(--panel-3)}
+.toast-fill{display:block;height:100%;width:100%;background:var(--ok)}
 
 /* ============ dialog ============ */
 .remove-dialog{width:360px;max-width:calc(100vw - 32px);padding:18px;background:var(--panel);color:var(--text);border:1px solid var(--line-hi);border-radius:14px;box-shadow:0 16px 48px rgba(0,0,0,.55);animation:dialog-in .18s ease}

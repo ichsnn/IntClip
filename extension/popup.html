@@ -87,7 +87,18 @@
     <span class="active-dl-track" aria-hidden="true"><span id="activeDlFill" class="active-dl-fill"></span></span>
   </button>
 
-  <div id="toast" class="toast hidden" role="status" aria-live="polite"><span id="toastText"></span><button id="toastHistory">History</button></div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite">
+    <button id="toastHistory" class="toast-main" type="button" title="Open History">
+      <span class="toast-dot" aria-hidden="true"></span>
+      <span id="toastText" class="toast-title"></span>
+      <span id="toastMeta" class="toast-meta">Completed</span>
+      <svg class="toast-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+    </button>
+    <button id="toastDismiss" class="toast-close" type="button" aria-label="Dismiss notification" title="Dismiss">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+    <span class="toast-track" aria-hidden="true"><span class="toast-fill"></span></span>
+  </div>
   <dialog id="removeDialog" class="remove-dialog" aria-labelledby="removeDialogTitle">
     <form method="dialog">
       <h2 id="removeDialogTitle">Remove download?</h2>

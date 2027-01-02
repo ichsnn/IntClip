@@ -5,9 +5,10 @@ use intclip_core::{
     ClipRange, CoreError, DEFAULT_FILENAME_TEMPLATE, DEFAULT_MAX_CONCURRENT_JOBS,
     DEFAULT_SPEED_LIMIT_KBPS, FifoQueue, MAX_MAX_CONCURRENT_JOBS, MAX_SPEED_LIMIT_KBPS,
     MIN_MAX_CONCURRENT_JOBS, NetworkRoute, OperationContext, OutputFormat, RoutingConfig,
-    SourceAdapter, SubtitleMode, SubtitleOptions, is_valid_filename_template,
-    normalize_subtitle_languages, render_filename_template_with_clip, sanitize_filename_stem,
-    unique_output_path,
+    SourceAdapter, SubtitleMode, SubtitleOptions, is_valid_filename_template, is_valid_group_id,
+    normalize_group_source, normalize_subtitle_languages, normalized_url_hash,
+    render_filename_template_with_clip, sanitize_filename_stem, sanitize_group_title,
+    sanitize_subfolder_name, unique_output_path,
 };
 use intclip_hls::{DownloadRequest, HlsAdapter, HostRateController};
 use reqwest::blocking::Client;
@@ -54,6 +55,10 @@ fn default_filename_template() -> String {
     DEFAULT_FILENAME_TEMPLATE.to_owned()
 }
 
+fn default_group_subfolders() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredEngineConfig {
@@ -67,6 +72,8 @@ struct StoredEngineConfig {
     filename_template: String,
     #[serde(default)]
     proxy_url: Option<String>,
+    #[serde(default = "default_group_subfolders")]
+    group_subfolders: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +84,7 @@ struct EngineSettings {
     speed_limit_kbps: u64,
     filename_template: String,
     proxy_url: Option<String>,
+    group_subfolders: bool,
 }
 
 #[derive(Clone)]
@@ -315,7 +323,7 @@ fn cors_headers(cors_origin: Option<&str>, include_methods: bool) -> String {
     };
     if include_methods {
         format!(
-            "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-IntClip-Token, X-IntClip-Client\r\n"
+            "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-IntClip-Token, X-IntClip-Client\r\n"
         )
     } else {
         format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n")
@@ -545,7 +553,8 @@ impl App {
             "proxyConfigured": status.configured,
             "proxySource": status.source,
             "proxyEnvOverride": status.env_override,
-            "proxyAuthConfigured": self.has_proxy_auth()
+            "proxyAuthConfigured": self.has_proxy_auth(),
+            "groupSubfolders": s.group_subfolders
         })
     }
 
@@ -1099,6 +1108,7 @@ fn load_engine_config(data_dir: &Path, default_output_dir: &Path) -> EngineSetti
                     .proxy_url
                     .as_deref()
                     .and_then(|raw| validate_saved_proxy_url(raw).ok()),
+                group_subfolders: cfg.group_subfolders,
             }
         }
         None => EngineSettings {
@@ -1108,6 +1118,7 @@ fn load_engine_config(data_dir: &Path, default_output_dir: &Path) -> EngineSetti
             speed_limit_kbps: DEFAULT_SPEED_LIMIT_KBPS,
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
             proxy_url: None,
+            group_subfolders: true,
         },
     }
 }
@@ -1132,6 +1143,7 @@ fn save_engine_config(data_dir: &Path, settings: &EngineSettings) -> std::io::Re
             .proxy_url
             .as_deref()
             .and_then(|raw| validate_saved_proxy_url(raw).ok()),
+        group_subfolders: settings.group_subfolders,
     };
     let payload = serde_json::to_string(&stored)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
@@ -1406,6 +1418,12 @@ fn handle(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
     }
     if method == "POST" && path == "/download" {
         return start_download(&mut stream, &payload, &app);
+    }
+    if method == "PATCH" && path == "/jobs/group" {
+        return update_jobs_group(&mut stream, &payload, &app);
+    }
+    if method == "POST" && path == "/jobs/duplicates" {
+        return check_job_duplicates(&mut stream, &payload, &app);
     }
     if let Some(id) = path.strip_prefix("/jobs/") {
         if !valid_id(id.split('/').next().unwrap_or("")) {
@@ -2411,12 +2429,86 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
             json!({"error":"FFmpeg is required for SRT conversion or embedding subtitles into MP4. Open Settings -> Engine & Tools to install FFmpeg, or add it to PATH."}),
         );
     }
-    let output_dir = p["outputDir"]
+    let explicit_output_dir = p["outputDir"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let effective_dir = output_dir.clone().unwrap_or_else(|| app.output_dir());
+    let raw_group_id = match p.get("groupId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if is_valid_group_id(trimmed) {
+                Some(trimmed.to_owned())
+            } else {
+                return response(stream, 400, json!({"error": "Invalid groupId format."}));
+            }
+        }
+        Some(_) => return response(stream, 400, json!({"error": "groupId must be a string or null."})),
+    };
+    let mut group_title = match p.get("groupTitle") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => sanitize_group_title(raw),
+        Some(_) => return response(stream, 400, json!({"error": "groupTitle must be a string or null."})),
+    };
+    if let (Some(gid), None) = (raw_group_id.as_deref(), group_title.as_ref()) {
+        let existing_title = app
+            .jobs
+            .lock()
+            .unwrap()
+            .values()
+            .find(|j| j["groupId"].as_str() == Some(gid))
+            .and_then(|j| j["groupTitle"].as_str())
+            .and_then(sanitize_group_title);
+        if let Some(found) = existing_title {
+            group_title = Some(found);
+        } else {
+            return response(
+                stream,
+                400,
+                json!({"error": "groupTitle is required when groupId is provided."}),
+            );
+        }
+    }
+    let group_id = match (raw_group_id, group_title.as_ref()) {
+        (Some(gid), Some(_)) => Some(gid),
+        (None, Some(_)) => Some(format!("grp-{}-{}", now_nanos(), std::process::id())),
+        _ => None,
+    };
+    let group_source = if group_id.is_some() {
+        Some(
+            normalize_group_source(p.get("groupSource").and_then(Value::as_str))
+                .unwrap_or("manual")
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    let group_index = if group_id.is_some() {
+        p.get("groupIndex").and_then(Value::as_u64)
+    } else {
+        None
+    };
+    let use_group_subfolder = p
+        .get("groupSubfolder")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| app.settings.read().unwrap().group_subfolders);
+    let base_dir = explicit_output_dir
+        .clone()
+        .unwrap_or_else(|| app.output_dir());
+    let (effective_dir, output_dir) = if use_group_subfolder {
+        if let Some(title) = group_title.as_deref() {
+            let sub_dir = base_dir.join(sanitize_subfolder_name(title));
+            (sub_dir.clone(), Some(sub_dir))
+        } else {
+            (base_dir, explicit_output_dir)
+        }
+    } else {
+        (base_dir, explicit_output_dir)
+    };
+    let url_hash = normalized_url_hash(url);
     let template = app.settings.read().unwrap().filename_template.clone();
     let quality_token = compact_quality_token(quality_id.as_deref(), quality_label.as_deref());
     let date_token = utc_date_iso();
@@ -2436,7 +2528,7 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
     let requires_browser_session = parsed_headers
         .values()
         .any(|h| h.contains_key("cookie") || h.contains_key("authorization"));
-    let job = json!({
+    let mut job = json!({
         "id": id,
         "schemaVersion": 1,
         "sourceType": source_type,
@@ -2479,6 +2571,13 @@ fn start_download(stream: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io:
         "elapsedMs": 0,
         "qualityLabel": null
     });
+    if let Some(obj) = job.as_object_mut() {
+        obj.insert("groupId".into(), json!(group_id));
+        obj.insert("groupTitle".into(), json!(group_title));
+        obj.insert("groupSource".into(), json!(group_source));
+        obj.insert("groupIndex".into(), json!(group_index));
+        obj.insert("urlHash".into(), json!(url_hash));
+    }
     persist(&app.job_dir, &job).map_err(|_| std::io::Error::other("job persistence failed"))?;
     app.jobs.lock().unwrap().insert(id.clone(), job);
     if !parsed_headers.is_empty() {
@@ -3019,7 +3118,8 @@ fn run_download(task: PendingTask, app: Arc<App>) {
             .output_dir
             .clone()
             .unwrap_or_else(|| app.output_dir());
-        let _ = fs::create_dir_all(&target_output_dir);
+        fs::create_dir_all(&target_output_dir)
+            .map_err(|e| RunOutcome::Failed(format!("Cannot create output folder: {e}")))?;
         let out = target_output_dir.join(&params.file_name);
         if params.source_type == "direct" {
             let client = streaming_request_client_for_url(&app, proxy, &params.url)
@@ -3673,6 +3773,16 @@ fn apply_settings_update(a: &Arc<App>, p: &Value) -> Result<Value, (u16, String)
         next.proxy_url = parsed;
     }
 
+    if let Some(raw_subfolders) = obj.get("groupSubfolders") {
+        match raw_subfolders {
+            Value::Bool(val) => next.group_subfolders = *val,
+            Value::Null => next.group_subfolders = true,
+            _ => {
+                return Err((400, "groupSubfolders must be a boolean or null.".into()));
+            }
+        }
+    }
+
     save_engine_config(&a.data_dir, &next)
         .map_err(|err| (500, format!("Failed saving engine settings: {err}")))?;
     let next_max = next.max_concurrent_jobs;
@@ -3720,6 +3830,564 @@ fn update_proxy_auth(s: &mut TcpStream, p: &Value, a: &Arc<App>) -> std::io::Res
     });
     response(s, 200, json!({ "ok": true, "proxyAuthConfigured": true }))
 }
+fn same_dir_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('/', r"\");
+        let trimmed = s.trim_end_matches('\\');
+        if cfg!(windows) {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    norm(a) == norm(b)
+}
+
+fn move_file_safe(src: &Path, dest: &Path) -> std::io::Result<()> {
+    if fs::rename(src, dest).is_ok() {
+        return Ok(());
+    }
+    if let Err(err) = fs::copy(src, dest) {
+        let _ = fs::remove_file(dest);
+        return Err(err);
+    }
+    fs::remove_file(src)
+}
+
+fn move_job_files_to_dir(
+    job: &mut Value,
+    base_output_dir: &Path,
+    target_dir: &Path,
+    reserved_in_target: &mut HashSet<String>,
+) -> Result<Option<PathBuf>, String> {
+    if job["status"].as_str() != Some("completed") {
+        return Ok(None);
+    }
+    let Some(src_path) = job_output_path(job, base_output_dir).filter(|p| p.is_file()) else {
+        return Ok(None);
+    };
+    if src_path.parent().is_some_and(|p| same_dir_path(p, target_dir)) {
+        job["outputDir"] = json!(target_dir.to_string_lossy().into_owned());
+        return Ok(None);
+    }
+    fs::create_dir_all(target_dir).map_err(|e| format!("Cannot create group folder: {e}"))?;
+
+    let stem = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("video");
+    let ext = src_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mp4");
+    let dest_path = unique_output_path(target_dir, stem, ext, reserved_in_target);
+    let dest_name = dest_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("{stem}.{ext}"));
+    reserved_in_target.insert(dest_name.to_ascii_lowercase());
+
+    move_file_safe(&src_path, &dest_path)
+        .map_err(|e| format!("Could not move {dest_name}: {e}"))?;
+
+    if let Some(obj) = job.get_mut("output").and_then(Value::as_object_mut) {
+        obj.insert("path".into(), json!(dest_path.to_string_lossy().into_owned()));
+    } else {
+        let size = fs::metadata(&dest_path).ok().map(|m| m.len());
+        job["output"] = json!({
+            "path": dest_path.to_string_lossy().into_owned(),
+            "sizeBytes": size
+        });
+    }
+    job["outputDir"] = json!(target_dir.to_string_lossy().into_owned());
+    job["fileName"] = json!(dest_name);
+
+    if let Some(sub_arr) = job.get("subtitleFiles").and_then(Value::as_array).cloned() {
+        let mut next_subs = Vec::with_capacity(sub_arr.len());
+        for item in sub_arr {
+            let Some(sub_str) = item.as_str() else {
+                continue;
+            };
+            let sub_src = PathBuf::from(sub_str);
+            if !sub_src.is_file() {
+                next_subs.push(json!(sub_str));
+                continue;
+            }
+            if sub_src.parent().is_some_and(|p| same_dir_path(p, target_dir)) {
+                next_subs.push(json!(sub_str));
+                continue;
+            }
+            let sub_stem = sub_src
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("subtitle");
+            let sub_ext = sub_src
+                .extension()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("srt");
+            let sub_dest = unique_output_path(target_dir, sub_stem, sub_ext, reserved_in_target);
+            if let Some(sub_name) = sub_dest.file_name().and_then(|n| n.to_str()) {
+                reserved_in_target.insert(sub_name.to_ascii_lowercase());
+            }
+            if move_file_safe(&sub_src, &sub_dest).is_ok() {
+                next_subs.push(json!(sub_dest.to_string_lossy().into_owned()));
+            } else {
+                next_subs.push(json!(sub_str));
+            }
+        }
+        job["subtitleFiles"] = json!(next_subs);
+    }
+
+    Ok(src_path.parent().map(Path::to_path_buf))
+}
+
+fn cleanup_empty_group_subfolder(old_dir: &Path, base_output_dir: &Path, target_dir: &Path) {
+    if same_dir_path(old_dir, base_output_dir) || same_dir_path(old_dir, target_dir) {
+        return;
+    }
+    if old_dir
+        .parent()
+        .is_some_and(|parent| same_dir_path(parent, base_output_dir))
+    {
+        let _ = fs::remove_dir(old_dir);
+    }
+}
+
+fn update_pending_task_output_dirs(app: &App, ids: &[String], target_dir: &Path) {
+    let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    if let Ok(mut sched) = app.scheduler.lock() {
+        for task in sched.pending_tasks.values_mut() {
+            if id_set.contains(task.job_id.as_str()) {
+                task.params.output_dir = Some(target_dir.to_path_buf());
+            }
+        }
+    }
+}
+
+fn apply_jobs_group_update(app: &Arc<App>, p: &Value) -> Result<Value, (u16, String)> {
+    let Some(obj) = p.as_object() else {
+        return Err((400, "Invalid group update payload.".into()));
+    };
+    let action = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let clear = obj.get("clear").and_then(Value::as_bool).unwrap_or(false);
+    let move_files = obj.get("moveFiles").and_then(Value::as_bool).unwrap_or(false);
+
+    let parsed_job_ids: Option<Vec<String>> = match obj.get("jobIds") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            if items.is_empty() {
+                return Err((400, "jobIds must be a non-empty array of valid job IDs.".into()));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            let mut seen = HashSet::new();
+            for item in items {
+                let Some(id) = item.as_str().map(str::trim).filter(|s| valid_id(s)) else {
+                    return Err((400, "jobIds contains an invalid job ID.".into()));
+                };
+                if seen.insert(id.to_owned()) {
+                    out.push(id.to_owned());
+                }
+            }
+            Some(out)
+        }
+        Some(_) => return Err((400, "jobIds must be an array of job IDs.".into())),
+    };
+
+    let raw_group_id = match obj.get("groupId") {
+        None => None,
+        Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if is_valid_group_id(trimmed) {
+                Some(trimmed.to_owned())
+            } else {
+                return Err((400, "Invalid groupId format.".into()));
+            }
+        }
+        Some(_) => return Err((400, "groupId must be a string or null.".into())),
+    };
+    let explicit_null_group_id = matches!(obj.get("groupId"), Some(Value::Null));
+
+    let raw_group_title = match obj.get("groupTitle") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => sanitize_group_title(raw),
+        Some(_) => return Err((400, "groupTitle must be a string or null.".into())),
+    };
+
+    let is_ungroup = action.as_deref() == Some("ungroup")
+        || clear
+        || (parsed_job_ids.is_some() && explicit_null_group_id && raw_group_title.is_none());
+
+    if is_ungroup {
+        let mut jobs = app.jobs.lock().unwrap();
+        let target_ids: Vec<String> = if let Some(ids) = parsed_job_ids {
+            ids.into_iter().filter(|id| jobs.contains_key(id)).collect()
+        } else if let Some(gid) = raw_group_id.as_deref() {
+            jobs.iter()
+                .filter(|(_, j)| j["groupId"].as_str() == Some(gid))
+                .map(|(id, _)| id.clone())
+                .collect()
+        } else {
+            return Err((400, "Provide jobIds or groupId to ungroup.".into()));
+        };
+        if target_ids.is_empty() {
+            return Err((404, "No matching jobs found.".into()));
+        }
+        let now_ts = now();
+        let mut updated_ids = Vec::with_capacity(target_ids.len());
+        for id in target_ids {
+            if let Some(job) = jobs.get_mut(&id) {
+                job["groupId"] = Value::Null;
+                job["groupTitle"] = Value::Null;
+                job["groupSource"] = Value::Null;
+                job["groupIndex"] = Value::Null;
+                job["updatedAt"] = json!(now_ts);
+                persist(&app.job_dir, job)
+                    .map_err(|_| (500, "Failed saving ungrouped job metadata.".into()))?;
+                updated_ids.push(id);
+            }
+        }
+        drop(jobs);
+        app.notify_jobs();
+        return Ok(json!({
+            "ok": true,
+            "action": "ungroup",
+            "updatedCount": updated_ids.len(),
+            "updatedIds": updated_ids
+        }));
+    }
+
+    let is_rename = action.as_deref() == Some("rename")
+        || (parsed_job_ids.is_none() && raw_group_id.is_some() && raw_group_title.is_some());
+
+    if is_rename {
+        let Some(gid) = raw_group_id else {
+            return Err((400, "groupId is required to rename a group.".into()));
+        };
+        let Some(new_title) = raw_group_title else {
+            return Err((400, "groupTitle cannot be empty.".into()));
+        };
+        let base_dir = app.output_dir();
+        let target_dir = base_dir.join(sanitize_subfolder_name(&new_title));
+        let mut jobs = app.jobs.lock().unwrap();
+        let target_ids: Vec<String> = jobs
+            .iter()
+            .filter(|(_, j)| j["groupId"].as_str() == Some(gid.as_str()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if target_ids.is_empty() {
+            return Err((404, "Group not found.".into()));
+        }
+        let now_ts = now();
+        let mut moved_count = 0usize;
+        let mut move_warnings: Vec<String> = Vec::new();
+        let mut old_dirs: Vec<PathBuf> = Vec::new();
+        let mut reserved_in_target: HashSet<String> = HashSet::new();
+        let mut queued_ids: Vec<String> = Vec::new();
+        for id in &target_ids {
+            if let Some(job) = jobs.get_mut(id) {
+                job["groupTitle"] = json!(new_title);
+                job["updatedAt"] = json!(now_ts);
+                if move_files {
+                    match job["status"].as_str() {
+                        Some("completed") => {
+                            match move_job_files_to_dir(
+                                job,
+                                &base_dir,
+                                &target_dir,
+                                &mut reserved_in_target,
+                            ) {
+                                Ok(Some(old_dir)) => {
+                                    moved_count += 1;
+                                    old_dirs.push(old_dir);
+                                }
+                                Ok(None) => {}
+                                Err(err) => move_warnings.push(err),
+                            }
+                        }
+                        Some("queued") => {
+                            job["outputDir"] = json!(target_dir.to_string_lossy().into_owned());
+                            queued_ids.push(id.clone());
+                        }
+                        Some("paused") => {
+                            job["outputDir"] = json!(target_dir.to_string_lossy().into_owned());
+                        }
+                        _ => {}
+                    }
+                }
+                persist(&app.job_dir, job)
+                    .map_err(|_| (500, "Failed saving renamed group metadata.".into()))?;
+            }
+        }
+        drop(jobs);
+        if move_files {
+            if !queued_ids.is_empty() {
+                update_pending_task_output_dirs(app, &queued_ids, &target_dir);
+            }
+            for old_dir in old_dirs {
+                cleanup_empty_group_subfolder(&old_dir, &base_dir, &target_dir);
+            }
+        }
+        app.notify_jobs();
+        return Ok(json!({
+            "ok": true,
+            "action": "rename",
+            "groupId": gid,
+            "groupTitle": new_title,
+            "updatedCount": target_ids.len(),
+            "updatedIds": target_ids,
+            "movedCount": moved_count,
+            "targetDir": if move_files { Some(target_dir.to_string_lossy().into_owned()) } else { None },
+            "moveWarnings": move_warnings
+        }));
+    }
+
+    let Some(ids) = parsed_job_ids else {
+        return Err((400, "jobIds is required to assign jobs to a group.".into()));
+    };
+    let requested_source = normalize_group_source(obj.get("groupSource").and_then(Value::as_str));
+
+    let mut jobs = app.jobs.lock().unwrap();
+    let existing_ids: Vec<String> = ids.into_iter().filter(|id| jobs.contains_key(id)).collect();
+    if existing_ids.is_empty() {
+        return Err((404, "No matching jobs found.".into()));
+    }
+
+    let target_group_id = raw_group_id
+        .unwrap_or_else(|| format!("grp-{}-{}", now_nanos(), std::process::id()));
+    let existing_title = jobs
+        .values()
+        .find(|j| j["groupId"].as_str() == Some(target_group_id.as_str()))
+        .and_then(|j| j["groupTitle"].as_str())
+        .and_then(sanitize_group_title);
+    let target_title = match (raw_group_title.clone(), existing_title) {
+        (Some(title), _) => title,
+        (None, Some(title)) => title,
+        (None, None) => return Err((400, "groupTitle is required when creating a new group.".into())),
+    };
+
+    let base_dir = app.output_dir();
+    let target_dir = base_dir.join(sanitize_subfolder_name(&target_title));
+    let now_ts = now();
+    let mut updated_ids = Vec::with_capacity(existing_ids.len());
+    let mut moved_count = 0usize;
+    let mut move_warnings: Vec<String> = Vec::new();
+    let mut old_dirs: Vec<PathBuf> = Vec::new();
+    let mut reserved_in_target: HashSet<String> = HashSet::new();
+    let mut queued_ids: Vec<String> = Vec::new();
+
+    for id in &existing_ids {
+        if let Some(job) = jobs.get_mut(id) {
+            let same_group = job["groupId"].as_str() == Some(target_group_id.as_str());
+            job["groupId"] = json!(target_group_id);
+            job["groupTitle"] = json!(target_title);
+            if !same_group {
+                let source = requested_source.unwrap_or("manual");
+                job["groupSource"] = json!(source);
+                job["groupIndex"] = Value::Null;
+            } else if let Some(source) = requested_source {
+                job["groupSource"] = json!(source);
+            } else if job["groupSource"].as_str().is_none() {
+                job["groupSource"] = json!("manual");
+            }
+            if move_files {
+                match job["status"].as_str() {
+                    Some("completed") => {
+                        match move_job_files_to_dir(
+                            job,
+                            &base_dir,
+                            &target_dir,
+                            &mut reserved_in_target,
+                        ) {
+                            Ok(Some(old_dir)) => {
+                                moved_count += 1;
+                                old_dirs.push(old_dir);
+                            }
+                            Ok(None) => {}
+                            Err(err) => move_warnings.push(err),
+                        }
+                    }
+                    Some("queued") => {
+                        job["outputDir"] = json!(target_dir.to_string_lossy().into_owned());
+                        queued_ids.push(id.clone());
+                    }
+                    Some("paused") => {
+                        job["outputDir"] = json!(target_dir.to_string_lossy().into_owned());
+                    }
+                    _ => {}
+                }
+            }
+            job["updatedAt"] = json!(now_ts);
+            persist(&app.job_dir, job)
+                .map_err(|_| (500, "Failed saving group metadata.".into()))?;
+            updated_ids.push(id.clone());
+        }
+    }
+    if raw_group_title.is_some() {
+        let updated_set: HashSet<&str> = updated_ids.iter().map(String::as_str).collect();
+        let peer_ids: Vec<String> = jobs
+            .iter()
+            .filter(|(id, j)| {
+                !updated_set.contains(id.as_str())
+                    && j["groupId"].as_str() == Some(target_group_id.as_str())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for peer_id in peer_ids {
+            if let Some(job) = jobs.get_mut(&peer_id) {
+                job["groupTitle"] = json!(target_title);
+                if move_files {
+                    match job["status"].as_str() {
+                        Some("completed") => {
+                            match move_job_files_to_dir(
+                                job,
+                                &base_dir,
+                                &target_dir,
+                                &mut reserved_in_target,
+                            ) {
+                                Ok(Some(old_dir)) => {
+                                    moved_count += 1;
+                                    old_dirs.push(old_dir);
+                                }
+                                Ok(None) => {}
+                                Err(err) => move_warnings.push(err),
+                            }
+                        }
+                        Some("queued") => {
+                            job["outputDir"] = json!(target_dir.to_string_lossy().into_owned());
+                            queued_ids.push(peer_id.clone());
+                        }
+                        Some("paused") => {
+                            job["outputDir"] = json!(target_dir.to_string_lossy().into_owned());
+                        }
+                        _ => {}
+                    }
+                }
+                job["updatedAt"] = json!(now_ts);
+                persist(&app.job_dir, job)
+                    .map_err(|_| (500, "Failed syncing group title.".into()))?;
+            }
+        }
+    }
+    drop(jobs);
+    if move_files {
+        if !queued_ids.is_empty() {
+            update_pending_task_output_dirs(app, &queued_ids, &target_dir);
+        }
+        for old_dir in old_dirs {
+            cleanup_empty_group_subfolder(&old_dir, &base_dir, &target_dir);
+        }
+    }
+    app.notify_jobs();
+    Ok(json!({
+        "ok": true,
+        "action": "assign",
+        "groupId": target_group_id,
+        "groupTitle": target_title,
+        "updatedCount": updated_ids.len(),
+        "updatedIds": updated_ids,
+        "movedCount": moved_count,
+        "targetDir": if move_files { Some(target_dir.to_string_lossy().into_owned()) } else { None },
+        "moveWarnings": move_warnings
+    }))
+}
+
+fn update_jobs_group(s: &mut TcpStream, p: &Value, app: &Arc<App>) -> std::io::Result<()> {
+    match apply_jobs_group_update(app, p) {
+        Ok(res) => response(s, 200, res),
+        Err((status, msg)) => response(s, status, json!({"error": msg})),
+    }
+}
+
+fn find_duplicate_jobs(app: &App, p: &Value) -> Result<Value, (u16, String)> {
+    let urls: Vec<String> = if let Some(arr) = p.get("urls").and_then(Value::as_array) {
+        if arr.len() > 500 {
+            return Err((400, "Too many URLs to check at once (max 500).".into()));
+        }
+        arr.iter()
+            .map(|v| v.as_str().unwrap_or("").trim().to_owned())
+            .collect()
+    } else if let Some(single) = p.get("url").and_then(Value::as_str) {
+        vec![single.trim().to_owned()]
+    } else {
+        return Err((400, "urls array or url string is required.".into()));
+    };
+
+    let output_dir = app.output_dir();
+    let jobs = app.jobs.lock().unwrap();
+    let mut by_hash: HashMap<String, Vec<Value>> = HashMap::new();
+    for job in jobs.values() {
+        let status = job["status"].as_str().unwrap_or("");
+        if matches!(status, "error" | "cancelled") {
+            continue;
+        }
+        let hash = job["urlHash"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                job["sourceUrl"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(normalized_url_hash)
+            });
+        let Some(hash) = hash else {
+            continue;
+        };
+        let available = status == "completed"
+            && job_output_path(job, &output_dir).is_some_and(|path| path.is_file());
+        by_hash.entry(hash).or_default().push(json!({
+            "id": job["id"],
+            "fileName": job["fileName"],
+            "status": job["status"],
+            "fileAvailable": available,
+            "groupId": job["groupId"],
+            "groupTitle": job["groupTitle"],
+            "createdAt": job["createdAt"]
+        }));
+    }
+    drop(jobs);
+
+    for list in by_hash.values_mut() {
+        list.sort_by_key(|m| std::cmp::Reverse(m["createdAt"].as_u64().unwrap_or(0)));
+    }
+
+    let mut duplicates = Vec::new();
+    for (index, raw_url) in urls.iter().enumerate() {
+        if raw_url.is_empty() || validate_url(raw_url).is_err() {
+            continue;
+        }
+        let hash = normalized_url_hash(raw_url);
+        if let Some(matches) = by_hash.get(&hash) {
+            duplicates.push(json!({
+                "index": index,
+                "urlHash": hash,
+                "matches": matches
+            }));
+        }
+    }
+
+    Ok(json!({ "duplicates": duplicates }))
+}
+
+fn check_job_duplicates(s: &mut TcpStream, p: &Value, app: &App) -> std::io::Result<()> {
+    match find_duplicate_jobs(app, p) {
+        Ok(res) => response(s, 200, res),
+        Err((status, msg)) => response(s, status, json!({"error": msg})),
+    }
+}
+
 fn delete_job(s: &mut TcpStream, id: &str, a: &App, delete_file: bool) -> std::io::Result<()> {
     let mut jobs = a.jobs.lock().unwrap();
     let Some(j) = jobs.get(id) else {
@@ -3982,6 +4650,7 @@ fn public_job(job: &Value, output_dir: &Path) -> Value {
     let can_retry = has_source_url && matches!(status, "error" | "cancelled");
     if let Some(o) = v.as_object_mut() {
         o.remove("sourceUrl");
+        o.remove("urlHash");
         o.remove("browserHeadersByOrigin");
         o.remove("reservationKey");
         o.remove("requiresBrowserSession");
@@ -4354,6 +5023,7 @@ mod tests {
             speed_limit_kbps: 0,
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
             proxy_url: None,
+            group_subfolders: false,
         };
         Arc::new(load_app(data_dir, job_dir, default_output_dir, settings, &root.join("legacy")).unwrap())
     }
@@ -4879,6 +5549,7 @@ mod tests {
             speed_limit_kbps: 0,
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
             proxy_url: None,
+            group_subfolders: false,
         };
         let app = Arc::new(
             load_app(portable_data.clone(), job_dir, downloads, settings, &root.join("legacy"))
@@ -5111,6 +5782,7 @@ mod tests {
                 speed_limit_kbps: 0,
                 filename_template: DEFAULT_FILENAME_TEMPLATE.into(),
                 proxy_url: None,
+                group_subfolders: false,
             },
             &root,
         )
@@ -5841,6 +6513,366 @@ mod tests {
             .contains("terenkripsi"));
 
         server.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn group_metadata_persists_mutates_via_patch_and_loads_legacy_jobs() {
+        let root = temp_engine_dir("groups");
+        let data_dir = root.join("data");
+        let job_dir = data_dir.join(".jobs");
+        let default_output_dir = root.join("downloads");
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::create_dir_all(&default_output_dir).unwrap();
+
+        // Legacy job without groupId/groupTitle/urlHash.
+        let legacy_id = "11111-1";
+        let media_path = default_output_dir.join("legacy.mp4");
+        fs::write(&media_path, b"video-bytes").unwrap();
+        let legacy_job = json!({
+            "id": legacy_id,
+            "schemaVersion": 1,
+            "sourceType": "hls",
+            "status": "completed",
+            "phase": "completed",
+            "progress": 100,
+            "fileName": "legacy.mp4",
+            "output": { "path": media_path.to_string_lossy(), "sizeBytes": 11 },
+            "createdAt": 1000,
+            "updatedAt": 1000,
+            "sourceUrl": "https://example.test/legacy.m3u8"
+        });
+        persist(&job_dir, &legacy_job).unwrap();
+
+        let j2_id = "22222-1";
+        let j2 = json!({
+            "id": j2_id,
+            "schemaVersion": 1,
+            "sourceType": "web",
+            "status": "queued",
+            "phase": "queued",
+            "progress": 0,
+            "fileName": "ep2.mp4",
+            "createdAt": 2000,
+            "updatedAt": 2000,
+            "sourceUrl": "https://youtu.be/abc123"
+        });
+        persist(&job_dir, &j2).unwrap();
+
+        let settings = load_engine_config(&data_dir, &default_output_dir);
+        let app = Arc::new(
+            load_app(
+                data_dir.clone(),
+                job_dir.clone(),
+                default_output_dir.clone(),
+                settings,
+                &root.join("legacy"),
+            )
+            .unwrap(),
+        );
+
+        // Assign legacy_id to a new group.
+        let assign_res = apply_jobs_group_update(
+            &app,
+            &json!({ "jobIds": [legacy_id], "groupTitle": "Season 1", "groupSource": "manual" }),
+        )
+        .unwrap();
+        let gid = assign_res["groupId"].as_str().unwrap().to_owned();
+        assert_eq!(assign_res["groupTitle"], "Season 1");
+        assert_eq!(assign_res["updatedCount"], 1);
+
+        // Add j2 to the existing group without repeating groupTitle.
+        let add_res = apply_jobs_group_update(
+            &app,
+            &json!({ "jobIds": [j2_id], "groupId": gid }),
+        )
+        .unwrap();
+        assert_eq!(add_res["groupTitle"], "Season 1");
+
+        // Rename group across all members.
+        let rename_res = apply_jobs_group_update(
+            &app,
+            &json!({ "action": "rename", "groupId": gid, "groupTitle": "Season 01 HD" }),
+        )
+        .unwrap();
+        assert_eq!(rename_res["updatedCount"], 2);
+
+        // Simulated restart verifies persistence + public_job privacy.
+        let reloaded = load_app(
+            data_dir.clone(),
+            job_dir.clone(),
+            default_output_dir.clone(),
+            load_engine_config(&data_dir, &default_output_dir),
+            &root.join("legacy"),
+        )
+        .unwrap();
+        let pub_legacy = public_job(&reloaded.jobs.lock().unwrap()[legacy_id], &default_output_dir);
+        assert_eq!(pub_legacy["groupId"], gid);
+        assert_eq!(pub_legacy["groupTitle"], "Season 01 HD");
+        assert_eq!(pub_legacy["groupSource"], "manual");
+        assert!(pub_legacy.get("sourceUrl").is_none());
+        assert!(pub_legacy.get("urlHash").is_none());
+
+        // Non-destructive ungroup keeps media file on disk.
+        let ungroup_res = apply_jobs_group_update(
+            &app,
+            &json!({ "action": "ungroup", "groupId": gid }),
+        )
+        .unwrap();
+        assert_eq!(ungroup_res["updatedCount"], 2);
+        assert!(media_path.is_file());
+        let pub_after = public_job(&app.jobs.lock().unwrap()[legacy_id], &default_output_dir);
+        assert!(pub_after["groupId"].is_null());
+        assert!(pub_after["groupTitle"].is_null());
+
+        assert!(
+            cors_headers(Some("chrome-extension://abc"), true).contains("PATCH")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_detection_matches_normalized_urls_and_hides_source_url() {
+        let root = temp_engine_dir("dedup");
+        let app = test_app(&root, 2);
+
+        let active_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=track123";
+        let legacy_url = "https://example.test/stream.m3u8?a=1&b=2";
+        let failed_url = "https://example.test/failed.m3u8";
+
+        app.jobs.lock().unwrap().insert(
+            "j-active".into(),
+            json!({
+                "id": "j-active",
+                "status": "completed",
+                "fileName": "rick.mp4",
+                "groupId": "grp-1",
+                "groupTitle": "Music",
+                "urlHash": normalized_url_hash(active_url),
+                "sourceUrl": active_url,
+                "createdAt": 2000
+            }),
+        );
+        app.jobs.lock().unwrap().insert(
+            "j-legacy".into(),
+            json!({
+                "id": "j-legacy",
+                "status": "paused",
+                "fileName": "stream.mp4",
+                "sourceUrl": legacy_url,
+                "createdAt": 1000
+            }),
+        );
+        app.jobs.lock().unwrap().insert(
+            "j-failed".into(),
+            json!({
+                "id": "j-failed",
+                "status": "error",
+                "fileName": "failed.mp4",
+                "urlHash": normalized_url_hash(failed_url),
+                "sourceUrl": failed_url,
+                "createdAt": 3000
+            }),
+        );
+
+        let res = find_duplicate_jobs(
+            &app,
+            &json!({
+                "urls": [
+                    "https://youtu.be/dQw4w9WgXcQ",
+                    "https://example.test/stream.m3u8?b=2&utm_source=x&a=1",
+                    failed_url,
+                    "https://example.test/fresh.m3u8"
+                ]
+            }),
+        )
+        .unwrap();
+
+        let serialized = res.to_string();
+        assert!(!serialized.contains("sourceUrl"));
+        assert!(!serialized.contains("dQw4w9WgXcQ"));
+        assert!(!serialized.contains("example.test"));
+
+        let dups = res["duplicates"].as_array().unwrap();
+        assert_eq!(dups.len(), 2);
+        assert_eq!(dups[0]["index"], 0);
+        assert_eq!(dups[0]["matches"][0]["id"], "j-active");
+        assert_eq!(dups[0]["matches"][0]["groupTitle"], "Music");
+        assert_eq!(dups[1]["index"], 1);
+        assert_eq!(dups[1]["matches"][0]["id"], "j-legacy");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn group_subfolder_sanitization_and_collision_safe_naming() {
+        let root = temp_engine_dir("group-subfolders");
+        let app = test_app(&root, 2);
+
+        let snap = apply_settings_update(&app, &json!({ "groupSubfolders": true })).unwrap();
+        assert_eq!(snap["groupSubfolders"], true);
+        let reloaded = load_engine_config(&app.data_dir, &app.default_output_dir);
+        assert!(reloaded.group_subfolders);
+
+        let safe_sub = sanitize_subfolder_name("../Bad:Group?/Name");
+        assert_eq!(safe_sub, "_Bad_Group__Name");
+        let sub_dir = app.output_dir().join(&safe_sub);
+        fs::create_dir_all(&sub_dir).unwrap();
+
+        let (f1, _) = reserve_unique_file_name(&app, &sub_dir, "lesson", "mp4");
+        let (f2, _) = reserve_unique_file_name(&app, &sub_dir, "lesson", "mp4");
+        assert_eq!(f1, "lesson.mp4");
+        assert_eq!(f2, "lesson (1).mp4");
+
+        // Portable-like custom outputDir also resolves subfolders cleanly.
+        let portable_out = root.join("portable").join("downloads");
+        fs::create_dir_all(&portable_out).unwrap();
+        let snap2 = apply_settings_update(
+            &app,
+            &json!({ "outputDir": portable_out.to_string_lossy() }),
+        )
+        .unwrap();
+        assert_eq!(snap2["outputDir"], portable_out.to_string_lossy().as_ref());
+        let portable_sub = PathBuf::from(snap2["outputDir"].as_str().unwrap())
+            .join(sanitize_subfolder_name("CON"));
+        assert_eq!(portable_sub.file_name().unwrap(), "_CON");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn patch_group_move_files_organizes_completed_and_renames_subfolder() {
+        let root = temp_engine_dir("move-files");
+        let app = test_app(&root, 2);
+        let out_dir = app.output_dir();
+
+        let f1 = out_dir.join("song1.mp4");
+        let s1 = out_dir.join("song1.en.srt");
+        let f2 = out_dir.join("song2.mp4");
+        fs::write(&f1, b"mp4-one").unwrap();
+        fs::write(&s1, b"srt-one").unwrap();
+        fs::write(&f2, b"mp4-two").unwrap();
+
+        {
+            let mut jobs = app.jobs.lock().unwrap();
+            jobs.insert(
+                "11111-1".into(),
+                json!({
+                    "id": "11111-1",
+                    "schemaVersion": 1,
+                    "sourceType": "web",
+                    "status": "completed",
+                    "phase": "completed",
+                    "progress": 100,
+                    "fileName": "song1.mp4",
+                    "output": { "path": f1.to_string_lossy(), "sizeBytes": 7 },
+                    "subtitleFiles": [s1.to_string_lossy()],
+                    "createdAt": 1000,
+                    "updatedAt": 1000
+                }),
+            );
+            jobs.insert(
+                "11111-2".into(),
+                json!({
+                    "id": "11111-2",
+                    "schemaVersion": 1,
+                    "sourceType": "web",
+                    "status": "completed",
+                    "phase": "completed",
+                    "progress": 100,
+                    "fileName": "song2.mp4",
+                    "output": { "path": f2.to_string_lossy(), "sizeBytes": 7 },
+                    "createdAt": 2000,
+                    "updatedAt": 2000
+                }),
+            );
+            jobs.insert(
+                "11111-3".into(),
+                json!({
+                    "id": "11111-3",
+                    "schemaVersion": 1,
+                    "sourceType": "web",
+                    "status": "queued",
+                    "phase": "queued",
+                    "progress": 0,
+                    "fileName": "song3.mp4",
+                    "createdAt": 3000,
+                    "updatedAt": 3000
+                }),
+            );
+        }
+
+        let assign_res = apply_jobs_group_update(
+            &app,
+            &json!({
+                "jobIds": ["11111-1", "11111-2", "11111-3"],
+                "groupTitle": "Workout Mix",
+                "groupSource": "manual",
+                "moveFiles": true
+            }),
+        )
+        .unwrap();
+        let gid = assign_res["groupId"].as_str().unwrap().to_owned();
+        assert_eq!(assign_res["movedCount"], 2);
+
+        let mix_dir = out_dir.join("Workout Mix");
+        assert!(!f1.exists());
+        assert!(!s1.exists());
+        assert!(!f2.exists());
+        assert!(mix_dir.join("song1.mp4").is_file());
+        assert!(mix_dir.join("song1.en.srt").is_file());
+        assert!(mix_dir.join("song2.mp4").is_file());
+
+        {
+            let jobs = app.jobs.lock().unwrap();
+            assert_eq!(
+                jobs["11111-1"]["output"]["path"].as_str().unwrap(),
+                mix_dir.join("song1.mp4").to_string_lossy().as_ref()
+            );
+            assert_eq!(
+                jobs["11111-1"]["subtitleFiles"][0].as_str().unwrap(),
+                mix_dir.join("song1.en.srt").to_string_lossy().as_ref()
+            );
+            assert_eq!(
+                jobs["11111-3"]["outputDir"].as_str().unwrap(),
+                mix_dir.to_string_lossy().as_ref()
+            );
+        }
+
+        // Rename group with moveFiles=true moves files and removes empty old subfolder.
+        let rename_res = apply_jobs_group_update(
+            &app,
+            &json!({
+                "action": "rename",
+                "groupId": gid,
+                "groupTitle": "Workout 2027",
+                "moveFiles": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(rename_res["movedCount"], 2);
+        let dir_2027 = out_dir.join("Workout 2027");
+        assert!(!mix_dir.exists());
+        assert!(dir_2027.join("song1.mp4").is_file());
+        assert!(dir_2027.join("song1.en.srt").is_file());
+        assert!(dir_2027.join("song2.mp4").is_file());
+
+        // Re-applying same folder is a no-op (no duplicate "(1)" suffix).
+        let noop_res = apply_jobs_group_update(
+            &app,
+            &json!({
+                "action": "rename",
+                "groupId": gid,
+                "groupTitle": "Workout 2027",
+                "moveFiles": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(noop_res["movedCount"], 0);
+        assert!(dir_2027.join("song1.mp4").is_file());
+        assert!(!dir_2027.join("song1 (1).mp4").exists());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

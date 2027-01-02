@@ -3,13 +3,15 @@ const { listen } = window.__TAURI__.event;
 const byId = id => document.getElementById(id);
 const SETTINGS_KEY = "intclipDesktopSettings";
 const FILTER_KEY = "intclipDesktopFilters";
+const COLLAPSED_GROUPS_KEY = "intclipDesktopCollapsedGroups";
 const DEFAULT_SETTINGS = {
   workerCount: 8,
   defaultRoute: "direct",
   rememberFilters: true,
   autoSelectNew: true,
   autoCheckUpdates: true,
-  watchClipboard: false
+  watchClipboard: false,
+  viewMode: "grouped"
 };
 
 let online = false;
@@ -46,6 +48,7 @@ let downloadDir = "";
 let maxConcurrentJobs = 2;
 let speedLimitKBps = 0;
 let filenameTemplate = "{title}";
+let groupSubfolders = true;
 let partialCacheBytes = 0;
 let partialCacheCount = 0;
 let addMode = "single";
@@ -77,6 +80,14 @@ let lastSeenClipboardUrl = null;
 let clipboardChecking = false;
 const checkedIds = new Set();
 const rows = new Map();
+const groupRows = new Map();
+const collapsedGroups = loadCollapsedGroups();
+let groupDialogState = null;
+let duplicateResolver = null;
+let draggingJobIds = [];
+let pointerDrag = null;
+let suppressClickAfterDragUntil = 0;
+let inlineRenamingGroupId = null;
 const thumbnails = new Map();
 const thumbnailQueue = [];
 let thumbnailWorkers = 0;
@@ -84,11 +95,210 @@ let thumbnailWorkers = 0;
 const call = (method, path, body = null) =>
   invoke("engine_request", { method, path, body });
 
+let activeTooltipTarget = null;
+let tooltipShowTimer = 0;
+let tooltipHideTimer = 0;
+let lastTooltipHiddenAt = 0;
+
+function openTooltipPopover(tip) {
+  if (!tip) return;
+  tip.hidden = false;
+  if (typeof tip.showPopover === "function") {
+    try {
+      if (!tip.matches(":popover-open")) tip.showPopover();
+    } catch { /* Ignore popover state errors */ }
+  }
+}
+
+function closeTooltipPopover(tip) {
+  if (!tip) return;
+  if (typeof tip.hidePopover === "function") {
+    try {
+      if (tip.matches(":popover-open")) tip.hidePopover();
+    } catch { /* Ignore popover state errors */ }
+  }
+  tip.hidden = true;
+}
+
+function promoteRawTitle(el) {
+  if (!(el instanceof Element) || !el.hasAttribute("title")) return;
+  const raw = el.getAttribute("title");
+  el.removeAttribute("title");
+  if (raw && !el.dataset.tooltip) el.dataset.tooltip = raw;
+}
+
+function findTooltipTrigger(startNode) {
+  let cur = startNode instanceof Element ? startNode : startNode?.parentElement;
+  while (cur && cur !== document.documentElement) {
+    if (cur.hasAttribute("title")) promoteRawTitle(cur);
+    if (cur.dataset?.tooltip) {
+      if (cur.matches(":disabled") || cur.hidden || cur.getAttribute("aria-hidden") === "true") {
+        cur = cur.parentElement;
+        continue;
+      }
+      if (cur.dataset.tooltipTruncate === "true" && cur.scrollWidth <= cur.clientWidth + 1) {
+        cur = cur.parentElement;
+        continue;
+      }
+      return cur;
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+function positionAndShowTooltip(target) {
+  const tip = byId("ui-tooltip");
+  const textEl = byId("ui-tooltip-text");
+  const kbdEl = byId("ui-tooltip-kbd");
+  if (!tip || !textEl || !kbdEl) return;
+  if (!target || !target.isConnected || pointerDrag?.active) {
+    hideTooltip(true);
+    return;
+  }
+
+  const text = target.dataset.tooltip || "";
+  if (!text) {
+    hideTooltip(true);
+    return;
+  }
+
+  const wasVisible = tip.classList.contains("is-visible");
+  textEl.textContent = text;
+  const kbd = target.dataset.tooltipKbd || "";
+  kbdEl.textContent = kbd;
+  kbdEl.hidden = !kbd;
+
+  clearTimeout(tooltipHideTimer);
+  openTooltipPopover(tip);
+  tip.setAttribute("aria-hidden", "false");
+
+  const rect = target.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) {
+    hideTooltip(true);
+    return;
+  }
+  const tipRect = tip.getBoundingClientRect();
+  const preferred = target.dataset.tooltipPos === "bottom" ? "bottom" : "top";
+  const gap = 9;
+  const margin = 8;
+  const fitsTop = rect.top - tipRect.height - gap >= margin;
+  const fitsBottom = rect.bottom + gap + tipRect.height <= window.innerHeight - margin;
+  let placement = preferred;
+  if (preferred === "top" && !fitsTop && fitsBottom) placement = "bottom";
+  else if (preferred === "bottom" && !fitsBottom && fitsTop) placement = "top";
+
+  const rawTop = placement === "top" ? rect.top - tipRect.height - gap : rect.bottom + gap;
+  const top = Math.max(margin, Math.min(window.innerHeight - tipRect.height - margin, rawTop));
+  const targetCenterX = rect.left + rect.width / 2;
+  const left = Math.max(
+    margin,
+    Math.min(window.innerWidth - tipRect.width - margin, targetCenterX - tipRect.width / 2)
+  );
+  const arrowX = Math.max(12, Math.min(tipRect.width - 12, targetCenterX - left));
+
+  tip.dataset.placement = placement;
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(top)}px`;
+  tip.style.setProperty("--tip-arrow-x", `${Math.round(arrowX)}px`);
+
+  if (wasVisible) {
+    tip.classList.add("is-visible");
+  } else {
+    tip.classList.remove("is-visible");
+    requestAnimationFrame(() => {
+      if (activeTooltipTarget === target) tip.classList.add("is-visible");
+    });
+  }
+}
+
+function hideTooltip(immediate = false) {
+  clearTimeout(tooltipShowTimer);
+  activeTooltipTarget = null;
+  const tip = byId("ui-tooltip");
+  if (!tip) return;
+  if (tip.classList.contains("is-visible")) lastTooltipHiddenAt = Date.now();
+  tip.classList.remove("is-visible");
+  tip.setAttribute("aria-hidden", "true");
+  clearTimeout(tooltipHideTimer);
+  if (immediate) {
+    closeTooltipPopover(tip);
+  } else {
+    tooltipHideTimer = setTimeout(() => {
+      if (!activeTooltipTarget) closeTooltipPopover(tip);
+    }, 110);
+  }
+}
+
+function scheduleTooltip(target, immediate = false) {
+  clearTimeout(tooltipShowTimer);
+  activeTooltipTarget = target;
+  const tip = byId("ui-tooltip");
+  const warm = immediate
+    || (tip && tip.classList.contains("is-visible"))
+    || (Date.now() - lastTooltipHiddenAt < 240);
+  if (warm) {
+    positionAndShowTooltip(target);
+  } else {
+    tooltipShowTimer = setTimeout(() => {
+      if (activeTooltipTarget === target) positionAndShowTooltip(target);
+    }, 320);
+  }
+}
+
+function initTooltipController() {
+  document.addEventListener("pointerover", event => {
+    if (pointerDrag?.active) return;
+    const trigger = findTooltipTrigger(event.target);
+    if (trigger === activeTooltipTarget) return;
+    if (!trigger) {
+      if (activeTooltipTarget) hideTooltip(false);
+      return;
+    }
+    scheduleTooltip(trigger, false);
+  });
+  document.addEventListener("pointerleave", () => hideTooltip(false));
+  document.addEventListener("pointerdown", () => hideTooltip(true), true);
+  document.addEventListener("focusin", event => {
+    const el = event.target;
+    if (!(el instanceof Element) || !el.matches(":focus-visible")) return;
+    const trigger = findTooltipTrigger(el);
+    if (trigger) scheduleTooltip(trigger, true);
+  });
+  document.addEventListener("focusout", () => hideTooltip(false));
+  window.addEventListener("scroll", () => { if (activeTooltipTarget) hideTooltip(true); }, true);
+  window.addEventListener("blur", () => hideTooltip(true));
+  document.addEventListener("keydown", () => { if (activeTooltipTarget) hideTooltip(true); }, true);
+}
+
+function setTooltip(el, text, opts = {}) {
+  if (!el) return;
+  if (el.hasAttribute("title")) el.removeAttribute("title");
+  if (!text) {
+    delete el.dataset.tooltip;
+    delete el.dataset.tooltipKbd;
+    delete el.dataset.tooltipTruncate;
+    delete el.dataset.tooltipPos;
+    if (el === activeTooltipTarget) hideTooltip(true);
+    return;
+  }
+  el.dataset.tooltip = String(text);
+  if (opts.kbd) el.dataset.tooltipKbd = String(opts.kbd);
+  else delete el.dataset.tooltipKbd;
+  if (opts.truncate) el.dataset.tooltipTruncate = "true";
+  else delete el.dataset.tooltipTruncate;
+  if (opts.pos) el.dataset.tooltipPos = String(opts.pos);
+  else delete el.dataset.tooltipPos;
+  if (el === activeTooltipTarget && byId("ui-tooltip")?.classList.contains("is-visible")) {
+    positionAndShowTooltip(el);
+  }
+}
+
 const message = (text, kind = "error") => {
   const node = byId("message");
   const value = String(text || "");
   node.textContent = value;
-  node.title = value;
+  setTooltip(node, value, { truncate: true });
   node.classList.toggle("ok", kind === "ok");
   node.classList.toggle("info", kind === "info");
 };
@@ -378,17 +588,129 @@ function selectJob(id) {
 const iconPaths = {
   play: "M8 5l12 7-12 7z",
   resume: "M8 5l12 7-12 7z",
-  pause: "M7 5h4v14H7zM13 5h4v14h-4z",
+  pause: "M6.5 4.5h3.75v15H6.5zM13.75 4.5h3.75v15h-3.75z",
   retry: "M21 12a9 9 0 1 1-2.64-6.36L21 8M21 3v5h-5",
   folder: "M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
-  delete: "M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"
+  delete: "M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5",
+  edit: "M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z",
+  ungroup: "M15 7h2a5 5 0 0 1 0 10h-2m-6 0H7A5 5 0 0 1 7 7h2",
+  group: "M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 11v6M9 14h6"
 };
 
-function rowAction(kind, label, handler) {
+function loadCollapsedGroups() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(COLLAPSED_GROUPS_KEY) || "[]");
+    return new Set(Array.isArray(arr) ? arr.filter(x => typeof x === "string" && x) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveCollapsedGroups() {
+  try {
+    localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify([...collapsedGroups]));
+  } catch { /* ignore */ }
+}
+
+function generateGroupId(prefix = "grp") {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function getExistingGroups() {
+  const map = new Map();
+  for (const job of jobs) {
+    const gid = typeof job.groupId === "string" ? job.groupId.trim() : "";
+    if (!gid) continue;
+    let entry = map.get(gid);
+    if (!entry) {
+      entry = {
+        groupId: gid,
+        groupTitle: job.groupTitle || "Group",
+        groupSource: job.groupSource || "manual",
+        count: 0,
+        latestTime: 0
+      };
+      map.set(gid, entry);
+    }
+    entry.count++;
+    entry.latestTime = Math.max(entry.latestTime, jobTime(job));
+    if (job.groupTitle) entry.groupTitle = job.groupTitle;
+  }
+  return [...map.values()].sort((a, b) => b.latestTime - a.latestTime);
+}
+
+function parentDir(filePath) {
+  const raw = String(filePath || "").trim();
+  if (!raw) return "";
+  const idx = Math.max(raw.lastIndexOf("\\"), raw.lastIndexOf("/"));
+  if (idx <= 0) return "";
+  if (idx === 2 && raw[1] === ":") return raw.slice(0, 3);
+  return raw.slice(0, idx);
+}
+
+function resolveGroupFolder(groupJobs) {
+  for (const job of groupJobs) {
+    if (job.status === "completed" && job.fileAvailable && job.output?.path) {
+      const dir = parentDir(job.output.path);
+      if (dir) return dir;
+    }
+  }
+  for (const job of groupJobs) {
+    if (job.output?.path) {
+      const dir = parentDir(job.output.path);
+      if (dir) return dir;
+    }
+  }
+  for (const job of groupJobs) {
+    if (typeof job.outputDir === "string" && job.outputDir.trim()) {
+      return job.outputDir.trim();
+    }
+  }
+  return downloadDir || null;
+}
+
+function syncExistingGroupsDatalist() {
+  const dl = byId("existing-groups-datalist");
+  if (!dl) return;
+  const groups = getExistingGroups();
+  dl.replaceChildren(...groups.map(g => {
+    const opt = document.createElement("option");
+    opt.value = g.groupTitle;
+    return opt;
+  }));
+}
+
+async function assignJobsToGroup(jobIds, opts = {}) {
+  const ids = Array.isArray(jobIds) ? jobIds.filter(Boolean) : [];
+  if (!ids.length || !online) return;
+  const moveFiles = opts.moveFiles !== undefined ? Boolean(opts.moveFiles) : groupSubfolders === true;
+  const payload = {
+    jobIds: ids,
+    moveFiles
+  };
+  if (opts.groupId) payload.groupId = opts.groupId;
+  if (opts.groupTitle) payload.groupTitle = opts.groupTitle;
+  if (opts.groupSource) payload.groupSource = opts.groupSource;
+  try {
+    const res = await call("PATCH", "/jobs/group", payload);
+    if (Array.isArray(res?.moveWarnings) && res.moveWarnings.length) {
+      message(`Group updated (${res.movedCount || 0} moved; ${res.moveWarnings[0]})`, "error");
+    } else if (res?.movedCount > 0) {
+      message(`Moved ${res.movedCount} file${res.movedCount === 1 ? "" : "s"} into group folder.`, "ok");
+    } else if (res?.groupTitle) {
+      message(`Added ${res.updatedCount || ids.length} to "${res.groupTitle}".`, "ok");
+    }
+    await refreshJobs();
+  } catch (error) {
+    message(error);
+  }
+}
+
+function rowAction(kind, label, handler, kbd = "") {
   const button = element("button", undefined, `row-action ${kind}`);
   button.type = "button";
-  button.title = label;
-  button.setAttribute("aria-label", label);
+  setTooltip(button, label, kbd ? { kbd } : undefined);
+  button.setAttribute("aria-label", kbd ? `${label} (${kbd})` : label);
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
@@ -397,11 +719,14 @@ function rowAction(kind, label, handler) {
   svg.setAttribute("aria-hidden", "true");
   const path = document.createElementNS(ns, "path");
   path.setAttribute("d", iconPaths[kind]);
-  path.setAttribute("fill", (kind === "play" || kind === "resume" || kind === "pause") ? "currentColor" : "none");
-  path.setAttribute("stroke", "currentColor");
-  path.setAttribute("stroke-width", "1.75");
-  path.setAttribute("stroke-linecap", "round");
-  path.setAttribute("stroke-linejoin", "round");
+  const isFilled = kind === "play" || kind === "resume" || kind === "pause";
+  path.setAttribute("fill", isFilled ? "currentColor" : "none");
+  path.setAttribute("stroke", isFilled ? "none" : "currentColor");
+  if (!isFilled) {
+    path.setAttribute("stroke-width", "1.75");
+    path.setAttribute("stroke-linecap", "round");
+    path.setAttribute("stroke-linejoin", "round");
+  }
   svg.append(path);
   button.append(svg);
   button.addEventListener("click", async () => {
@@ -445,7 +770,9 @@ function openDelete(ids) {
 function getVisibleIds() {
   const visibleIds = [];
   for (const row of byId("jobs").children) {
-    if (!row.hidden && row.dataset.id) visibleIds.push(row.dataset.id);
+    if (row.classList.contains("job-row") && !row.hidden && row.dataset.id) {
+      visibleIds.push(row.dataset.id);
+    }
   }
   return visibleIds;
 }
@@ -463,6 +790,18 @@ function syncSelectionUI() {
     row.dataset.checked = String(isChecked);
     const box = row.querySelector(".item-check");
     if (box) box.checked = isChecked;
+  }
+
+  for (const [, gRow] of groupRows) {
+    if (!gRow.isConnected) continue;
+    const childIds = (gRow.dataset.jobIds || "").split(",").filter(Boolean);
+    const box = gRow.querySelector(".item-check");
+    if (!box) continue;
+    const countChecked = childIds.filter(id => checkedIds.has(id)).length;
+    box.disabled = childIds.length === 0;
+    box.checked = childIds.length > 0 && countChecked === childIds.length;
+    box.indeterminate = countChecked > 0 && countChecked < childIds.length;
+    gRow.dataset.checked = String(countChecked > 0);
   }
 
   const totalChecked = checkedIds.size;
@@ -484,6 +823,12 @@ function syncSelectionUI() {
   const cancellableCount = selectedJobs.filter(job => active(job) || isPaused(job)).length;
   const retryableCount = selectedJobs.filter(canRetry).length;
   const deletableCount = selectedJobs.length - activeCount;
+  const groupedCount = selectedJobs.filter(job => Boolean(job.groupId)).length;
+
+  byId("bulk-group").hidden = selectedJobs.length === 0;
+  const ungroupBtn = byId("bulk-ungroup");
+  ungroupBtn.hidden = groupedCount === 0;
+  ungroupBtn.textContent = groupedCount === 1 ? "Ungroup (1)" : `Ungroup (${groupedCount})`;
 
   const resumeBtn = byId("bulk-resume");
   resumeBtn.hidden = resumableCount === 0;
@@ -542,6 +887,14 @@ function renderSelection() {
   status.dataset.status = viewStatus;
   status.dataset.active = String(isActive && !isQueued);
 
+  const groupBtn = byId("detail-group-btn");
+  if (groupBtn) {
+    const hasGroup = Boolean(job.groupId && job.groupTitle);
+    groupBtn.textContent = hasGroup ? job.groupTitle : "+ Add to group";
+    groupBtn.dataset.grouped = String(hasGroup);
+    setTooltip(groupBtn, hasGroup ? `Group: ${job.groupTitle}` : "Assign to group", { kbd: "G" });
+  }
+
   const pct = Math.max(0, Math.min(100, Number(job.progress) || 0));
   const progress = byId("detail-progress");
   progress.value = pct;
@@ -593,11 +946,650 @@ function renderSelection() {
   byId("cancel-job").hidden = !(isActive || paused);
 }
 
+function ensureJobRow(job) {
+  let row = rows.get(job.id);
+  if (row) return row;
+
+  row = element("div", undefined, "job-row");
+  row.dataset.id = job.id;
+
+  const checkCell = element("div", undefined, "check-cell");
+  const check = document.createElement("input");
+  check.type = "checkbox";
+  check.className = "item-check";
+  check.addEventListener("click", event => {
+    event.stopPropagation();
+    const visibleIds = getVisibleIds();
+    if (event.shiftKey && lastCheckedId && visibleIds.includes(lastCheckedId)) {
+      const from = visibleIds.indexOf(lastCheckedId);
+      const to = visibleIds.indexOf(job.id);
+      const [start, end] = from < to ? [from, to] : [to, from];
+      for (let i = start; i <= end; i++) {
+        if (check.checked) checkedIds.add(visibleIds[i]);
+        else checkedIds.delete(visibleIds[i]);
+      }
+    } else {
+      if (check.checked) checkedIds.add(job.id);
+      else checkedIds.delete(job.id);
+    }
+    lastCheckedId = job.id;
+    syncSelectionUI();
+  });
+  checkCell.addEventListener("click", event => event.stopPropagation());
+  checkCell.append(check);
+
+  const cell = element("button", undefined, "file-cell");
+  cell.type = "button";
+  const thumb = element("span", undefined, "thumbnail");
+  thumb.append(createThumbPlaceholder(false, 14));
+  const meta = element("div", undefined, "file-meta");
+  const name = element("span", "", "file-name");
+  const sub = element("span", "", "file-sub");
+  const prog = document.createElement("progress");
+  prog.className = "row-progress";
+  prog.max = 100;
+  prog.value = 0;
+  prog.hidden = true;
+  meta.append(name, sub, prog);
+  cell.append(thumb, meta);
+
+  const statusCell = element("div", undefined, "status-cell");
+  const pill = element("span", "", "status-pill");
+  statusCell.append(pill);
+
+  const size = element("span", "", "size");
+
+  const actions = element("div", undefined, "row-actions");
+  actions.append(
+    rowAction("pause", "Pause download", () => pauseJob(job.id)),
+    rowAction("resume", "Resume download", () => resumeJob(job.id)),
+    rowAction("retry", "Retry download", () => retryJob(job.id)),
+    rowAction("play", "Play video", () => invoke("play_job", { id: job.id })),
+    rowAction("folder", "Show in folder", () => invoke("show_in_folder", { id: job.id })),
+    rowAction("group", "Assign to group", () => openGroupPicker([job.id]), "G"),
+    rowAction("delete", "Delete download", () => openDelete(job.id))
+  );
+
+  row.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || event.isPrimary === false) return;
+    if (!online || hasOpenDialog() || inlineRenamingGroupId) return;
+    if (event.target.closest("input, .check-cell, .row-actions, .row-action")) return;
+    const id = row.dataset.id;
+    if (!id) return;
+    pointerDrag = {
+      jobId: id,
+      startX: event.clientX,
+      startY: event.clientY,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      active: false,
+      targetGroupId: null,
+      targetJobId: null,
+      targetUngroup: false,
+      scrollRaf: 0
+    };
+  });
+
+  row.append(checkCell, cell, statusCell, size, actions);
+  actions.addEventListener("click", event => event.stopPropagation());
+  row.addEventListener("click", () => selectJob(selectedId === job.id ? null : job.id));
+  rows.set(job.id, row);
+  thumbnailObserver.observe(row);
+  return row;
+}
+
+function updateJobRow(row, job, inGroup, showGroupTag, isGroupLast = false) {
+  const isActive = active(job);
+  const paused = isPaused(job);
+  const fileName = job.fileName || "Download";
+  row.classList.toggle("in-group", inGroup);
+  row.classList.toggle("group-last", Boolean(inGroup && isGroupLast));
+  row.dataset.status = job.status;
+  row.dataset.selected = String(selectedId === job.id);
+  row.querySelector(".file-cell").setAttribute("aria-pressed", String(selectedId === job.id));
+
+  const pausable = canPause(job);
+  const resumable = canResume(job);
+  const retryable = canRetry(job);
+  const isQueued = job.status === "queued";
+  const pauseBtn = row.querySelector(".row-action.pause");
+  const resumeBtn = row.querySelector(".row-action.resume");
+  const retryBtn = row.querySelector(".row-action.retry");
+  const playBtn = row.querySelector(".row-action.play");
+  const folderBtn = row.querySelector(".row-action.folder");
+  const deleteBtn = row.querySelector(".row-action.delete");
+  pauseBtn.hidden = !pausable;
+  resumeBtn.hidden = !resumable;
+  retryBtn.hidden = !retryable;
+  playBtn.hidden = pausable || resumable || retryable;
+  folderBtn.hidden = pausable || resumable || retryable;
+  playBtn.disabled = folderBtn.disabled = !job.fileAvailable;
+  deleteBtn.disabled = isActive;
+
+  const nameEl = row.querySelector(".file-name");
+  nameEl.textContent = fileName;
+  setTooltip(nameEl, fileName, { truncate: true });
+
+  row.querySelector(".item-check").setAttribute("aria-label", `Select ${fileName}`);
+
+  const sub = buildRowSubtitle(job);
+  const subEl = row.querySelector(".file-sub");
+  if (showGroupTag && job.groupTitle) {
+    const tag = element("span", job.groupTitle, "group-tag-pill");
+    setTooltip(tag, job.groupTitle, { truncate: true });
+    if (sub.text) {
+      subEl.replaceChildren(tag, document.createTextNode(sub.text));
+    } else {
+      subEl.replaceChildren(tag);
+    }
+    subEl.hidden = false;
+  } else {
+    subEl.textContent = sub.text;
+    subEl.hidden = !sub.text;
+  }
+  subEl.classList.toggle("error-text", sub.isError);
+
+  const progEl = row.querySelector(".row-progress");
+  const showProgress = (isActive && !isQueued) || paused;
+  progEl.hidden = !showProgress;
+  if (showProgress) {
+    progEl.value = Math.max(0, Math.min(100, Number(job.progress) || 0));
+    progEl.dataset.status = paused ? "paused" : job.status;
+  }
+
+  const viewStatus = displayStatus(job);
+  const pill = row.querySelector(".status-pill");
+  pill.textContent = formatStatus(viewStatus);
+  pill.dataset.status = viewStatus;
+  pill.dataset.active = String(isActive && !isQueued);
+
+  row.querySelector(".size").textContent = formatSize(job.fileSize ?? job.output?.sizeBytes);
+  const rowThumb = row.querySelector(".thumbnail");
+  const isAudio = isAudioOnlyJob(job);
+  rowThumb.classList.toggle("audio-thumb", isAudio);
+  if (isAudio) {
+    if (rowThumb.dataset.audio !== "true") {
+      rowThumb.replaceChildren(createThumbPlaceholder(true, 14));
+      rowThumb.dataset.audio = "true";
+      delete rowThumb.dataset.image;
+    }
+  } else {
+    if (rowThumb.dataset.audio === "true") {
+      rowThumb.replaceChildren(createThumbPlaceholder(false, 14));
+      rowThumb.dataset.audio = "false";
+    }
+    paintThumbnail(rowThumb, job.id);
+  }
+}
+
+function createGroupChevronSvg() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "group-chevron");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2.2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", "m6 9 6 6 6-6");
+  svg.append(path);
+  return svg;
+}
+
+function createGroupFolderSvg() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "14");
+  svg.setAttribute("height", "14");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.9");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", iconPaths.folder);
+  svg.append(path);
+  return svg;
+}
+
+async function batchGroupAction(jobList, actionPath, label) {
+  if (!jobList.length) return;
+  const errors = [];
+  for (const job of jobList) {
+    try {
+      await call("POST", `/jobs/${job.id}/${actionPath}`, {});
+    } catch (error) {
+      errors.push(String(error));
+    }
+  }
+  if (errors.length) message(`${label}: ${errors[0]}`);
+  await refreshJobs();
+}
+
+async function ungroupTarget(payload) {
+  try {
+    await call("PATCH", "/jobs/group", { action: "ungroup", ...payload });
+    await refreshJobs();
+  } catch (error) {
+    message(error);
+  }
+}
+
+function openGroupPicker(jobIds) {
+  const ids = Array.isArray(jobIds) ? jobIds.filter(Boolean) : [];
+  if (!ids.length) return;
+  groupDialogState = { jobIds: ids };
+
+  const dialog = byId("group-dialog");
+  const titleEl = byId("group-dialog-title");
+  const descEl = byId("group-dialog-desc");
+  const inputEl = byId("group-dialog-input");
+  const moveFilesCheck = byId("group-dialog-move-files");
+  const ungroupBtn = byId("group-dialog-ungroup");
+  const errEl = byId("group-dialog-error");
+
+  titleEl.textContent = ids.length === 1 ? "Move to group" : `Group ${ids.length} downloads`;
+  descEl.textContent = "Click an existing group or type a new name and press Enter.";
+  inputEl.value = "";
+  if (moveFilesCheck) moveFilesCheck.checked = groupSubfolders === true;
+  const anyGrouped = ids.some(id => Boolean(jobs.find(j => j.id === id)?.groupId));
+  ungroupBtn.hidden = !anyGrouped;
+  errEl.hidden = true;
+  errEl.textContent = "";
+
+  renderGroupPickerList();
+  dialog.showModal();
+  inputEl.focus();
+}
+
+function renderGroupPickerList() {
+  if (!groupDialogState) return;
+  const listEl = byId("group-dialog-list");
+  const inputEl = byId("group-dialog-input");
+  const confirmBtn = byId("group-dialog-confirm");
+  const query = inputEl.value.trim();
+  const queryLower = query.toLowerCase();
+  const groups = getExistingGroups();
+  const filtered = queryLower
+    ? groups.filter(g => g.groupTitle.toLowerCase().includes(queryLower))
+    : groups;
+  const exactMatch = groups.find(g => g.groupTitle.toLowerCase() === queryLower);
+
+  const nodes = [];
+  if (query && !exactMatch) {
+    const createBtn = element("button", undefined, "group-picker-item is-create");
+    createBtn.type = "button";
+    createBtn.setAttribute("role", "option");
+    createBtn.append(element("span", `+ Create "${query}"`, "group-picker-name"));
+    createBtn.addEventListener("click", async () => {
+      const ids = groupDialogState?.jobIds || [];
+      const moveFiles = byId("group-dialog-move-files")?.checked === true;
+      byId("group-dialog").close();
+      await assignJobsToGroup(ids, { groupTitle: query, groupSource: "manual", moveFiles });
+    });
+    nodes.push(createBtn);
+  }
+
+  for (const g of filtered) {
+    const btn = element("button", undefined, "group-picker-item");
+    btn.type = "button";
+    btn.setAttribute("role", "option");
+    const nameEl = element("span", g.groupTitle, "group-picker-name");
+    const countEl = element("span", String(g.count), "group-count-badge");
+    btn.append(nameEl, countEl);
+    btn.addEventListener("click", async () => {
+      const ids = groupDialogState?.jobIds || [];
+      const moveFiles = byId("group-dialog-move-files")?.checked === true;
+      byId("group-dialog").close();
+      await assignJobsToGroup(ids, { groupId: g.groupId, moveFiles });
+    });
+    nodes.push(btn);
+  }
+
+  if (!nodes.length) {
+    nodes.push(element("div", "Type a name above to create your first group.", "group-picker-empty"));
+  }
+  listEl.replaceChildren(...nodes);
+
+  if (exactMatch) {
+    confirmBtn.disabled = false;
+    confirmBtn.textContent = `Move to "${exactMatch.groupTitle}"`;
+  } else if (query) {
+    confirmBtn.disabled = false;
+    confirmBtn.textContent = "Create";
+  } else {
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = "Create";
+  }
+}
+
+function startInlineGroupRename(groupId, gRow) {
+  if (!gRow || !online) return;
+  const titleEl = gRow.querySelector(".group-title");
+  const inputEl = gRow.querySelector(".group-title-input");
+  if (!titleEl || !inputEl) return;
+
+  const original = gRow.dataset.groupTitle || titleEl.textContent || "";
+  inlineRenamingGroupId = groupId;
+  titleEl.hidden = true;
+  inputEl.hidden = false;
+  inputEl.value = original;
+  inputEl.focus();
+  inputEl.select();
+
+  let done = false;
+  const cleanup = () => {
+    inlineRenamingGroupId = null;
+    inputEl.hidden = true;
+    titleEl.hidden = false;
+    inputEl.onkeydown = null;
+    inputEl.onblur = null;
+  };
+  const commit = async () => {
+    if (done) return;
+    done = true;
+    const nextTitle = inputEl.value.trim();
+    cleanup();
+    if (!nextTitle || nextTitle === original) return;
+    try {
+      const res = await call("PATCH", "/jobs/group", {
+        action: "rename",
+        groupId,
+        groupTitle: nextTitle,
+        moveFiles: groupSubfolders === true
+      });
+      if (Array.isArray(res?.moveWarnings) && res.moveWarnings.length) {
+        message(`Renamed (${res.movedCount || 0} moved; ${res.moveWarnings[0]})`, "error");
+      } else if (res?.movedCount > 0) {
+        message(`Renamed group and moved ${res.movedCount} file${res.movedCount === 1 ? "" : "s"}.`, "ok");
+      }
+      await refreshJobs();
+    } catch (error) {
+      message(error);
+    }
+  };
+  inputEl.onkeydown = event => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      event.stopPropagation();
+      commit();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      done = true;
+      cleanup();
+    }
+  };
+  inputEl.onblur = () => {
+    commit();
+  };
+}
+
+function ensureGroupRow(groupId) {
+  let gRow = groupRows.get(groupId);
+  if (gRow) return gRow;
+
+  gRow = element("div", undefined, "group-row");
+  gRow.dataset.groupId = groupId;
+
+  const checkCell = element("div", undefined, "check-cell");
+  const check = document.createElement("input");
+  check.type = "checkbox";
+  check.className = "item-check";
+  check.addEventListener("click", event => {
+    event.stopPropagation();
+    const childIds = (gRow.dataset.jobIds || "").split(",").filter(Boolean);
+    for (const id of childIds) {
+      if (check.checked) checkedIds.add(id);
+      else checkedIds.delete(id);
+    }
+    syncSelectionUI();
+  });
+  checkCell.addEventListener("click", event => event.stopPropagation());
+  checkCell.append(check);
+
+  const cell = element("button", undefined, "group-cell");
+  cell.type = "button";
+  const chevron = createGroupChevronSvg();
+  const icon = element("span", undefined, "group-icon");
+  icon.append(createGroupFolderSvg());
+  const meta = element("div", undefined, "group-meta");
+  const titleLine = element("div", undefined, "group-title-line");
+  const title = element("span", "", "group-title");
+  title.addEventListener("dblclick", event => {
+    event.stopPropagation();
+    startInlineGroupRename(groupId, gRow);
+  });
+  const titleInput = element("input", undefined, "group-title-input");
+  titleInput.type = "text";
+  titleInput.hidden = true;
+  titleInput.setAttribute("aria-label", "Edit group name");
+  titleInput.addEventListener("click", event => event.stopPropagation());
+  const countBadge = element("span", "0", "group-count-badge");
+  const sourceTag = element("span", "", "group-source-tag");
+  titleLine.append(title, titleInput, countBadge, sourceTag);
+  const sub = element("span", "", "group-sub");
+  const prog = document.createElement("progress");
+  prog.className = "group-progress";
+  prog.max = 100;
+  prog.value = 0;
+  prog.hidden = true;
+  meta.append(titleLine, sub, prog);
+  cell.append(chevron, icon, meta);
+
+  const statusCell = element("div", undefined, "status-cell");
+  const pill = element("span", "", "status-pill");
+  statusCell.append(pill);
+
+  const size = element("span", "", "size");
+
+  const actions = element("div", undefined, "group-actions");
+  actions.append(
+    rowAction("pause", "Pause all in group", () => {
+      const ids = (gRow.dataset.jobIds || "").split(",").filter(Boolean);
+      const targets = ids.map(id => jobs.find(j => j.id === id)).filter(j => j && canPause(j));
+      return batchGroupAction(targets, "pause", "Pause group");
+    }),
+    rowAction("resume", "Resume all in group", () => {
+      const ids = (gRow.dataset.jobIds || "").split(",").filter(Boolean);
+      const targets = ids.map(id => jobs.find(j => j.id === id)).filter(j => j && canResume(j));
+      return batchGroupAction(targets, "resume", "Resume group");
+    }),
+    rowAction("folder", "Open group folder", () => {
+      const ids = (gRow.dataset.jobIds || "").split(",").filter(Boolean);
+      const gJobs = ids.map(id => jobs.find(j => j.id === id)).filter(Boolean);
+      const dir = resolveGroupFolder(gJobs);
+      return invoke("open_download_folder", { path: dir });
+    }),
+    rowAction("edit", "Rename group", () => {
+      startInlineGroupRename(groupId, gRow);
+    }),
+    rowAction("ungroup", "Ungroup downloads", () => ungroupTarget({ groupId })),
+    rowAction("delete", "Delete group downloads", () => {
+      const ids = (gRow.dataset.jobIds || "").split(",").filter(Boolean);
+      const targets = ids.filter(id => {
+        const j = jobs.find(item => item.id === id);
+        return j && !active(j);
+      });
+      if (targets.length) openDelete(targets);
+    })
+  );
+
+  gRow.append(checkCell, cell, statusCell, size, actions);
+  actions.addEventListener("click", event => event.stopPropagation());
+  gRow.addEventListener("click", () => {
+    if (inlineRenamingGroupId === groupId || gRow.dataset.forcedExpand === "true") return;
+    if (collapsedGroups.has(groupId)) collapsedGroups.delete(groupId);
+    else collapsedGroups.add(groupId);
+    saveCollapsedGroups();
+    renderJobs();
+  });
+
+  groupRows.set(groupId, gRow);
+  return gRow;
+}
+
+function updateGroupRow(gRow, group, collapsed, forcedExpand) {
+  const { groupId, groupTitle, groupSource, items } = group;
+  gRow.dataset.groupId = groupId;
+  gRow.dataset.groupTitle = groupTitle;
+  gRow.dataset.jobIds = items.map(j => j.id).join(",");
+  gRow.dataset.collapsed = String(collapsed);
+  gRow.dataset.forcedExpand = String(forcedExpand);
+
+  gRow.querySelector(".item-check").setAttribute("aria-label", `Select group ${groupTitle}`);
+  gRow.querySelector(".group-cell").setAttribute("aria-expanded", String(!collapsed));
+
+  const titleEl = gRow.querySelector(".group-title");
+  if (inlineRenamingGroupId !== groupId) {
+    titleEl.textContent = groupTitle;
+    setTooltip(titleEl, groupTitle, { truncate: true });
+  }
+  gRow.querySelector(".group-count-badge").textContent = String(items.length);
+
+  const sourceEl = gRow.querySelector(".group-source-tag");
+  const sourceLabel = groupSource === "playlist" ? "Playlist" : groupSource === "batch" ? "Batch" : "";
+  sourceEl.textContent = sourceLabel;
+  sourceEl.hidden = !sourceLabel;
+
+  let completedCount = 0;
+  let missingCount = 0;
+  let activeCount = 0;
+  let downloadingCount = 0;
+  let queuedCount = 0;
+  let pausedCount = 0;
+  let errorCount = 0;
+  let cancelledCount = 0;
+  let totalSpeed = 0;
+  let totalBytes = 0;
+  let hasBytes = false;
+  let progressSum = 0;
+  let pausableCount = 0;
+  let resumableCount = 0;
+  let deletableCount = 0;
+
+  for (const job of items) {
+    if (job.status === "completed") {
+      if (job.fileAvailable === false) missingCount++;
+      else completedCount++;
+      progressSum += 100;
+    } else if (active(job)) {
+      activeCount++;
+      if (job.status === "queued") queuedCount++;
+      else downloadingCount++;
+      progressSum += Math.max(0, Math.min(100, Number(job.progress) || 0));
+      totalSpeed += Number(job.speedBytesPerSec) || 0;
+    } else if (isPaused(job)) {
+      pausedCount++;
+      progressSum += Math.max(0, Math.min(100, Number(job.progress) || 0));
+    } else if (job.status === "error") {
+      errorCount++;
+    } else if (job.status === "cancelled") {
+      cancelledCount++;
+    }
+    if (canPause(job)) pausableCount++;
+    if (canResume(job)) resumableCount++;
+    if (!active(job)) deletableCount++;
+    const sz = jobSize(job);
+    if (sz != null) {
+      totalBytes += sz;
+      hasBytes = true;
+    }
+  }
+
+  const progEl = gRow.querySelector(".group-progress");
+  const showProg = activeCount > 0 || pausedCount > 0;
+  const groupPct = Math.round(progressSum / Math.max(1, items.length));
+  progEl.hidden = !showProg;
+  if (showProg) {
+    progEl.value = groupPct;
+    progEl.dataset.status = activeCount === 0 && pausedCount > 0 ? "paused" : "active";
+  }
+
+  const parts = [];
+  if (showProg) parts.push(`${groupPct}%`);
+  if (completedCount > 0) parts.push(`${completedCount}/${items.length} completed`);
+  if (downloadingCount > 0) parts.push(`${downloadingCount} downloading`);
+  if (queuedCount > 0) parts.push(`${queuedCount} queued`);
+  if (pausedCount > 0) parts.push(`${pausedCount} paused`);
+  if (errorCount > 0) parts.push(`${errorCount} failed`);
+  if (missingCount > 0) parts.push(`${missingCount} missing`);
+  if (cancelledCount > 0) parts.push(`${cancelledCount} cancelled`);
+  if (totalSpeed > 0) parts.push(`${formatSize(totalSpeed)}/s`);
+  if (!parts.length) parts.push(`${items.length} ${items.length === 1 ? "item" : "items"}`);
+  gRow.querySelector(".group-sub").textContent = parts.join(" · ");
+
+  let groupStatus;
+  let pillLabel;
+  let pillActive = false;
+  if (activeCount > 0 && queuedCount === activeCount) {
+    groupStatus = "queued";
+    pillLabel = "Queued";
+  } else if (activeCount > 0) {
+    groupStatus = "downloading_segments";
+    pillLabel = "Downloading";
+    pillActive = true;
+  } else if (pausedCount > 0) {
+    groupStatus = "paused";
+    pillLabel = "Paused";
+  } else if (errorCount > 0) {
+    groupStatus = "error";
+    pillLabel = completedCount > 0 ? "Partial" : "Error";
+  } else if (missingCount > 0) {
+    groupStatus = "missing";
+    pillLabel = "Missing";
+  } else if (completedCount === items.length) {
+    groupStatus = "completed";
+    pillLabel = "Completed";
+  } else if (cancelledCount > 0 && completedCount === 0) {
+    groupStatus = "cancelled";
+    pillLabel = "Cancelled";
+  } else {
+    groupStatus = "completed";
+    pillLabel = "Partial";
+  }
+  gRow.dataset.groupStatus = groupStatus;
+  const pill = gRow.querySelector(".status-pill");
+  pill.textContent = pillLabel;
+  pill.dataset.status = groupStatus;
+  pill.dataset.active = String(pillActive);
+
+  gRow.querySelector(".size").textContent = hasBytes ? formatSize(totalBytes) : "—";
+
+  const pauseBtn = gRow.querySelector(".group-actions .row-action.pause");
+  const resumeBtn = gRow.querySelector(".group-actions .row-action.resume");
+  const deleteBtn = gRow.querySelector(".group-actions .row-action.delete");
+  pauseBtn.hidden = pausableCount === 0;
+  resumeBtn.hidden = pausableCount > 0 || resumableCount === 0;
+  deleteBtn.disabled = deletableCount === 0;
+}
+
+function syncViewModeUI() {
+  const btn = byId("view-mode-toggle");
+  if (!btn) return;
+  const isGrouped = settings.viewMode !== "flat";
+  btn.setAttribute("aria-pressed", String(isGrouped));
+  const label = btn.querySelector(".view-mode-label");
+  if (label) label.textContent = isGrouped ? "Grouped" : "Flat";
+  setTooltip(btn, isGrouped ? "Switch to flat list view" : "Switch to grouped list view", { pos: "bottom" });
+}
+
 function renderJobs() {
   const container = byId("jobs");
   const query = byId("search").value.trim().toLocaleLowerCase();
   const statusFilter = byId("status-filter").value;
   const sortMode = byId("sort-by").value;
+  const hasFilter = !!query || statusFilter !== "all";
+  const isGroupedView = settings.viewMode !== "flat";
+  syncViewModeUI();
+
   const ids = new Set(jobs.map(job => job.id));
   for (const [id, row] of rows) {
     if (!ids.has(id)) {
@@ -610,159 +1602,183 @@ function renderJobs() {
   }
   if (lastCheckedId && !ids.has(lastCheckedId)) lastCheckedId = null;
   updateFilterCounts();
-  const orderedJobs = [...jobs].sort((a, b) => compareJobs(a, b, sortMode));
-  let visible = 0;
-  orderedJobs.forEach((job, index) => {
-    let row = rows.get(job.id);
-    if (!row) {
-      row = element("div", undefined, "job-row");
-      row.dataset.id = job.id;
 
-      const checkCell = element("div", undefined, "check-cell");
-      const check = document.createElement("input");
-      check.type = "checkbox";
-      check.className = "item-check";
-      check.addEventListener("click", event => {
-        event.stopPropagation();
-        const visibleIds = getVisibleIds();
-        if (event.shiftKey && lastCheckedId && visibleIds.includes(lastCheckedId)) {
-          const from = visibleIds.indexOf(lastCheckedId);
-          const to = visibleIds.indexOf(job.id);
-          const [start, end] = from < to ? [from, to] : [to, from];
-          for (let i = start; i <= end; i++) {
-            if (check.checked) checkedIds.add(visibleIds[i]);
-            else checkedIds.delete(visibleIds[i]);
-          }
-        } else {
-          if (check.checked) checkedIds.add(job.id);
-          else checkedIds.delete(job.id);
-        }
-        lastCheckedId = job.id;
-        syncSelectionUI();
-      });
-      checkCell.addEventListener("click", event => event.stopPropagation());
-      checkCell.append(check);
-
-      const cell = element("button", undefined, "file-cell");
-      cell.type = "button";
-      const thumb = element("span", undefined, "thumbnail");
-      thumb.append(createThumbPlaceholder(false, 14));
-      const meta = element("div", undefined, "file-meta");
-      const name = element("span", "", "file-name");
-      const sub = element("span", "", "file-sub");
-      const prog = document.createElement("progress");
-      prog.className = "row-progress";
-      prog.max = 100;
-      prog.value = 0;
-      prog.hidden = true;
-      meta.append(name, sub, prog);
-      cell.append(thumb, meta);
-
-      const statusCell = element("div", undefined, "status-cell");
-      const pill = element("span", "", "status-pill");
-      statusCell.append(pill);
-
-      const size = element("span", "", "size");
-
-      const actions = element("div", undefined, "row-actions");
-      actions.append(
-        rowAction("pause", "Pause download", () => pauseJob(job.id)),
-        rowAction("resume", "Resume download", () => resumeJob(job.id)),
-        rowAction("retry", "Retry download", () => retryJob(job.id)),
-        rowAction("play", "Play video", () => invoke("play_job", { id: job.id })),
-        rowAction("folder", "Show in folder", () => invoke("show_in_folder", { id: job.id })),
-        rowAction("delete", "Delete download", () => openDelete(job.id))
-      );
-
-      row.append(checkCell, cell, statusCell, size, actions);
-      actions.addEventListener("click", event => event.stopPropagation());
-      row.addEventListener("click", () => selectJob(selectedId === job.id ? null : job.id));
-      rows.set(job.id, row);
-      thumbnailObserver.observe(row);
-    }
-    if (container.children[index] !== row) container.insertBefore(row, container.children[index] || null);
-
-    const isActive = active(job);
-    const paused = isPaused(job);
-    const fileName = job.fileName || "Download";
-    row.dataset.status = job.status;
-    row.dataset.selected = String(selectedId === job.id);
-    row.querySelector(".file-cell").setAttribute("aria-pressed", String(selectedId === job.id));
-
-    const pausable = canPause(job);
-    const resumable = canResume(job);
-    const retryable = canRetry(job);
-    const isQueued = job.status === "queued";
-    const pauseBtn = row.querySelector(".row-action.pause");
-    const resumeBtn = row.querySelector(".row-action.resume");
-    const retryBtn = row.querySelector(".row-action.retry");
-    const playBtn = row.querySelector(".row-action.play");
-    const folderBtn = row.querySelector(".row-action.folder");
-    const deleteBtn = row.querySelector(".row-action.delete");
-    pauseBtn.hidden = !pausable;
-    resumeBtn.hidden = !resumable;
-    retryBtn.hidden = !retryable;
-    playBtn.hidden = pausable || resumable || retryable;
-    folderBtn.hidden = pausable || resumable || retryable;
-    playBtn.disabled = folderBtn.disabled = !job.fileAvailable;
-    deleteBtn.disabled = isActive;
-
-    const nameEl = row.querySelector(".file-name");
-    nameEl.textContent = fileName;
-    nameEl.title = fileName;
-
-    row.querySelector(".item-check").setAttribute("aria-label", `Select ${fileName}`);
-
-    const sub = buildRowSubtitle(job);
-    const subEl = row.querySelector(".file-sub");
-    subEl.textContent = sub.text;
-    subEl.hidden = !sub.text;
-    subEl.classList.toggle("error-text", sub.isError);
-
-    const progEl = row.querySelector(".row-progress");
-    const showProgress = (isActive && !isQueued) || paused;
-    progEl.hidden = !showProgress;
-    if (showProgress) {
-      progEl.value = Math.max(0, Math.min(100, Number(job.progress) || 0));
-      progEl.dataset.status = paused ? "paused" : job.status;
-    }
-
-    const viewStatus = displayStatus(job);
-    const pill = row.querySelector(".status-pill");
-    pill.textContent = formatStatus(viewStatus);
-    pill.dataset.status = viewStatus;
-    pill.dataset.active = String(isActive && !isQueued);
-
-    row.querySelector(".size").textContent = formatSize(job.fileSize ?? job.output?.sizeBytes);
-    const rowThumb = row.querySelector(".thumbnail");
-    const isAudio = isAudioOnlyJob(job);
-    rowThumb.classList.toggle("audio-thumb", isAudio);
-    if (isAudio) {
-      if (rowThumb.dataset.audio !== "true") {
-        rowThumb.replaceChildren(createThumbPlaceholder(true, 14));
-        rowThumb.dataset.audio = "true";
-        delete rowThumb.dataset.image;
-      }
-    } else {
-      if (rowThumb.dataset.audio === "true") {
-        rowThumb.replaceChildren(createThumbPlaceholder(false, 14));
-        rowThumb.dataset.audio = "false";
-      }
-      paintThumbnail(rowThumb, job.id);
-    }
-
-    const matchesQuery = fileName.toLocaleLowerCase().includes(query);
+  const matchingJobs = [];
+  for (const job of jobs) {
+    const fileName = (job.fileName || "Download").toLocaleLowerCase();
+    const groupTitle = (job.groupTitle || "").toLocaleLowerCase();
+    const matchesQuery = !query || fileName.includes(query) || groupTitle.includes(query);
     const matchesStatus = statusFilter === "all" || jobCategory(job) === statusFilter;
-    row.hidden = !(matchesQuery && matchesStatus);
-    if (!row.hidden) visible++;
+    if (matchesQuery && matchesStatus) {
+      matchingJobs.push(job);
+    }
+  }
+
+  const desiredDomOrder = [];
+  const activeGroupIds = new Set();
+
+  if (!isGroupedView) {
+    const ordered = [...matchingJobs].sort((a, b) => compareJobs(a, b, sortMode));
+    for (const job of ordered) {
+      const row = ensureJobRow(job);
+      updateJobRow(row, job, false, true);
+      row.hidden = false;
+      desiredDomOrder.push(row);
+    }
+  } else {
+    const groupedMap = new Map();
+    const ungrouped = [];
+    for (const job of matchingJobs) {
+      const gid = typeof job.groupId === "string" ? job.groupId.trim() : "";
+      if (gid) {
+        let entry = groupedMap.get(gid);
+        if (!entry) {
+          entry = {
+            kind: "group",
+            groupId: gid,
+            groupTitle: job.groupTitle || "Group",
+            groupSource: job.groupSource || "manual",
+            items: []
+          };
+          groupedMap.set(gid, entry);
+        }
+        entry.items.push(job);
+        if (job.groupTitle) entry.groupTitle = job.groupTitle;
+      } else {
+        ungrouped.push({ kind: "job", job });
+      }
+    }
+
+    const entries = [];
+    for (const group of groupedMap.values()) {
+      group.items.sort((a, b) => {
+        if ((sortMode === "newest" || sortMode === "oldest")
+          && Number.isFinite(a.groupIndex)
+          && Number.isFinite(b.groupIndex)
+          && a.groupIndex !== b.groupIndex) {
+          return a.groupIndex - b.groupIndex;
+        }
+        return compareJobs(a, b, sortMode);
+      });
+      entries.push(group);
+    }
+    for (const u of ungrouped) entries.push(u);
+
+    const entryTime = entry => entry.kind === "job"
+      ? jobTime(entry.job)
+      : Math.max(...entry.items.map(jobTime));
+    const entryName = entry => entry.kind === "job"
+      ? (entry.job.fileName || "Download")
+      : entry.groupTitle;
+    const entrySize = entry => {
+      if (entry.kind === "job") return jobSize(entry.job);
+      let sum = 0;
+      let any = false;
+      for (const j of entry.items) {
+        const s = jobSize(j);
+        if (s != null) { sum += s; any = true; }
+      }
+      return any ? sum : null;
+    };
+    const entryStatusRank = entry => entry.kind === "job"
+      ? (statusRank[jobCategory(entry.job)] ?? 9)
+      : Math.min(...entry.items.map(j => statusRank[jobCategory(j)] ?? 9));
+
+    entries.sort((a, b) => {
+      switch (sortMode) {
+        case "oldest":
+          return entryTime(a) - entryTime(b);
+        case "name-asc":
+          return entryName(a).localeCompare(entryName(b), undefined, { numeric: true, sensitivity: "base" });
+        case "name-desc":
+          return entryName(b).localeCompare(entryName(a), undefined, { numeric: true, sensitivity: "base" });
+        case "size-desc": {
+          const sA = entrySize(a), sB = entrySize(b);
+          if (sA == null && sB == null) return entryTime(b) - entryTime(a);
+          if (sA == null) return 1;
+          if (sB == null) return -1;
+          return sB - sA || entryTime(b) - entryTime(a);
+        }
+        case "size-asc": {
+          const sA = entrySize(a), sB = entrySize(b);
+          if (sA == null && sB == null) return entryTime(b) - entryTime(a);
+          if (sA == null) return 1;
+          if (sB == null) return -1;
+          return sA - sB || entryTime(b) - entryTime(a);
+        }
+        case "status":
+          return entryStatusRank(a) - entryStatusRank(b) || entryTime(b) - entryTime(a);
+        case "newest":
+        default:
+          return entryTime(b) - entryTime(a);
+      }
+    });
+
+    for (const entry of entries) {
+      if (entry.kind === "job") {
+        const row = ensureJobRow(entry.job);
+        updateJobRow(row, entry.job, false, false, false);
+        row.hidden = false;
+        desiredDomOrder.push(row);
+      } else {
+        activeGroupIds.add(entry.groupId);
+        const collapsed = !hasFilter && collapsedGroups.has(entry.groupId);
+        const gRow = ensureGroupRow(entry.groupId);
+        updateGroupRow(gRow, entry, collapsed, hasFilter);
+        gRow.hidden = false;
+        desiredDomOrder.push(gRow);
+        entry.items.forEach((job, idx) => {
+          const row = ensureJobRow(job);
+          updateJobRow(row, job, true, false, idx === entry.items.length - 1);
+          row.hidden = collapsed;
+          desiredDomOrder.push(row);
+        });
+      }
+    }
+  }
+
+  for (const [gid, gRow] of groupRows) {
+    if (!activeGroupIds.has(gid)) {
+      gRow.remove();
+      groupRows.delete(gid);
+    }
+  }
+
+  const desiredSet = new Set(desiredDomOrder);
+  for (const [, row] of rows) {
+    if (!desiredSet.has(row)) {
+      row.hidden = true;
+    }
+  }
+
+  desiredDomOrder.forEach((node, idx) => {
+    if (container.children[idx] !== node) {
+      container.insertBefore(node, container.children[idx] || null);
+    }
   });
 
-  if (selectedId && (!ids.has(selectedId) || rows.get(selectedId)?.hidden)) selectJob(null);
-  else renderSelection();
+  const visible = matchingJobs.length;
+  const visibleSelectedRow = selectedId ? rows.get(selectedId) : null;
+  if (selectedId && (!ids.has(selectedId) || !visibleSelectedRow || !desiredSet.has(visibleSelectedRow) || visibleSelectedRow.hidden)) {
+    selectJob(null);
+  } else {
+    renderSelection();
+  }
   syncSelectionUI();
 
-  const hasFilter = !!query || statusFilter !== "all";
   byId("list-header").hidden = visible === 0;
+  const collapseAllBtn = byId("toggle-collapse-all");
+  if (collapseAllBtn) {
+    const showCollapse = isGroupedView && activeGroupIds.size > 0;
+    collapseAllBtn.hidden = !showCollapse;
+    if (showCollapse) {
+      const allCollapsed = [...activeGroupIds].every(gid => collapsedGroups.has(gid));
+      collapseAllBtn.dataset.allCollapsed = String(allCollapsed);
+      const label = allCollapsed ? "Expand all groups" : "Collapse all groups";
+      setTooltip(collapseAllBtn, label, { pos: "bottom" });
+      collapseAllBtn.setAttribute("aria-label", label);
+    }
+  }
   byId("empty").hidden = visible > 0;
   byId("reset-filters").hidden = !hasFilter;
   if (hasFilter) {
@@ -783,11 +1799,18 @@ function renderJobs() {
   byId("list-count").textContent = hasFilter
     ? `${visible} of ${pluralFiles(jobs.length)}`
     : pluralFiles(jobs.length);
+
+  if (pointerDrag?.active) {
+    for (const dragId of draggingJobIds) {
+      rows.get(dragId)?.classList.add("dragging");
+    }
+    updatePointerDragPosition(pointerDrag.clientX, pointerDrag.clientY);
+  }
 }
 
 function applyJobsUpdate(nextJobs) {
   byId("engine-status").textContent = "Engine connected";
-  byId("engine-status").title = engineUrl;
+  setTooltip(byId("engine-status"), engineUrl);
   byId("engine-status").classList.add("online");
   jobs = Array.isArray(nextJobs) ? nextJobs : [];
   renderJobs();
@@ -860,7 +1883,8 @@ function loadSettings() {
     const autoSelectNew = raw.autoSelectNew !== false;
     const autoCheckUpdates = raw.autoCheckUpdates !== false;
     const watchClipboard = raw.watchClipboard === true;
-    return { workerCount, defaultRoute, rememberFilters, autoSelectNew, autoCheckUpdates, watchClipboard };
+    const viewMode = raw.viewMode === "flat" ? "flat" : "grouped";
+    return { workerCount, defaultRoute, rememberFilters, autoSelectNew, autoCheckUpdates, watchClipboard, viewMode };
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
@@ -999,6 +2023,9 @@ function applyEngineSettingsSnapshot(data) {
   if (typeof data.filenameTemplate === "string" && data.filenameTemplate) {
     filenameTemplate = data.filenameTemplate;
   }
+  if (typeof data.groupSubfolders === "boolean") {
+    groupSubfolders = data.groupSubfolders;
+  }
   if (typeof data.partialCacheBytes === "number" && Number.isFinite(data.partialCacheBytes)) {
     partialCacheBytes = Math.max(0, Math.round(data.partialCacheBytes));
   }
@@ -1046,6 +2073,21 @@ async function refreshProxyAuthStatus() {
     proxyAuthHasCreds = false;
     proxyAuthUsername = "";
   }
+}
+
+function setGroupSubfolderFeedback(text, variant) {
+  const el = byId("setting-group-subfolder-feedback");
+  if (!el) return;
+  if (!text) {
+    el.hidden = true;
+    el.textContent = "";
+    el.classList.remove("ok", "error");
+    return;
+  }
+  el.textContent = text;
+  el.classList.remove("ok", "error");
+  if (variant) el.classList.add(variant);
+  el.hidden = false;
 }
 
 function setPartialFeedback(text, variant) {
@@ -1172,12 +2214,17 @@ function syncSettingsUI() {
   if (clearPartialBtn) {
     clearPartialBtn.disabled = !online || (partialCacheCount === 0 && partialCacheBytes === 0);
   }
+  const groupSubfoldersEl = byId("setting-group-subfolders");
+  if (groupSubfoldersEl) {
+    groupSubfoldersEl.checked = groupSubfolders === true;
+    groupSubfoldersEl.disabled = !online;
+  }
 
   if (online && engineHealth) {
     const name = engineHealth.engine || "IntClip Rust Engine";
     const version = engineHealth.version ? ` v${engineHealth.version}` : "";
     byId("setting-engine-info").textContent = `${name}${version}`;
-    byId("setting-engine-info").title = engineUrl;
+    setTooltip(byId("setting-engine-info"), engineUrl);
     const modeMap = {
       installed: "Installed (%APPDATA%)",
       portable: "Portable (./data)",
@@ -1647,6 +2694,7 @@ async function openSettingsView() {
   setQueueFeedback("");
   setTemplateFeedback("");
   setPartialFeedback("");
+  setGroupSubfolderFeedback("");
   setDesktopPrefsFeedback("");
   setProxyFeedback("");
   renderSelection();
@@ -1848,6 +2896,8 @@ function resetPlaylistState() {
   byId("add-playlist-results").hidden = true;
   byId("add-playlist-title").textContent = "Playlist";
   byId("add-playlist-meta").textContent = "";
+  byId("add-playlist-group-title").value = "";
+  byId("add-playlist-group-subfolder").checked = groupSubfolders === true;
   const summaryEl = byId("add-playlist-selection-summary");
   summaryEl.textContent = "All videos selected";
   summaryEl.classList.remove("is-custom", "is-empty");
@@ -1900,6 +2950,9 @@ function resetAddDialog() {
   byId("add-batch-preset").value = "best";
   byId("add-batch-route").value = settings.defaultRoute;
   byId("add-batch-workers").value = String(settings.workerCount);
+  syncExistingGroupsDatalist();
+  syncAddGroupInput("single", true);
+  syncAddGroupInput("batch", true);
   byId("add-batch-count").textContent = "Paste one or more HTTP/HTTPS URLs to queue.";
   byId("add-batch-count").classList.remove("warn");
   byId("add-name").value = "";
@@ -2108,8 +3161,89 @@ function formatDuration(seconds) {
     : `${m}:${String(s).padStart(2, "0")}`;
 }
 
+function syncAddGroupInput(prefix, reset = false) {
+  const inputEl = byId(`add-${prefix}-group-input`);
+  const subWrap = byId(`add-${prefix}-subfolder-wrap`);
+  const subCheck = byId(`add-${prefix}-group-subfolder`);
+  if (!inputEl) return;
+  if (reset) inputEl.value = "";
+  const hasVal = Boolean(inputEl.value.trim());
+  if (subWrap) subWrap.hidden = !hasVal;
+  if (subCheck && (reset || !hasVal)) {
+    subCheck.checked = groupSubfolders === true;
+  }
+}
+
+function resolveAddGroupInput(prefix, defaultSource) {
+  const inputEl = byId(`add-${prefix}-group-input`);
+  const subCheck = byId(`add-${prefix}-group-subfolder`);
+  if (!inputEl) return {};
+  const title = inputEl.value.trim();
+  if (!title) return {};
+  const useSub = subCheck ? subCheck.checked === true : groupSubfolders === true;
+  const existing = getExistingGroups().find(
+    g => g.groupTitle.toLowerCase() === title.toLowerCase()
+  );
+  return {
+    groupId: existing ? existing.groupId : generateGroupId(defaultSource === "batch" ? "batch" : "grp"),
+    groupTitle: existing ? existing.groupTitle : title,
+    groupSource: defaultSource,
+    groupSubfolder: useSub
+  };
+}
+
+function checkAndConfirmDuplicates(items) {
+  if (!Array.isArray(items) || !items.length || !online) return Promise.resolve(items);
+  return call("POST", "/jobs/duplicates", { urls: items.map(i => i.url) })
+    .then(res => {
+      const dups = Array.isArray(res?.duplicates) ? res.duplicates : [];
+      if (!dups.length) return items;
+
+      const dupIndices = new Set(dups.map(d => d.index));
+      const dialog = byId("duplicate-dialog");
+      const desc = byId("duplicate-dialog-desc");
+      const list = byId("duplicate-list");
+      desc.textContent = dups.length === 1
+        ? "This URL matches an existing download in your queue or history."
+        : `${dups.length} of ${items.length} URLs match existing downloads in your queue or history.`;
+
+      list.replaceChildren(...dups.map(d => {
+        const item = items[d.index];
+        const firstMatch = Array.isArray(d.matches) && d.matches[0] ? d.matches[0] : {};
+        const row = element("div", undefined, "duplicate-item");
+        row.setAttribute("role", "listitem");
+        const title = element("span", item?.title || firstMatch.fileName || "Download", "duplicate-item-title");
+        const metaParts = [`Matches: ${firstMatch.fileName || "existing job"} (${formatStatus(firstMatch.status)})`];
+        if (firstMatch.groupTitle) metaParts.push(`Group: ${firstMatch.groupTitle}`);
+        const meta = element("span", metaParts.join(" · "), "duplicate-item-meta");
+        row.append(title, meta);
+        return row;
+      }));
+
+      const skipBtn = byId("duplicate-skip");
+      const nonDupCount = items.length - dupIndices.size;
+      skipBtn.hidden = nonDupCount === 0;
+      skipBtn.textContent = nonDupCount > 0 ? `Skip duplicates (${nonDupCount} left)` : "Skip duplicates";
+      byId("duplicate-anyway").classList.toggle("primary", nonDupCount === 0);
+
+      return new Promise(resolve => {
+        duplicateResolver = choice => {
+          duplicateResolver = null;
+          if (choice === "cancel") resolve(null);
+          else if (choice === "skip") resolve(items.filter((_, idx) => !dupIndices.has(idx)));
+          else resolve(items);
+        };
+        dialog.showModal();
+      });
+    })
+    .catch(() => items);
+}
+
 function openAddDialog() {
   resetAddDialog();
+  syncExistingGroupsDatalist();
+  syncAddGroupInput("single", true);
+  syncAddGroupInput("batch", true);
   byId("add-ffmpeg-hint").hidden = ffmpegAvailable !== false;
   byId("add-ytdlp-hint").hidden = ytdlpAvailable !== false;
   byId("add-dialog").showModal();
@@ -2267,6 +3401,7 @@ async function fetchStreamInfo() {
 async function submitBatchDownloads() {
   const { valid } = parseBatchUrls(byId("add-batch-urls").value);
   if (!valid.length) return;
+  const groupCfg = resolveAddGroupInput("batch", "batch");
   const startBtn = byId("add-start");
   const preset = byId("add-batch-preset").value;
   const useProxy = byId("add-batch-route").value === "proxy";
@@ -2281,26 +3416,46 @@ async function submitBatchDownloads() {
   const qualityLabel = presetLabels[preset] || undefined;
 
   startBtn.disabled = true;
-  byId("add-start-label").textContent = "Queuing…";
+  byId("add-start-label").textContent = "Checking…";
   byId("add-error").hidden = true;
+
+  const itemsToQueue = await checkAndConfirmDuplicates(
+    valid.map(item => ({ ...item, title: suggestFileName(item.url) }))
+  );
+  if (!itemsToQueue || !itemsToQueue.length) {
+    startBtn.disabled = false;
+    updateBatchSummary();
+    return;
+  }
+
+  byId("add-start-label").textContent = "Queuing…";
   let queued = 0;
   let lastId = null;
   const errors = [];
-  for (const item of valid) {
+  for (let idx = 0; idx < itemsToQueue.length; idx++) {
+    const item = itemsToQueue[idx];
     const isM3u8 = /\.m3u8(?:$|[?#])/i.test(item.url);
     const isDirectMedia = /\.(?:mp4|webm|m4v|mov|mkv)(?:$|[?#])/i.test(item.url);
     const sourceType = isM3u8 ? "hls" : isDirectMedia ? "direct" : "web";
     const outputName = suggestFileName(item.url);
+    const payload = {
+      url: item.url,
+      sourceType,
+      concurrency,
+      outputName,
+      qualityId,
+      qualityLabel,
+      useProxy
+    };
+    if (groupCfg.groupId) {
+      payload.groupId = groupCfg.groupId;
+      if (groupCfg.groupTitle) payload.groupTitle = groupCfg.groupTitle;
+      payload.groupSource = groupCfg.groupSource;
+      payload.groupIndex = idx + 1;
+      payload.groupSubfolder = groupCfg.groupSubfolder;
+    }
     try {
-      const result = await call("POST", "/download", {
-        url: item.url,
-        sourceType,
-        concurrency,
-        outputName,
-        qualityId,
-        qualityLabel,
-        useProxy
-      });
+      const result = await call("POST", "/download", payload);
       queued++;
       if (result?.id) lastId = result.id;
     } catch (error) {
@@ -2310,7 +3465,7 @@ async function submitBatchDownloads() {
   await refreshJobs();
   if (errors.length) {
     byId("add-error").textContent = queued > 0
-      ? `Queued ${queued} of ${valid.length}. First error: ${errors[0]}`
+      ? `Queued ${queued} of ${itemsToQueue.length}. First error: ${errors[0]}`
       : errors[0];
     byId("add-error").hidden = false;
     startBtn.disabled = false;
@@ -2638,7 +3793,7 @@ function renderPlaylistEntries() {
     if (isChecked) row.classList.add("is-selected");
     if (isUnavailable) {
       row.classList.add("is-unavailable");
-      row.title = "This video is private or unavailable on YouTube and may fail to download.";
+      setTooltip(row, "This video is private or unavailable on YouTube and may fail to download.");
     }
     row.setAttribute("role", "listitem");
 
@@ -2684,7 +3839,7 @@ function renderPlaylistEntries() {
 
     const body = element("div", undefined, "playlist-item-body");
     const title = element("span", entry.title || `Video ${entry.index}`, "playlist-item-title");
-    title.title = entry.title || "";
+    setTooltip(title, entry.title || "", { truncate: true });
     const metaParts = [`#${entry.index}`];
     if (Number.isFinite(entry.durationSeconds) && entry.durationSeconds > 0) {
       const durText = formatDuration(entry.durationSeconds);
@@ -2774,6 +3929,10 @@ async function fetchPlaylistEntries(append = false) {
       skippedCount: totalSkipped
     };
     byId("add-playlist-title").textContent = playlistState.title;
+    if (!append) {
+      byId("add-playlist-group-title").value = playlistState.title;
+      byId("add-playlist-group-subfolder").checked = groupSubfolders === true;
+    }
     const metaParts = [`${playlistEntries.length} loaded`];
     if (playlistState.totalCount) metaParts.push(`${playlistState.totalCount} total`);
     if (playlistState.skippedCount > 0) metaParts.push(`${playlistState.skippedCount} skipped`);
@@ -2828,12 +3987,28 @@ async function submitPlaylistDownloads() {
   const useSubs = !sub.isAudioOnly && sub.mode !== "none" && sub.languages.length > 0;
 
   startBtn.disabled = true;
-  byId("add-start-label").textContent = "Queuing…";
+  byId("add-start-label").textContent = "Checking…";
   byId("add-error").hidden = true;
+
+  const entriesToQueue = await checkAndConfirmDuplicates(
+    selected.map(entry => ({ ...entry, title: entry.title || `Video ${entry.index}` }))
+  );
+  if (!entriesToQueue || !entriesToQueue.length) {
+    startBtn.disabled = false;
+    updatePlaylistSummary();
+    return;
+  }
+
+  const groupTitle = byId("add-playlist-group-title").value.trim();
+  const groupId = groupTitle ? generateGroupId("pl") : null;
+  const groupSubfolder = byId("add-playlist-group-subfolder").checked === true;
+
+  byId("add-start-label").textContent = "Queuing…";
   let queued = 0;
   let lastId = null;
   const errors = [];
-  for (const entry of selected) {
+  for (let idx = 0; idx < entriesToQueue.length; idx++) {
+    const entry = entriesToQueue[idx];
     const isM3u8 = /\.m3u8(?:$|[?#])/i.test(entry.url);
     const isDirectMedia = /\.(?:mp4|webm|m4v|mov|mkv)(?:$|[?#])/i.test(entry.url);
     const sourceType = isM3u8 ? "hls" : isDirectMedia ? "direct" : "web";
@@ -2846,6 +4021,13 @@ async function submitPlaylistDownloads() {
       qualityLabel,
       useProxy
     };
+    if (groupId && groupTitle) {
+      payload.groupId = groupId;
+      payload.groupTitle = groupTitle;
+      payload.groupSource = "playlist";
+      payload.groupIndex = Number.isFinite(entry.index) ? entry.index : (idx + 1);
+      payload.groupSubfolder = groupSubfolder;
+    }
     if (useSubs) {
       payload.subtitleMode = sub.mode;
       payload.subtitleLanguages = sub.languages;
@@ -2861,7 +4043,7 @@ async function submitPlaylistDownloads() {
   await refreshJobs();
   if (errors.length) {
     byId("add-error").textContent = queued > 0
-      ? `Queued ${queued} of ${selected.length}. First error: ${errors[0]}`
+      ? `Queued ${queued} of ${entriesToQueue.length}. First error: ${errors[0]}`
       : errors[0];
     byId("add-error").hidden = false;
     startBtn.disabled = false;
@@ -2903,10 +4085,19 @@ async function submitAddDownload() {
     byId("add-error").hidden = false;
     return;
   }
+  const groupCfg = resolveAddGroupInput("single", "manual");
 
   startBtn.disabled = true;
-  byId("add-start-label").textContent = "Starting…";
+  byId("add-start-label").textContent = "Checking…";
   byId("add-error").hidden = true;
+  const confirmed = await checkAndConfirmDuplicates([{ url, title: outputName }]);
+  if (!confirmed || !confirmed.length) {
+    startBtn.disabled = false;
+    byId("add-start-label").textContent = "Download";
+    return;
+  }
+
+  byId("add-start-label").textContent = "Starting…";
   try {
     const body = {
       url,
@@ -2917,6 +4108,12 @@ async function submitAddDownload() {
       qualityLabel,
       useProxy
     };
+    if (groupCfg.groupId) {
+      body.groupId = groupCfg.groupId;
+      if (groupCfg.groupTitle) body.groupTitle = groupCfg.groupTitle;
+      body.groupSource = groupCfg.groupSource;
+      body.groupSubfolder = groupCfg.groupSubfolder;
+    }
     if (clipState.active) {
       if (clipState.startSeconds !== null) body.clipStartSeconds = clipState.startSeconds;
       if (clipState.endSeconds !== null) body.clipEndSeconds = clipState.endSeconds;
@@ -2947,6 +4144,24 @@ document.querySelectorAll(".settings-nav-item").forEach(btn => {
 });
 byId("setting-browse-dir").addEventListener("click", browseDownloadFolder);
 byId("setting-open-dir").addEventListener("click", openDownloadFolder);
+byId("setting-group-subfolders").addEventListener("change", async event => {
+  if (!online) return;
+  const checked = event.target.checked === true;
+  try {
+    const res = await call("POST", "/settings", { groupSubfolders: checked });
+    applyEngineSettingsSnapshot(res);
+    syncSettingsUI();
+    setGroupSubfolderFeedback(
+      checked
+        ? "Grouped downloads will be saved into <output_dir>/<group_title>/."
+        : "Grouped downloads will be saved directly in the output folder.",
+      "ok"
+    );
+  } catch (error) {
+    syncSettingsUI();
+    setGroupSubfolderFeedback(String(error), "error");
+  }
+});
 byId("setting-clear-partial").addEventListener("click", async () => {
   if (!online) return;
   const btn = byId("setting-clear-partial");
@@ -3516,6 +4731,7 @@ byId("settings-reset").addEventListener("click", async () => {
   setQueueFeedback("");
   setTemplateFeedback("");
   setPartialFeedback("");
+  setGroupSubfolderFeedback("");
   setDesktopPrefsFeedback("");
   try {
     const res = await invoke("set_desktop_prefs", {
@@ -3533,7 +4749,8 @@ byId("settings-reset").addEventListener("click", async () => {
         outputDir: null,
         maxConcurrentJobs: 2,
         speedLimitKBps: 0,
-        filenameTemplate: "{title}"
+        filenameTemplate: "{title}",
+        groupSubfolders: true
       });
       applyEngineSettingsSnapshot(res);
     } catch (error) {
@@ -3541,6 +4758,8 @@ byId("settings-reset").addEventListener("click", async () => {
     }
   }
   syncSettingsUI();
+  syncViewModeUI();
+  renderJobs();
 });
 byId("add-open").addEventListener("click", openAddDialog);
 byId("add-mode-single").addEventListener("click", () => setAddMode("single"));
@@ -3650,6 +4869,340 @@ byId("add-sub-clear").addEventListener("click", () => {
   evaluateAddSubtitleState();
 });
 byId("add-start").addEventListener("click", submitAddDownload);
+byId("add-single-group-input").addEventListener("input", () => syncAddGroupInput("single"));
+byId("add-batch-group-input").addEventListener("input", () => syncAddGroupInput("batch"));
+byId("view-mode-toggle").addEventListener("click", () => {
+  settings.viewMode = settings.viewMode === "flat" ? "grouped" : "flat";
+  saveSettings();
+  renderJobs();
+});
+byId("toggle-collapse-all").addEventListener("click", () => {
+  const allCollapsed = byId("toggle-collapse-all").dataset.allCollapsed === "true";
+  for (const [gid] of groupRows) {
+    if (allCollapsed) collapsedGroups.delete(gid);
+    else collapsedGroups.add(gid);
+  }
+  saveCollapsedGroups();
+  renderJobs();
+});
+byId("jobs").addEventListener("dragstart", event => event.preventDefault());
+
+function activatePointerDrag() {
+  if (!pointerDrag) return;
+  const ids = (checkedIds.has(pointerDrag.jobId) && checkedIds.size > 1)
+    ? [...checkedIds]
+    : [pointerDrag.jobId];
+  const hasVisibleGroup = [...groupRows.values()].some(g => !g.hidden);
+  const anyGrouped = ids.some(dragId => Boolean(jobs.find(j => j.id === dragId)?.groupId));
+  const hasOtherVisibleUngrouped = [...rows.entries()].some(
+    ([rowId, r]) => !r.hidden && !ids.includes(rowId) && !jobs.find(j => j.id === rowId)?.groupId
+  );
+  if (!hasVisibleGroup && !anyGrouped && !hasOtherVisibleUngrouped) {
+    pointerDrag = null;
+    return;
+  }
+
+  pointerDrag.active = true;
+  draggingJobIds = ids;
+  hideTooltip(true);
+  window.getSelection?.()?.removeAllRanges?.();
+  document.body.classList.add("is-dragging-jobs");
+  for (const dragId of ids) {
+    rows.get(dragId)?.classList.add("dragging");
+  }
+  const dropZone = byId("ungroup-drop-zone");
+  if (dropZone) dropZone.hidden = !anyGrouped;
+
+  const labelEl = byId("drag-ghost-label");
+  const badgeEl = byId("drag-ghost-badge");
+  const ghostEl = byId("drag-ghost");
+  if (labelEl) {
+    if (ids.length === 1) {
+      const job = jobs.find(j => j.id === ids[0]);
+      labelEl.textContent = job?.fileName || "Download";
+    } else {
+      labelEl.textContent = `${ids.length} downloads`;
+    }
+  }
+  if (badgeEl) {
+    badgeEl.textContent = "";
+    badgeEl.hidden = true;
+  }
+  if (ghostEl) {
+    ghostEl.classList.remove("is-ungroup", "is-create");
+    ghostEl.hidden = false;
+  }
+  tickPointerDragAutoScroll();
+}
+
+function updatePointerDragPosition(clientX, clientY) {
+  if (!pointerDrag?.active) return;
+  pointerDrag.clientX = clientX;
+  pointerDrag.clientY = clientY;
+
+  const ghost = byId("drag-ghost");
+  if (ghost) {
+    const gx = Math.min(window.innerWidth - 180, Math.max(8, clientX + 14));
+    const gy = Math.min(window.innerHeight - 44, Math.max(8, clientY + 14));
+    ghost.style.transform = `translate3d(${gx}px, ${gy}px, 0)`;
+  }
+
+  let targetGroupId = null;
+  let targetJobId = null;
+  let targetUngroup = false;
+  const anyGrouped = draggingJobIds.some(dragId => Boolean(jobs.find(j => j.id === dragId)?.groupId));
+  const stack = document.elementsFromPoint(clientX, clientY);
+  for (const el of stack) {
+    if (el.id === "ungroup-drop-zone" && !el.hidden && anyGrouped) {
+      targetUngroup = true;
+      break;
+    }
+    const gRow = el.closest?.(".group-row");
+    if (gRow && !gRow.hidden && gRow.dataset.groupId) {
+      targetGroupId = gRow.dataset.groupId;
+      break;
+    }
+    const jRow = el.closest?.(".job-row");
+    if (jRow && !jRow.hidden && jRow.dataset.id) {
+      const hitJob = jobs.find(j => j.id === jRow.dataset.id);
+      if (hitJob?.groupId) {
+        targetGroupId = hitJob.groupId;
+        break;
+      }
+      if (!draggingJobIds.includes(jRow.dataset.id)) {
+        targetJobId = jRow.dataset.id;
+        break;
+      }
+    }
+  }
+
+  if (targetGroupId) {
+    const wouldMove = draggingJobIds.some(dragId => jobs.find(j => j.id === dragId)?.groupId !== targetGroupId);
+    if (!wouldMove) targetGroupId = null;
+  }
+
+  pointerDrag.targetGroupId = targetGroupId;
+  pointerDrag.targetJobId = targetJobId;
+  pointerDrag.targetUngroup = targetUngroup;
+
+  for (const [, r] of rows) r.classList.remove("drop-target");
+  for (const [, gRow] of groupRows) gRow.classList.remove("drop-target");
+  const dropZone = byId("ungroup-drop-zone");
+  if (dropZone) dropZone.classList.remove("drop-target");
+
+  if (targetGroupId) {
+    groupRows.get(targetGroupId)?.classList.add("drop-target");
+  } else if (targetJobId) {
+    rows.get(targetJobId)?.classList.add("drop-target");
+  } else if (targetUngroup && dropZone) {
+    dropZone.classList.add("drop-target");
+  }
+
+  const badgeEl = byId("drag-ghost-badge");
+  if (ghost && badgeEl) {
+    if (targetGroupId) {
+      const title = groupRows.get(targetGroupId)?.dataset.groupTitle || "Group";
+      badgeEl.textContent = `+ ${title}`;
+      badgeEl.hidden = false;
+      ghost.classList.remove("is-ungroup", "is-create");
+    } else if (targetJobId) {
+      badgeEl.textContent = `+ New group (${draggingJobIds.length + 1})`;
+      badgeEl.hidden = false;
+      ghost.classList.add("is-create");
+      ghost.classList.remove("is-ungroup");
+    } else if (targetUngroup) {
+      badgeEl.textContent = "Ungroup";
+      badgeEl.hidden = false;
+      ghost.classList.add("is-ungroup");
+      ghost.classList.remove("is-create");
+    } else {
+      badgeEl.hidden = true;
+      ghost.classList.remove("is-ungroup", "is-create");
+    }
+  }
+}
+
+function tickPointerDragAutoScroll() {
+  if (!pointerDrag?.active) return;
+  const view = byId("downloads-view");
+  if (view) {
+    const rect = view.getBoundingClientRect();
+    const edge = 44;
+    let delta = 0;
+    if (pointerDrag.clientY < rect.top + edge) {
+      delta = -Math.ceil(((rect.top + edge - pointerDrag.clientY) / edge) * 14);
+    } else if (pointerDrag.clientY > rect.bottom - edge) {
+      delta = Math.ceil(((pointerDrag.clientY - (rect.bottom - edge)) / edge) * 14);
+    }
+    if (delta !== 0) {
+      const prev = view.scrollTop;
+      view.scrollTop += delta;
+      if (view.scrollTop !== prev) {
+        updatePointerDragPosition(pointerDrag.clientX, pointerDrag.clientY);
+      }
+    }
+  }
+  pointerDrag.scrollRaf = requestAnimationFrame(tickPointerDragAutoScroll);
+}
+
+async function finishPointerDrag(commit) {
+  if (!pointerDrag) return;
+  const { active, targetGroupId, targetJobId, targetUngroup, scrollRaf } = pointerDrag;
+  const ids = [...draggingJobIds];
+  if (scrollRaf) cancelAnimationFrame(scrollRaf);
+  pointerDrag = null;
+  draggingJobIds = [];
+
+  document.body.classList.remove("is-dragging-jobs");
+  for (const [, r] of rows) r.classList.remove("dragging", "drop-target");
+  for (const [, g] of groupRows) g.classList.remove("drop-target");
+  const dropZone = byId("ungroup-drop-zone");
+  if (dropZone) {
+    dropZone.hidden = true;
+    dropZone.classList.remove("drop-target");
+  }
+  const ghost = byId("drag-ghost");
+  if (ghost) {
+    ghost.hidden = true;
+    ghost.classList.remove("is-ungroup", "is-create");
+  }
+
+  if (!active) return;
+  suppressClickAfterDragUntil = Date.now() + 250;
+
+  if (commit && targetGroupId) {
+    const toMove = ids.filter(dragId => jobs.find(j => j.id === dragId)?.groupId !== targetGroupId);
+    if (toMove.length) {
+      await assignJobsToGroup(toMove, { groupId: targetGroupId });
+    }
+  } else if (commit && targetJobId) {
+    const combinedIds = [...new Set([...ids, targetJobId])];
+    openGroupPicker(combinedIds);
+  } else if (commit && targetUngroup) {
+    const groupedIds = ids.filter(id => Boolean(jobs.find(j => j.id === id)?.groupId));
+    if (groupedIds.length) {
+      await ungroupTarget({ jobIds: groupedIds });
+      message(`Removed ${groupedIds.length} download${groupedIds.length === 1 ? "" : "s"} from group.`, "ok");
+    }
+  }
+}
+
+window.addEventListener("click", event => {
+  if (event.target?.closest?.("#group-dialog")) return;
+  if (Date.now() < suppressClickAfterDragUntil) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}, true);
+
+window.addEventListener("pointermove", event => {
+  if (!pointerDrag) return;
+  if ((event.buttons & 1) === 0) {
+    finishPointerDrag(false);
+    return;
+  }
+  pointerDrag.clientX = event.clientX;
+  pointerDrag.clientY = event.clientY;
+  if (!pointerDrag.active) {
+    if (Math.hypot(event.clientX - pointerDrag.startX, event.clientY - pointerDrag.startY) < 6) return;
+    activatePointerDrag();
+  }
+  if (pointerDrag?.active) {
+    updatePointerDragPosition(event.clientX, event.clientY);
+  }
+});
+
+window.addEventListener("pointerup", event => {
+  if (!pointerDrag) return;
+  if (pointerDrag.active) {
+    updatePointerDragPosition(event.clientX, event.clientY);
+    finishPointerDrag(true);
+  } else {
+    pointerDrag = null;
+  }
+});
+
+window.addEventListener("pointercancel", () => {
+  if (pointerDrag) finishPointerDrag(false);
+});
+byId("detail-group-btn").addEventListener("click", () => {
+  if (selectedId) openGroupPicker([selectedId]);
+});
+byId("bulk-group").addEventListener("click", () => {
+  if (!checkedIds.size) return;
+  openGroupPicker([...checkedIds]);
+});
+byId("bulk-ungroup").addEventListener("click", async () => {
+  const ids = [...checkedIds].filter(id => jobs.find(j => j.id === id)?.groupId);
+  if (!ids.length) return;
+  await ungroupTarget({ jobIds: ids });
+});
+byId("group-dialog-input").addEventListener("input", () => {
+  byId("group-dialog-error").hidden = true;
+  renderGroupPickerList();
+});
+byId("group-dialog-ungroup").addEventListener("click", async () => {
+  const ids = groupDialogState?.jobIds || [];
+  if (!ids.length) return;
+  byId("group-dialog").close();
+  await ungroupTarget({ jobIds: ids });
+});
+byId("group-dialog-cancel").addEventListener("click", () => byId("group-dialog").close());
+byId("group-dialog").addEventListener("close", () => { groupDialogState = null; });
+byId("group-dialog-confirm").addEventListener("click", async () => {
+  if (!groupDialogState || !online) return;
+  const ids = groupDialogState.jobIds || [];
+  const query = byId("group-dialog-input").value.trim();
+  const moveFiles = byId("group-dialog-move-files")?.checked === true;
+  const groups = getExistingGroups();
+  const exactMatch = groups.find(g => g.groupTitle.toLowerCase() === query.toLowerCase());
+  const filtered = query
+    ? groups.filter(g => g.groupTitle.toLowerCase().includes(query.toLowerCase()))
+    : groups;
+
+  if (exactMatch) {
+    byId("group-dialog").close();
+    await assignJobsToGroup(ids, { groupId: exactMatch.groupId, moveFiles });
+    return;
+  }
+  if (query) {
+    byId("group-dialog").close();
+    await assignJobsToGroup(ids, { groupTitle: query, groupSource: "manual", moveFiles });
+    return;
+  }
+  if (filtered.length === 1) {
+    byId("group-dialog").close();
+    await assignJobsToGroup(ids, { groupId: filtered[0].groupId, moveFiles });
+    return;
+  }
+  const errEl = byId("group-dialog-error");
+  errEl.textContent = "Type a group name or click an existing group.";
+  errEl.hidden = false;
+});
+byId("group-dialog-input").addEventListener("keydown", event => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    byId("group-dialog-confirm").click();
+  }
+});
+byId("duplicate-cancel").addEventListener("click", () => {
+  const resolve = duplicateResolver;
+  byId("duplicate-dialog").close();
+  if (resolve) resolve("cancel");
+});
+byId("duplicate-skip").addEventListener("click", () => {
+  const resolve = duplicateResolver;
+  byId("duplicate-dialog").close();
+  if (resolve) resolve("skip");
+});
+byId("duplicate-anyway").addEventListener("click", () => {
+  const resolve = duplicateResolver;
+  byId("duplicate-dialog").close();
+  if (resolve) resolve("all");
+});
+byId("duplicate-dialog").addEventListener("cancel", () => {
+  if (duplicateResolver) duplicateResolver("cancel");
+});
 byId("search").addEventListener("input", renderJobs);
 byId("status-filter").addEventListener("change", () => {
   saveFilters();
@@ -3831,6 +5384,8 @@ function hasOpenDialog() {
     byId("delete-dialog").open
     || byId("close-dialog").open
     || byId("add-dialog").open
+    || byId("group-dialog").open
+    || byId("duplicate-dialog").open
     || byId("tools-onboarding-dialog").open
   );
 }
@@ -3946,7 +5501,7 @@ function showClipboardBanner(url) {
   clipboardCandidateUrl = url;
   const urlEl = byId("clipboard-banner-url");
   urlEl.textContent = url;
-  urlEl.title = url;
+  setTooltip(urlEl, url, { truncate: true });
   byId("clipboard-banner").hidden = false;
 }
 
@@ -4002,13 +5557,13 @@ function hasDropTextType(dataTransfer) {
 }
 
 window.addEventListener("dragenter", event => {
-  if (hasOpenDialog() || !hasDropTextType(event.dataTransfer)) return;
+  if (draggingJobIds.length > 0 || hasOpenDialog() || !hasDropTextType(event.dataTransfer)) return;
   event.preventDefault();
   dragDepth++;
   byId("drop-overlay").hidden = false;
 });
 window.addEventListener("dragover", event => {
-  if (hasOpenDialog() || !hasDropTextType(event.dataTransfer)) return;
+  if (draggingJobIds.length > 0 || hasOpenDialog() || !hasDropTextType(event.dataTransfer)) return;
   event.preventDefault();
   if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
   byId("drop-overlay").hidden = false;
@@ -4018,7 +5573,7 @@ window.addEventListener("dragleave", () => {
   if (dragDepth === 0) byId("drop-overlay").hidden = true;
 });
 window.addEventListener("drop", event => {
-  if (!hasDropTextType(event.dataTransfer)) return;
+  if (draggingJobIds.length > 0 || !hasDropTextType(event.dataTransfer)) return;
   event.preventDefault();
   dragDepth = 0;
   byId("drop-overlay").hidden = true;
@@ -4029,6 +5584,7 @@ window.addEventListener("drop", event => {
 window.addEventListener("blur", () => {
   dragDepth = 0;
   byId("drop-overlay").hidden = true;
+  if (pointerDrag) finishPointerDrag(false);
 });
 window.addEventListener("focus", () => {
   checkClipboardForUrl();
@@ -4061,6 +5617,11 @@ document.addEventListener("keydown", event => {
   }
 
   if (event.key === "Escape") {
+    if (pointerDrag?.active) {
+      event.preventDefault();
+      finishPointerDrag(false);
+      return;
+    }
     if (hasOpenDialog()) return;
     if (!byId("clipboard-banner").hidden) {
       hideClipboardBanner(true);
@@ -4087,6 +5648,17 @@ document.addEventListener("keydown", event => {
     } else if (canResume(job)) {
       event.preventDefault();
       resumeJob(job.id);
+    }
+    return;
+  }
+
+  if (key === "g" && !mod && !event.altKey && !event.shiftKey) {
+    const targets = checkedIds.size > 0
+      ? [...checkedIds]
+      : (selectedId ? [selectedId] : []);
+    if (targets.length) {
+      event.preventDefault();
+      openGroupPicker(targets);
     }
     return;
   }
@@ -4160,7 +5732,7 @@ function initWindowControls() {
       if (restoreIcon) restoreIcon.hidden = !max;
       if (maxBtn) {
         const label = max ? "Restore" : "Maximize";
-        maxBtn.title = label;
+        setTooltip(maxBtn, label, { pos: "bottom" });
         maxBtn.setAttribute("aria-label", label);
       }
     } catch { /* Ignore window query errors */ }
@@ -4181,6 +5753,12 @@ async function focusJobById(id) {
   if (settingsOpen) closeSettingsView();
   if (!jobs.some(item => item.id === id)) {
     await refreshJobs();
+  }
+  const targetJob = jobs.find(item => item.id === id);
+  if (targetJob?.groupId && collapsedGroups.has(targetJob.groupId)) {
+    collapsedGroups.delete(targetJob.groupId);
+    saveCollapsedGroups();
+    renderJobs();
   }
   const existingRow = rows.get(id);
   if (!existingRow || existingRow.hidden) {
@@ -4203,6 +5781,7 @@ async function focusJobById(id) {
 
 async function initialize() {
   initWindowControls();
+  initTooltipController();
   loadSavedFilters();
   await refreshDesktopPrefs();
   syncSettingsUI();
@@ -4224,10 +5803,11 @@ async function initialize() {
     sseConnected = isOnline;
     if (isOnline) {
       byId("engine-status").textContent = "Engine connected";
-      byId("engine-status").title = engineUrl;
+      setTooltip(byId("engine-status"), engineUrl);
       byId("engine-status").classList.add("online");
     } else {
       byId("engine-status").textContent = "Engine reconnecting…";
+      setTooltip(byId("engine-status"), "");
       byId("engine-status").classList.remove("online");
     }
   });
@@ -4245,7 +5825,7 @@ async function initialize() {
     engineUrl = url;
     online = true;
     byId("engine-status").textContent = "Engine connected";
-    byId("engine-status").title = url;
+    setTooltip(byId("engine-status"), url);
     byId("engine-status").classList.add("online");
     try {
       await Promise.all([

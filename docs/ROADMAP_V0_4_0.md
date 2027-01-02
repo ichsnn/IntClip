@@ -3,7 +3,7 @@
 - **Status**: Draft (Pending Design Lock)
 - **Target Version**: `v0.4.0` (Desktop + Engine) & Mobile Track — Android First, iOS-Ready (`v0.4.0-android-alpha` / `v0.5.0`)
 - **Theme**: *Download Organization, Media Power, Seamless Updates & Mobile Foundation*
-- **Baseline**: `v0.3.2`
+- **Baseline**: `v0.3.4`
 
 ## Proposed Design Decisions
 
@@ -59,10 +59,10 @@ Organize playlist, batch, and related standalone downloads into collapsible grou
   - Prompt **Skip duplicates** vs. **Download anyway** when matching normalized URL hashes are detected.
 
 ### Verification Checklist
-- [ ] Unit tests for `groupId` / `groupTitle` persistence, `PATCH /jobs/group` mutations, and backward-compatible loading of legacy `.jobs/<id>.json` files.
-- [ ] Unit tests for normalized URL duplicate detection confirming `sourceUrl` remains omitted from `public_job` and logs.
-- [ ] Verify `<output_dir>/<group_title>/` subfolder sanitization and collision-safe naming in both Installed and Portable modes.
-- [ ] Verify collapsible group UI, search auto-expand, and bulk grouping comply strictly with WebView CSP.
+- [x] Unit tests for `groupId` / `groupTitle` persistence, `PATCH /jobs/group` mutations, and backward-compatible loading of legacy `.jobs/<id>.json` files.
+- [x] Unit tests for normalized URL duplicate detection confirming `sourceUrl` remains omitted from `public_job` and logs.
+- [x] Verify `<output_dir>/<group_title>/` subfolder sanitization and collision-safe naming in both Installed and Portable modes.
+- [x] Verify collapsible group UI, search auto-expand, and bulk grouping comply strictly with WebView CSP.
 
 ---
 
