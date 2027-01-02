@@ -4728,7 +4728,7 @@ function renderUpdateBanners() {
     byId("app-update-banner-title").textContent = `IntClip v${updateInfo.latestVersion} is available`;
     if (!installingUpdate) {
       const sizeNote = updateInfo.assetSize ? ` · ${formatSize(updateInfo.assetSize)}` : "";
-      byId("app-update-banner-desc").textContent = `Current v${updateInfo.currentVersion || "0.4.0-rc.2"}${sizeNote}`;
+      byId("app-update-banner-desc").textContent = `Current v${updateInfo.currentVersion || "0.4.0"}${sizeNote}`;
     }
     byId("app-update-banner-notes").hidden = !updateInfo.releaseUrl;
     const actionBtn = byId("app-update-banner-action");
@@ -4919,7 +4919,7 @@ async function checkAppUpdate(silent = false) {
       if (!silent) {
         feedback.classList.remove("error");
         feedback.classList.add("ok");
-        feedback.textContent = `You are running the latest version (v${info.currentVersion || "0.4.0-rc.2"}).`;
+        feedback.textContent = `You are running the latest version (v${info.currentVersion || "0.4.0"}).`;
         feedback.hidden = false;
       }
     }
